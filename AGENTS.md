@@ -4,6 +4,7 @@
 
 - `src/encoding/`: Pure byte-level classification (`classify.ts`), codec normalization and unmappable detection (`converter.ts`), character-aware line-ending detection (`line-endings.ts`), image header sniffing (`mime.ts`), and streaming shell output transcoding (`stream-transcode.ts`). No Pi SDK imports belong in `src/encoding/`.
 - `src/config.ts` & `src/resolve.ts`: Configuration discovery, validation, zero-config sibling inference, and side-effect-free read/write plan resolution.
+- `src/edit/`: Pure exact edit planning and bounded diagnostics; only `tool.ts` depends on Pi.
 - `src/operations.ts`: Read/write/edit I/O execution, Gate 1/2/3 enforcement, SHA-1 read baseline checks, path-serialized write locks, and atomic temp-file replacement.
 - `src/grep.ts`, `src/edit-preview.ts`, `src/shell.ts`, `src/scaffold.ts`, `src/index.ts`: Pi host integration (`read`, `write`, `edit`, `grep`, optional `bash`/`powershell`, and `/charset-status`, `/charset-init`, `/charset-scan` commands).
 - `skills/charset-rules/` & `prompts/charset-setup.md`: Bundled Pi package skill and prompt template declared under `package.json` `"pi"`.
@@ -28,3 +29,5 @@ Run `npm run verify` before committing or tagging a release:
 - `npm run typecheck` (`tsc --noEmit`)
 - `npm test` (`vitest run`)
 - `npm run check:release` (`tools/check-release.mjs`: verifies version parity across `package.json`, `package-lock.json`, `src/version.ts`, `CHANGELOG.md`, and `CHANGELOG.zh-CN.md`; validates `package.json` `pi` manifest resources; checks all relative Markdown links; and audits `npm pack --dry-run` tarball contents).
+
+Read the [editing plan](docs/EDITING-PLAN.md) and [implementation record](docs/PROGRESS.md) before changing matching or search.

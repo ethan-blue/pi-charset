@@ -14,15 +14,15 @@ async function readRawOrNull(p: string): Promise<Buffer | null> {
 }
 
 /** Return the explicit configuration rule if a config file exists up the tree, or null otherwise. */
-export async function ruleFor(absFilePath: string): Promise<ResolvedConfig | null> {
-  const found = await findNearestConfig(path.dirname(absFilePath));
+export async function ruleFor(absFilePath: string, fresh = false): Promise<ResolvedConfig | null> {
+  const found = await findNearestConfig(path.dirname(absFilePath), fresh);
   if (!found) return null;
   return resolveFileRule(absFilePath, found);
 }
 
 /** Return the explicit configuration rule if present, or synthesize an adaptive rule from the file and its directory siblings. */
-export async function effectiveRuleFor(absFilePath: string, rawBytes?: Buffer | null): Promise<ResolvedConfig> {
-  const explicit = await ruleFor(absFilePath);
+export async function effectiveRuleFor(absFilePath: string, rawBytes?: Buffer | null, fresh = false): Promise<ResolvedConfig> {
+  const explicit = await ruleFor(absFilePath, fresh);
   if (explicit) return explicit;
   return inferAdaptiveRule(absFilePath, rawBytes);
 }
@@ -37,9 +37,9 @@ export interface ReadPlan {
   warnings: string[];
 }
 
-export async function resolveReadPlan(absFilePath: string, preloadedRaw?: Buffer | null): Promise<ReadPlan> {
+export async function resolveReadPlan(absFilePath: string, preloadedRaw?: Buffer | null, fresh = false): Promise<ReadPlan> {
   const raw = preloadedRaw !== undefined ? preloadedRaw : await readRawOrNull(absFilePath);
-  const rule = await effectiveRuleFor(absFilePath, raw);
+  const rule = await effectiveRuleFor(absFilePath, raw, fresh);
   if (raw === null) {
     return {
       transcoded: false,
@@ -71,7 +71,7 @@ export async function resolveReadPlan(absFilePath: string, preloadedRaw?: Buffer
   }
 
   let note: string | null = null;
-  // Append inline note only for files whose writes will be rejected by Gate 3; non-fatal warnings go through tool_result.
+  // Emit a separate diagnostic for bytes whose writes will be rejected by Gate 3.
   if (verdict.kind === "unknown") {
     note = `[encoding: UNKNOWN — 未转码，写入将被拒绝] 判定失败的路径=${absFilePath}`;
   } else if (verdict.kind === "config" && verdict.configReason === "force" && verdict.hasFffd) {

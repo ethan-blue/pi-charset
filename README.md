@@ -42,6 +42,10 @@ Files are classified in memory in a fixed order:
 - **Gate 2 (Pre-Write Round-Trip & Post-Write Read-Back)**: Verifies `decode(encode(text)) === text` in memory before touching disk, then reads back the written file to verify byte and text equality. If post-write verification fails, `pi-charset` reports the mismatch and preserves the on-disk file without rolling back to a stale backup.
 - **Gate 3 (Unknown & Lossy Conversion Guard)**: Rejects writes to `BINARY` or `UNKNOWN` files, preserves existing `UTF-8` files by default (`protectUtf8: true`), and rejects writes when existing on-disk bytes cannot losslessly round-trip in the target encoding.
 
+### Exact edit tool
+
+`edit` accepts Pi's `path + edits[{oldText,newText}]`. Preview and execution share the same matcher and encoding preparation. Every old block must be unique in the original snapshot (overlapping hits also count). CRLF/LF request spelling is accepted for uniform source files; whitespace, punctuation, and full-width characters are not rewritten. A no-op leaves the file untouched. On a stale read or preview, read again and make a fresh edit. See [Edit contract and verification](./docs/EDIT-ENGINE.md).
+
 ### 3. Line Endings & Baseline Conflict Detection
 
 - **Line-Ending Preservation**: Existing files keep their on-disk line endings (`CRLF` or `LF`, detected at the character level for UTF-16); files without newlines do not get trailing newlines appended.
@@ -161,3 +165,5 @@ npm run verify          # Run typecheck + test + check:release
 ## License
 
 [MIT](./LICENSE) © 2026 ethan-blue
+
+[Editing plan](docs/EDITING-PLAN.md) · [Implementation and benchmarks](docs/PROGRESS.md)

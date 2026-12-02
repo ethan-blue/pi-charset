@@ -4,7 +4,8 @@ import { mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import iconv from "iconv-lite";
-import { makeReadOperations, makeWriteOperations, makeEditOperations } from "../src/operations";
+import { makeReadOperations, makeWriteOperations, createReadScope } from "../src/operations";
+import { createCharsetEditDefinition } from "../src/edit/tool";
 import { clearEncodingNotes } from "../src/notify";
 import { clearConfigCache } from "../src/config";
 import { clearClassifyCache } from "../src/encoding/classify";
@@ -22,6 +23,9 @@ function put(dir: string, rel: string, data: string | Buffer): string {
   writeFileSync(abs, data);
   return abs;
 }
+const edit = (dir: string, file: string, oldText: string, newText: string) =>
+  createCharsetEditDefinition(dir, createReadScope()).execute("edit", { path: file, edits: [{ oldText, newText }] },
+    undefined, undefined, undefined as never);
 const gbk = (t: string) => iconv.encode(t, "GBK");
 
 beforeEach(() => {
@@ -52,14 +56,9 @@ describe("零配置自适应模式：已有文件读写", () => {
     const d = tmp();
     const gbkFile = put(d, "motor.c", gbk("/* 电机控制 */\r\nint m = 1;\r\n"));
     const utf8File = put(d, "readme.md", "# 说明文档\n正文\n");
-    const editOps = makeEditOperations();
-
-    const gbkText = (await editOps.readFile(gbkFile)).toString("utf-8");
-    await editOps.writeFile(gbkFile, gbkText.replace("电机控制", "电机位置控制"));
+    await edit(d, gbkFile, "电机控制", "电机位置控制");
     expect(readFileSync(gbkFile).equals(gbk("/* 电机位置控制 */\r\nint m = 1;\r\n"))).toBe(true);
-
-    const utf8Text = (await editOps.readFile(utf8File)).toString("utf-8");
-    await editOps.writeFile(utf8File, utf8Text.replace("正文", "更新正文"));
+    await edit(d, utf8File, "正文", "更新正文");
     expect(readFileSync(utf8File).toString("utf-8")).toBe("# 说明文档\n更新正文\n");
   });
 
@@ -68,10 +67,9 @@ describe("零配置自适应模式：已有文件读写", () => {
     const gbkFile = put(d, "rare.c", gbk("/* 普通注释 */\r\nint r = 1;\r\n"));
     const mixedFile = put(d, "mixed.c", gbk("/* 混合换行 */\r\nint m = 1;\n"));
     const w = makeWriteOperations();
-    const e = makeEditOperations();
 
     await expect(w.writeFile(gbkFile, "/* 生僻字 䶇 */\r\nint r = 1;\r\n")).rejects.toThrow(/闸门 1/);
-    await expect(e.readFile(mixedFile)).rejects.toThrow(/混合换行/);
+    await expect(edit(d, mixedFile, "int m", "int n")).rejects.toThrow(/混合换行/);
   });
 });
 

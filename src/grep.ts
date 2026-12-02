@@ -220,9 +220,10 @@ function runRgPass(
   rg: string,
   args: string[],
   limit: number,
+  accept: (match: RawMatch) => boolean,
   signal?: AbortSignal,
 ): Promise<{ matches: RawMatch[]; error: string | null; hitLimit: boolean }> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const matches: RawMatch[] = [];
     let stderr = "";
     let hitLimit = false;
@@ -230,12 +231,15 @@ function runRgPass(
     const done = (error: string | null) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener("abort", abort);
       resolve({ matches, error, hitLimit });
     };
     const child = spawn(rg, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const abort = () => child.kill();
     let buf = "";
-    child.stdout.on("data", (c: Buffer) => {
-      buf += c.toString("utf-8");
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      if (settled || hitLimit || signal?.aborted) return;
+      buf += chunk;
       let nl: number;
       while ((nl = buf.indexOf("\n")) >= 0) {
         const line = buf.slice(0, nl);
@@ -251,16 +255,25 @@ function runRgPass(
           continue;
         }
         if (ev.type !== "match") continue;
-        matches.push({
+        const match: RawMatch = {
           file: ev.data?.path?.text ?? "",
           line: ev.data?.line_number as number,
           text: ev.data?.lines?.text,
           encoding: "",
-        });
+        };
+        try {
+          if (!accept(match)) continue;
+        } catch (err) {
+          settled = true;
+          signal?.removeEventListener("abort", abort);
+          child.kill();
+          reject(err);
+          return;
+        }
+        matches.push(match);
         if (matches.length >= limit) {
           hitLimit = true;
           child.kill();
-          done(null);
           return;
         }
       }
@@ -271,7 +284,8 @@ function runRgPass(
       const ok = code === 0 || code === 1 || hitLimit;
       done(ok ? null : stderr.trim() || `rg exited with code ${code}`);
     });
-    signal?.addEventListener("abort", () => child.kill(), { once: true });
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
   });
 }
 
@@ -328,6 +342,7 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
       const v = classifyFileCached(abs, ruleContextFor(abs, found));
       const text = v.kind === "binary" || v.kind === "unknown" ? "" : decodeWith(v.encoding, abs);
       hit = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+      lineCache.clear();
       lineCache.set(abs, hit);
     }
     return hit;
@@ -357,30 +372,32 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
     // Literal ASCII searches can safely reuse a byte-oriented UTF-8 pass, but
     // only if the literal is also present in the correctly decoded source line.
     // Regex matches from a mismatched encoding wait for their proper pass.
+    if (!input.literal) return false;
     const line = linesOf(abs)[m.line - 1];
-    return !!input.literal && line !== undefined && literalHitsLine(line);
+    return line !== undefined && literalHitsLine(line);
   };
 
   for (const enc of passes) {
     if (signal?.aborted) break;
     const remaining = effectiveLimit - collected.length;
     if (remaining <= 0) break;
-    const { matches, error } = await runRgPass(rg, buildRgArgs(input, enc, searchPath), remaining, signal);
+    const passKeys = new Set<string>();
+    const { matches, error } = await runRgPass(rg, buildRgArgs(input, enc, searchPath), remaining, (match) => {
+      if (!match.file || typeof match.line !== "number") return false;
+      match.file = path.resolve(searchPath, match.file);
+      match.encoding = enc;
+      const key = `${match.file}:${match.line}`;
+      if (seen.has(key) || passKeys.has(key) || !trusted(match.file, match)) return false;
+      passKeys.add(key);
+      return true;
+    }, signal);
     if (error) {
       skipped.push(`${enc}（${error.slice(0, 60)}）`);
       continue;
     }
     used.push(enc);
-    for (const m of matches) {
-      if (!m.file || typeof m.line !== "number") continue;
-      const abs = path.resolve(searchPath, m.file);
-      const key = `${abs}:${m.line}`;
-      if (seen.has(key)) continue;
-      m.encoding = enc;
-      if (!trusted(abs, m)) continue;
-      seen.add(key);
-      collected.push({ ...m, file: abs });
-    }
+    for (const key of passKeys) seen.add(key);
+    for (const match of matches) collected.push(match);
   }
 
   return formatLikeBuiltin(searchPath, collected, effectiveLimit, input, used, skipped, linesOf);
@@ -422,6 +439,15 @@ function formatLikeBuiltin(
   const contextValue = input.context && input.context > 0 ? input.context : 0;
   let linesTruncated = false;
   const outputLines: string[] = [];
+  let totalBytes = 0;
+  let totalLines = 0;
+  const appendLine = (line: string) => {
+    // Keep the first overflowing record so the host can truncate it at a newline.
+    if (totalBytes <= DEFAULT_MAX_BYTES) outputLines.push(line);
+    totalBytes += Buffer.byteLength(line) + (totalLines ? 1 : 0);
+    totalLines++;
+    for (let pos = line.indexOf("\n"); pos !== -1; pos = line.indexOf("\n", pos + 1)) totalLines++;
+  };
   for (const m of matches) {
     const rel = formatPath(m.file);
     const lines = readLines(m.file);
@@ -430,11 +456,11 @@ function formatLikeBuiltin(
       const sanitized = lineText.replace(/\r\n/g, "\n").replace(/\r/g, "").replace(/\n$/, "");
       const { text: t, wasTruncated } = truncateLine(sanitized);
       if (wasTruncated) linesTruncated = true;
-      outputLines.push(`${rel}:${m.line}: ${t}`);
+      appendLine(`${rel}:${m.line}: ${t}`);
       continue;
     }
     if (!lines.length) {
-      outputLines.push(`${rel}:${m.line}: (unable to read file)`);
+      appendLine(`${rel}:${m.line}: (unable to read file)`);
       continue;
     }
     const start = Math.max(1, m.line - contextValue);
@@ -443,11 +469,15 @@ function formatLikeBuiltin(
       const sanitized = (lines[cur - 1] ?? "").replace(/\r/g, "");
       const { text: t, wasTruncated } = truncateLine(sanitized);
       if (wasTruncated) linesTruncated = true;
-      outputLines.push(cur === m.line ? `${rel}:${cur}: ${t}` : `${rel}-${cur}- ${t}`);
+      appendLine(cur === m.line ? `${rel}:${cur}: ${t}` : `${rel}-${cur}- ${t}`);
     }
   }
   const rawOutput = outputLines.join("\n");
   const truncation = truncateHead(rawOutput, { maxLines: Number.MAX_SAFE_INTEGER });
+  if (truncation.truncated) {
+    truncation.totalBytes = totalBytes;
+    truncation.totalLines = totalLines;
+  }
   let output = truncation.content;
   const notices: string[] = [];
   if (matches.length >= effectiveLimit) {

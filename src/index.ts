@@ -1,22 +1,20 @@
 import * as path from "node:path";
+import * as piHost from "@earendil-works/pi-coding-agent";
 import { VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   createReadToolDefinition,
   createWriteToolDefinition,
-  createEditToolDefinition,
   createBashToolDefinition,
-  createPowerShellToolDefinition,
   createLocalBashOperations,
-  createLocalPowerShellOperations,
 } from "@earendil-works/pi-coding-agent";
 import {
   makeReadOperations,
   makeWriteOperations,
-  makeEditOperations,
+  createReadScope,
   clearReadBaselines,
 } from "./operations";
 import { createEncodingGrepDefinition } from "./grep";
-import { wrapEditToolWithEncodingPreview, clearUtf8Cache } from "./edit-preview";
+import { createCharsetEditDefinition } from "./edit/tool";
 import { clearConfigCache, findNearestConfigSync, shellRuleFor, CONFIG_FILENAME } from "./config";
 import { clearClassifyCache } from "./encoding/classify";
 import { readPiShellSettings } from "./pi-settings";
@@ -26,18 +24,41 @@ import { clearEncodingNotes, drainEncodingNotes, drainShellNotes, pushEncodingNo
 import { runCharsetInit, runCharsetScan, PRESET_TEMPLATES } from "./scaffold";
 import { PLUGIN_VERSION } from "./version";
 
+// Pi 0.84 has the Bash API but does not export a separate PowerShell tool.
+const powerShellHost = piHost as typeof piHost & {
+  createPowerShellToolDefinition?: typeof createBashToolDefinition;
+  createLocalPowerShellOperations?: typeof createLocalBashOperations;
+};
+
 type AnyText = { type: "text"; text: string };
 
 export default function (pi: ExtensionAPI) {
   const cwd = process.cwd();
 
-  pi.registerTool(createReadToolDefinition(cwd, { operations: makeReadOperations() }));
-  pi.registerTool(createWriteToolDefinition(cwd, { operations: makeWriteOperations() }));
-
-  // Wrap edit's renderCall so non-UTF-8 files get an encoding-aware preview diff.
-  const editOps = makeEditOperations();
-  const editDef = createEditToolDefinition(cwd, { operations: editOps });
-  pi.registerTool(wrapEditToolWithEncodingPreview(editDef, editOps, cwd));
+  const scope = createReadScope();
+  const read = createReadToolDefinition(cwd);
+  pi.registerTool({
+    ...read,
+    async execute(...args: Parameters<typeof read.execute>) {
+      const epoch = scope.epoch;
+      let observed: { key: string; version: string } | undefined;
+      const notes: string[] = [];
+      const call = createReadToolDefinition(cwd, {
+        operations: makeReadOperations(
+          (key, version) => { observed = { key, version }; },
+          (note) => { if (notes.length < 6 && !notes.includes(note)) notes.push(note); },
+        ),
+      });
+      const result = await call.execute(...args);
+      if (!args[2]?.aborted && scope.epoch === epoch && observed && result.content.some((part) => part.type === "text")) {
+        scope.baselines.set(observed.key, observed.version);
+      }
+      const suffix = notesToSuffix(notes);
+      return suffix ? { ...result, content: [...result.content, { type: "text" as const, text: suffix }] } : result;
+    },
+  });
+  pi.registerTool(createWriteToolDefinition(cwd, { operations: makeWriteOperations(undefined, scope) }));
+  pi.registerTool(createCharsetEditDefinition(cwd, scope));
 
   pi.registerTool(createEncodingGrepDefinition(cwd));
 
@@ -49,9 +70,8 @@ export default function (pi: ExtensionAPI) {
 
   const resetAllCaches = () => {
     clearConfigCache();
-    clearUtf8Cache();
     clearEncodingNotes();
-    clearReadBaselines();
+    clearReadBaselines(scope);
     clearClassifyCache();
     _resetOsEncodingCache();
     notePromise = null;
@@ -66,7 +86,7 @@ export default function (pi: ExtensionAPI) {
       cfgFile
         ? `配置: ${cfgFile}`
         : `配置: 零配置自适应模式（未放置 ${CONFIG_FILENAME}，按文件字节与同目录上下文自动读写）`,
-      "接管: read / write / edit（含非 UTF-8 编辑预览）/ grep（多编码搜索）",
+      "接管: read / write / edit（精确匹配与共享预览）/ grep（多编码搜索）",
       `命令: /charset-status | /charset-scan [--damaged] | /charset-init [--dry-run] [${PRESET_TEMPLATES.join("|")}]`,
     ];
     if (found?.warnings?.length) lines.push(`配置警告: ${found.warnings.join("；")}`);
@@ -108,11 +128,11 @@ export default function (pi: ExtensionAPI) {
         ...(shell.shellCommandPrefix ? { commandPrefix: shell.shellCommandPrefix } : {}),
       }),
     );
-    pi.registerTool(
-      createPowerShellToolDefinition(cwd, {
-        operations: makeTranscodingShellOperations(createLocalPowerShellOperations(), shellRule) as never,
-      }),
-    );
+    if (powerShellHost.createPowerShellToolDefinition && powerShellHost.createLocalPowerShellOperations) {
+      pi.registerTool(powerShellHost.createPowerShellToolDefinition(cwd, {
+        operations: makeTranscodingShellOperations(powerShellHost.createLocalPowerShellOperations(), shellRule) as never,
+      }));
+    }
     for (const w of shellRule.warnings) pushEncodingNote(cwd, w);
   }
 
@@ -142,7 +162,7 @@ export default function (pi: ExtensionAPI) {
       const content = (event.content ?? []) as (AnyText | { type: "image"; data: string; mimeType: string })[];
       return { content: [...content, { type: "text", text: suffix }] };
     }
-    if (name !== "read" && name !== "edit" && name !== "write") return undefined;
+    if (name !== "edit" && name !== "write") return undefined;
     const input = (event.input ?? {}) as Record<string, unknown>;
     const rel = typeof input.path === "string" ? input.path : typeof input.file_path === "string" ? input.file_path : null;
     if (!rel) return undefined;

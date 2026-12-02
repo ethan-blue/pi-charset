@@ -3,9 +3,9 @@ import { mkdtempSync, writeFileSync, readFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import iconv from "iconv-lite";
-import { createEditToolDefinition, createReadToolDefinition } from "@earendil-works/pi-coding-agent";
-import { makeReadOperations, makeWriteOperations, makeEditOperations, clearReadBaselines } from "../src/operations";
-import { wrapEditToolWithEncodingPreview, clearUtf8Cache } from "../src/edit-preview";
+import { createReadToolDefinition } from "@earendil-works/pi-coding-agent";
+import { makeReadOperations, makeWriteOperations, createReadScope, clearReadBaselines } from "../src/operations";
+import { createCharsetEditDefinition } from "../src/edit/tool";
 import { clearConfigCache } from "../src/config";
 
 const TINY_PNG_BASE64 =
@@ -18,7 +18,6 @@ function putConfig(dir: string) {
 }
 beforeEach(() => {
   clearConfigCache();
-  clearUtf8Cache();
   clearReadBaselines();
   root = mkdtempSync(join(tmpdir(), "ops-"));
 });
@@ -114,65 +113,13 @@ describe("write operations", () => {
   });
 });
 
-describe("edit operations", () => {
-  it("exposes readFile, writeFile and access", () => {
-    const ops = makeEditOperations();
-    expect(typeof ops.readFile).toBe("function");
-    expect(typeof ops.writeFile).toBe("function");
-    expect(typeof ops.access).toBe("function");
-  });
-
-  it("edits a GB18030 file and writes it back as GB18030", async () => {
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GB18030" }));
-    const f = join(root, "code.py");
-    writeFileSync(f, iconv.encode("# 旧的注释\nx = 1\n", "GB18030"));
-    const ops = makeEditOperations();
-
-    const utf8 = (await ops.readFile(f)).toString("utf-8");
-    expect(utf8).toBe("# 旧的注释\nx = 1\n");
-    const edited = utf8.replace("旧的注释", "新的中文注释");
-    await ops.writeFile(f, edited);
-
-    const bytes = readFileSync(f);
-    expect(iconv.decode(bytes, "GB18030")).toBe("# 新的中文注释\nx = 1\n");
-    expect(bytes.equals(Buffer.from("# 新的中文注释\nx = 1\n", "utf-8"))).toBe(false);
-  });
-
-  it("preserves CRLF line endings through an edit round-trip", async () => {
-    writeFileSync(join(root, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GB18030" }));
-    const f = join(root, "crlf.py");
-    writeFileSync(f, iconv.encode("第一行\r\n第二行\r\n", "GB18030"));
-    const ops = makeEditOperations();
-
-    const utf8 = (await ops.readFile(f)).toString("utf-8");
-    const edited = utf8.replace("第二行", "改后的第二行");
-    await ops.writeFile(f, edited);
-
-    const decoded = iconv.decode(readFileSync(f), "GB18030");
-    expect(decoded).toBe("第一行\r\n改后的第二行\r\n");
-  });
-
-  it("passthrough: edits a UTF-8 file (no config) staying UTF-8", async () => {
-    const f = join(root, "plain.txt");
-    writeFileSync(f, "hello 世界\n", "utf-8");
-    const ops = makeEditOperations();
-
-    const utf8 = (await ops.readFile(f)).toString("utf-8");
-    expect(utf8).toBe("hello 世界\n");
-    await ops.writeFile(f, utf8.replace("世界", "world"));
-
-    expect(readFileSync(f).toString("utf-8")).toBe("hello world\n");
-  });
-});
-
 describe("integration: wrapped edit tool", () => {
   it("execute() via the wrapped def edits a GB18030 file and returns diff", async () => {
     putConfig(root);
     const f = join(root, "wrapped.py");
     writeFileSync(f, iconv.encode("# 旧的注释\nx = 1\n", "GB18030"));
 
-    const baseDef = createEditToolDefinition(root, { operations: makeEditOperations() });
-    const def = wrapEditToolWithEncodingPreview(baseDef, makeEditOperations(), root);
+    const def = createCharsetEditDefinition(root, createReadScope());
     const res = await def.execute(
       "call-x",
       { path: f, edits: [{ oldText: "旧的注释", newText: "新的中文注释" }] },
@@ -205,8 +152,9 @@ describe("混合换行拦截", () => {
     gbkCfg(root);
     const f = join(root, "mix2.c");
     writeFileSync(f, iconv.encode("/* 中文 */\r\nint a;\n", "GBK"));
-    const editOps = makeEditOperations();
-    await expect(editOps.readFile(f)).rejects.toThrow(/混合换行/);
+    await expect(createCharsetEditDefinition(root, createReadScope()).execute(
+      "mixed", { path: f, edits: [{ oldText: "int a", newText: "int b" }] }, undefined, undefined, undefined as never,
+    )).rejects.toThrow(/混合换行/);
     const out = await makeReadOperations().readFile(f);
     expect(out.toString("utf-8")).toBe("/* 中文 */\r\nint a;\n");
   });

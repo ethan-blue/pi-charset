@@ -532,7 +532,7 @@ function validateConfig(parsed: Record<string, unknown>, where: string): { confi
   return { config: merged, warnings };
 }
 
-async function loadConfigInDir(dir: string): Promise<CacheEntry | null> {
+async function loadConfigInDir(dir: string, fresh = false): Promise<CacheEntry | null> {
   const cKey = normalizePathKey(dir);
   const cached = dirCache.get(cKey);
   const found = await resolveConfigPath(dir);
@@ -541,7 +541,7 @@ async function loadConfigInDir(dir: string): Promise<CacheEntry | null> {
     return null;
   }
   const { path: p, stat: st } = found;
-  if (cached && cached.configPath === p && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
+  if (!fresh && cached && cached.configPath === p && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
   let text: string;
   try {
     text = await readFile(p, "utf-8");
@@ -570,11 +570,11 @@ async function loadConfigInDir(dir: string): Promise<CacheEntry | null> {
   return entry;
 }
 
-export async function findNearestConfig(startDir: string): Promise<FoundConfig | null> {
+export async function findNearestConfig(startDir: string, fresh = false): Promise<FoundConfig | null> {
   let cur = path.resolve(startDir);
   const warnings: string[] = [];
   while (true) {
-    const entry = await loadConfigInDir(cur);
+    const entry = await loadConfigInDir(cur, fresh);
     if (entry) {
       if (entry.warnings.length) warnings.push(...entry.warnings);
       return { config: entry.config, configDir: cur, configPath: entry.configPath, warnings };

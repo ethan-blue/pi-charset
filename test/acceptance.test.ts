@@ -8,9 +8,9 @@ import iconv from "iconv-lite";
 import {
   createReadToolDefinition,
   createWriteToolDefinition,
-  createEditToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { makeReadOperations, makeWriteOperations, makeEditOperations, clearReadBaselines } from "../src/operations";
+import { createCharsetEditDefinition } from "../src/edit/tool";
+import { makeReadOperations, makeWriteOperations, createReadScope, clearReadBaselines } from "../src/operations";
 import { createEncodingGrepDefinition } from "../src/grep";
 import { clearConfigCache } from "../src/config";
 import { clearClassifyCache } from "../src/encoding/classify";
@@ -28,7 +28,7 @@ let files: Record<string, string>;
 let before: Record<string, string>;
 
 const readTool = () => createReadToolDefinition(process.cwd(), { operations: makeReadOperations() });
-const editTool = () => createEditToolDefinition(process.cwd(), { operations: makeEditOperations() });
+const editTool = () => createCharsetEditDefinition(process.cwd(), createReadScope());
 const writeTool = () => createWriteToolDefinition(process.cwd(), { operations: makeWriteOperations() });
 const grepTool = () => createEncodingGrepDefinition(process.cwd());
 
@@ -183,7 +183,7 @@ describe("端到端验收矩阵", () => {
     const p = files["src/gbk头.h"]!;
     await expect(
       exec(editTool(), "e", { path: p, edits: [{ oldText: "FLAG 1", newText: "FLAG 䶇" }] }),
-    ).rejects.toThrow(/闸门 1/);
+    ).rejects.toThrow(/UNENCODABLE/);
     expect(sha256(readFileSync(p))).toBe(before["src/gbk头.h"]);
   });
 

@@ -2,7 +2,7 @@ import { beforeEach, afterEach, describe, it, expect } from "vitest";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, unlinkSync, existsSync, chmodSync, statSync, symlinkSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import iconv from "iconv-lite";
-import { makeWriteOperations, makeReadOperations, makeEditOperations, clearReadBaselines, atomicReplace } from "../src/operations";
+import { makeWriteOperations, makeReadOperations, prepareEdit, createReadScope, clearReadBaselines, atomicReplace } from "../src/operations";
 import { clearConfigCache } from "../src/config";
 import { clearClassifyCache } from "../src/encoding/classify";
 import { canEncodeAll, escapeUnmappable, unmappableChars } from "../src/encoding/converter";
@@ -85,7 +85,7 @@ describe("encoding safety regressions", () => {
     putConfig(root, { sourceEncoding: "UTF-8" });
     const p = join(root, "mixed.txt"), original = Buffer.from("中文\r\n第二行\n");
     writeFileSync(p, original);
-    await expect(makeEditOperations().readFile(p)).rejects.toThrow(/混合换行/);
+    await expect(prepareEdit(p, [{ oldText: "第二行", newText: "新行" }], createReadScope())).rejects.toThrow(/混合换行/);
     await expect(makeWriteOperations().writeFile(p, "修改\n")).rejects.toThrow(/混合换行/);
     expect(readFileSync(p)).toEqual(original);
   });

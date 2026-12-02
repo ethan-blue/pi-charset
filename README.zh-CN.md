@@ -42,6 +42,10 @@
 - **闸门 2（写前往返与写后回读校验）**：落盘前在内存验证 `decode(encode(text)) === text`；落盘后回读磁盘文件核对字节与解码文本。若写后核对不一致，报错并保留磁盘现状，不执行旧备份回滚。
 - **闸门 3（未知编码与有损写入拦截）**：拦截 `BINARY` 与 `UNKNOWN` 文件写入；含非 ASCII 的 UTF-8 文件默认保持 UTF-8 写回（`protectUtf8: true`）；磁盘原字节无法在目标编码下逐字节无损回环时拒绝写入。
 
+### 精确编辑
+
+`edit` 沿用 Pi 的 `path + edits[{oldText,newText}]`。预览和执行共用匹配与编码准备；每项原文须在同一快照内唯一出现，重叠命中也计入。对行尾统一的文件兼容请求中的 CRLF/LF 写法，不会顺带修改缩进、标点或全角字符。原样替换不写盘；读取或预览过期时，重新读取并发起新编辑。详见[编辑契约与验收](./docs/zh-CN/EDIT-ENGINE.md)。
+
 ### 3. 行尾与读取基线校验
 
 - **行尾保持**：已存在文件按磁盘原有行尾（`CRLF` 或 `LF`，UTF-16 按解码后字符级识别）写回；无换行文件不追加尾部换行。
@@ -161,3 +165,5 @@ npm run verify          # 依次运行 typecheck + test + check:release
 ## 许可证
 
 [MIT](./LICENSE) © 2026 ethan-blue
+
+[编辑引擎原方案](docs/zh-CN/EDITING-PLAN.md) · [实施进度与基准](docs/zh-CN/PROGRESS.md)

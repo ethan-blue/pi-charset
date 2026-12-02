@@ -1,0 +1,32 @@
+[
+  {
+    "rowsPerFile": 96,
+    "encoding": "utf-8",
+    "observedPeakBytes": 7921664
+  },
+  {
+    "rowsPerFile": 96,
+    "encoding": "gbk",
+    "observedPeakBytes": 7950336
+  },
+  {
+    "rowsPerFile": 96,
+    "encoding": "gb18030",
+    "observedPeakBytes": 8081408
+  },
+  {
+    "rowsPerFile": 384,
+    "encoding": "utf-8",
+    "observedPeakBytes": 8265728
+  },
+  {
+    "rowsPerFile": 384,
+    "encoding": "gbk",
+    "observedPeakBytes": 8286208
+  },
+  {
+    "rowsPerFile": 384,
+    "encoding": "gb18030",
+    "observedPeakBytes": 8425472
+  }
+]

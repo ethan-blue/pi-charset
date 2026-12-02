@@ -2,17 +2,16 @@
 // - Read: single-read buffer -> image binary guard -> read plan -> decode to UTF-8 -> record SHA-1 baseline fingerprint.
 // - Write: single pre-write disk read -> write plan & Gate 3 -> Gate 1 (unmappable code points) -> line-ending & BOM restoration
 //          -> pre-write round-trip check -> SHA-1 baseline conflict check -> atomic replace -> Gate 2 (post-write read-back).
-import { readFile, mkdir, access, rename, unlink, open, stat, lstat } from "node:fs/promises";
-import { constants } from "node:fs";
+import { readFile, mkdir, access, rename, unlink, open, stat, lstat, realpath } from "node:fs/promises";
+import { constants, type Stats } from "node:fs";
 import * as path from "node:path";
 import { randomBytes, createHash } from "node:crypto";
 import type {
   ReadOperations,
   WriteOperations,
-  EditOperations,
 } from "@earendil-works/pi-coding-agent";
-import { clearConfigCache, CONFIG_FILENAME, type ResolvedConfig } from "./config";
-import { resolveReadPlan, resolveWritePlan, type WritePlan } from "./resolve";
+import { clearConfigCache, configGeneration, CONFIG_FILENAME, type ResolvedConfig } from "./config";
+import { effectiveRuleFor, resolveReadPlan, resolveWritePlan, type WritePlan } from "./resolve";
 import { normalizePathKey } from "./path-key";
 import {
   canEncodeAll,
@@ -31,6 +30,9 @@ import {
   restoreLineEndings,
   type LineEndingKind,
 } from "./encoding/line-endings";
+import iconv from "iconv-lite";
+import { planEdits, type EditReplacement, type PlannedText } from "./edit/plan";
+import { EditError } from "./edit/diagnostics";
 import { pushEncodingNote } from "./notify";
 import {
   detectSupportedImageMimeType,
@@ -49,17 +51,30 @@ const BOM_BYTES = {
  * Session start and extension reload clear the map. Do not silently evict entries:
  * that would discard external-modification conflict detection for previously read files.
  */
-const readBaselines = new Map<string, string>();
+export interface ReadScope {
+  readonly baselines: Map<string, string>;
+  epoch: number;
+}
+export const createReadScope = (): ReadScope => ({ baselines: new Map(), epoch: 0 });
+const defaultReadScope = createReadScope();
 
-function recordBaseline(key: string, hash: string): void {
-  readBaselines.set(key, hash);
+function recordBaseline(scope: ReadScope, key: string, hash: string): void {
+  scope.baselines.set(key, hash);
 }
 
-export function clearReadBaselines(): void {
-  readBaselines.clear();
+export function clearReadBaselines(scope = defaultReadScope): void {
+  scope.baselines.clear();
+  scope.epoch++;
 }
 
-const baselineKey = (absPath: string) => normalizePathKey(absPath);
+async function canonicalTarget(absPath: string): Promise<string> {
+  try {
+    return path.join(await realpath(path.dirname(absPath)), path.basename(absPath));
+  } catch {
+    return path.resolve(absPath);
+  }
+}
+const baselineKey = async (absPath: string) => normalizePathKey(await canonicalTarget(absPath));
 const sha1 = (buf: Buffer) => createHash("sha1").update(buf).digest("hex");
 
 function mixedLineEndingError(absPath: string): Error {
@@ -70,22 +85,18 @@ function mixedLineEndingError(absPath: string): Error {
   );
 }
 
-async function readAsUtf8Buffer(absPath: string, opts?: { forEdit?: boolean }): Promise<Buffer> {
+async function readAsUtf8Buffer(absPath: string, opts?: { observe?: (key: string, hash: string) => void; notify?: (note: string) => void }): Promise<Buffer> {
   const raw = await readFile(absPath);
   if (detectSupportedImageMimeType(raw)) return raw;
 
   const plan = await resolveReadPlan(absPath, raw);
-  for (const w of plan.warnings) pushEncodingNote(absPath, w);
+  const notify = opts?.notify ?? ((note: string) => pushEncodingNote(absPath, note));
+  for (const warning of plan.warnings) notify(warning);
+  if (plan.note) notify(plan.note);
   if (plan.verdict.kind === "binary") return raw;
-  // Reject mixed line endings during edit's read phase before built-in edit normalizes line endings.
-  if (opts?.forEdit && detectLineEndingKind(raw, plan.encoding) === "MIXED") throw mixedLineEndingError(absPath);
-  recordBaseline(baselineKey(absPath), sha1(raw));
-  if (plan.encoding === "UTF-8" || plan.encoding === "BINARY" || plan.encoding === "UNKNOWN") {
-    return plan.note ? Buffer.concat([raw, Buffer.from(`\n\n${plan.note}\n`, "utf-8")]) : raw;
-  }
-  const text = decodeToUtf8(raw, plan.encoding);
-  const out = Buffer.from(text, "utf-8");
-  return plan.note ? Buffer.concat([out, Buffer.from(`\n\n${plan.note}\n`, "utf-8")]) : out;
+  if (opts?.observe) opts.observe(await baselineKey(absPath), sha1(raw));
+  if (plan.encoding === "UTF-8" || plan.encoding === "BINARY" || plan.encoding === "UNKNOWN") return raw;
+  return Buffer.from(decodeToUtf8(raw, plan.encoding), "utf-8");
 }
 
 function isNotFound(e: unknown): boolean {
@@ -282,14 +293,17 @@ export interface WriteSeam {
 
 export const defaultWriteSeam: WriteSeam = { writeBytes: atomicReplace };
 
-async function writeEncoded(absPath: string, utf8content: string, seam: WriteSeam = defaultWriteSeam): Promise<void> {
-  await withPathLock(absPath, () => writeEncodedLocked(absPath, utf8content, seam));
+async function writeEncoded(absPath: string, utf8content: string, seam: WriteSeam = defaultWriteSeam, scope = defaultReadScope): Promise<void> {
+  const epoch = scope.epoch;
+  await withPathLock(absPath, () => writeEncodedLocked(absPath, utf8content, seam, scope, epoch));
 }
 
 async function writeEncodedLocked(
   absPath: string,
   utf8content: string,
   seam: WriteSeam,
+  scope: ReadScope,
+  epoch: number,
 ): Promise<void> {
   // Single pre-write disk read shared across plan resolution, line-ending detection, and SHA-1 baseline check.
   const prevRaw = await readExistingOrNull(absPath);
@@ -301,7 +315,8 @@ async function writeEncodedLocked(
   if (g1.note) pushEncodingNote(absPath, g1.note);
   const { bytes, text, bomLen } = encodeForWrite(plan, g1.encoding, g1.text, absPath, prevRaw);
 
-  const remembered = readBaselines.get(baselineKey(absPath));
+  const key = await baselineKey(absPath);
+  const remembered = scope.baselines.get(key);
   if (remembered !== undefined) {
     if (prevRaw === null) {
       throw new Error(
@@ -338,39 +353,32 @@ async function writeEncodedLocked(
       );
     }
   }
-  afterWrite(absPath, bytes);
+  afterWrite(absPath, bytes, scope, key, epoch);
 }
 
-function afterWrite(absPath: string, written: Buffer | null): void {
+function afterWrite(absPath: string, written: Buffer, scope: ReadScope, key: string, epoch: number): void {
   invalidateClassifyCache(absPath);
-  const k = baselineKey(absPath);
-  if (written === null) readBaselines.delete(k);
-  else recordBaseline(k, sha1(written));
+  if (scope.epoch === epoch) recordBaseline(scope, key, sha1(written));
   if (path.basename(absPath) === CONFIG_FILENAME) {
     clearConfigCache();
   }
 }
 
-export function makeReadOperations(): ReadOperations {
+export function makeReadOperations(
+  observe: (key: string, hash: string) => void = (key, hash) => recordBaseline(defaultReadScope, key, hash),
+  notify?: (note: string) => void,
+): ReadOperations {
   return {
-    readFile: (absPath) => readAsUtf8Buffer(absPath),
+    readFile: (absPath) => readAsUtf8Buffer(absPath, { observe, notify }),
     access: (absPath) => access(absPath, constants.R_OK),
     detectImageMimeType: detectSupportedImageMimeTypeFromFile,
   };
 }
 
-export function makeWriteOperations(seam: WriteSeam = defaultWriteSeam): WriteOperations {
+export function makeWriteOperations(seam: WriteSeam = defaultWriteSeam, scope = defaultReadScope): WriteOperations {
   return {
-    writeFile: (absPath, content) => writeEncoded(absPath, content, seam),
+    writeFile: (absPath, content) => writeEncoded(absPath, content, seam, scope),
     mkdir: (dir) => mkdir(dir, { recursive: true }).then(() => undefined),
-  };
-}
-
-export function makeEditOperations(seam: WriteSeam = defaultWriteSeam): EditOperations {
-  return {
-    readFile: (absPath) => readAsUtf8Buffer(absPath, { forEdit: true }),
-    writeFile: (absPath, content) => writeEncoded(absPath, content, seam),
-    access: (absPath) => access(absPath, constants.R_OK | constants.W_OK),
   };
 }
 
@@ -382,6 +390,11 @@ function isTransientLockError(e: unknown): boolean {
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+function temporaryWriteFailure(error: unknown, isEdit: boolean): unknown {
+  return isEdit
+    ? new EditError("TEMP_WRITE_FAILED", `Could not prepare the temporary file. Target was not replaced: ${String(error)}`)
+    : error;
+}
 
 /**
  * Atomic file replacement via same-directory temp file + fsync + rename with Windows transient-lock retries.
@@ -397,6 +410,10 @@ export async function atomicReplace(
   absPath: string,
   bytes: Buffer,
   expectedPrevRaw?: Buffer | null,
+  beforeRename?: () => Promise<void>,
+  signal?: AbortSignal,
+  renameFile = rename,
+  openTemp = open,
 ): Promise<void> {
   let existingMode: number | undefined;
   try {
@@ -419,32 +436,42 @@ export async function atomicReplace(
   const tmp = `${absPath}.${randomBytes(6).toString("hex")}.pi-charset.tmp`;
   const openMode = existingMode !== undefined ? existingMode & 0o777 : undefined;
   // Exclusive creation avoids following an unexpected existing temporary path.
-  const fh = await open(tmp, "wx", openMode);
+  let fh: Awaited<ReturnType<typeof open>>;
+  try {
+    fh = await openTemp(tmp, "wx", openMode);
+  } catch (error) {
+    throw temporaryWriteFailure(error, !!beforeRename);
+  }
   try {
     try {
-      await fh.writeFile(bytes);
-      if (existingMode !== undefined) await fh.chmod(existingMode & 0o7777);
-      await fh.sync();
-    } finally {
-      await fh.close();
+      try {
+        await fh.writeFile(bytes);
+        if (existingMode !== undefined) await fh.chmod(existingMode & 0o7777);
+        await fh.sync();
+      } finally {
+        await fh.close();
+      }
+    } catch (error) {
+      throw temporaryWriteFailure(error, !!beforeRename);
     }
 
     for (let i = 0; ; i++) {
       // Recheck on every attempt, including after a Windows lock retry. This is
       // conflict detection, not a cross-process compare-and-swap guarantee.
+      await beforeRename?.();
       if (expectedPrevRaw !== undefined) {
         const current = await readExistingOrNull(absPath);
         const mismatch = expectedPrevRaw === null
           ? current !== null
           : current === null || !current.equals(expectedPrevRaw);
         if (mismatch) {
-          throw new Error(
-            `拒写 ${absPath}：落盘前复核发现文件已被外部进程修改或删除。请重新读取确认后再操作。`,
-          );
+          const message = `拒写 ${absPath}：落盘前复核发现文件已被外部进程修改或删除。请重新读取确认后再操作。`;
+          throw beforeRename ? new EditError("STALE_PLAN", message) : new Error(message);
         }
       }
+      checkEditAbort(signal);
       try {
-        await rename(tmp, absPath);
+        await renameFile(tmp, absPath);
         return;
       } catch (e) {
         if (i >= RENAME_RETRY_MS.length - 1 || !isTransientLockError(e)) throw e;
@@ -462,7 +489,7 @@ const pathLocks = new Map<string, Promise<void>>();
 
 /** Serialize async operations targeting the same file path (case-folded on Windows, case-sensitive on POSIX). */
 export async function withPathLock<T>(absPath: string, fn: () => Promise<T>): Promise<T> {
-  const k = normalizePathKey(absPath);
+  const k = await baselineKey(absPath);
   const tail = pathLocks.get(k) ?? Promise.resolve();
   const run = tail.then(fn, fn);
   const guard = run.then(
@@ -475,4 +502,183 @@ export async function withPathLock<T>(absPath: string, fn: () => Promise<T>): Pr
   } finally {
     if (pathLocks.get(k) === guard) pathLocks.delete(k);
   }
+}
+
+type FileIdentity = { readonly dev: number; readonly ino: number };
+const sameIdentity = (a: FileIdentity, b: FileIdentity) => a.dev === b.dev && a.ino === b.ino;
+
+export interface FileSnapshot {
+  readonly absPath: string;
+  readonly key: string;
+  readonly raw: Buffer;
+  readonly text: string;
+  readonly encoding: string;
+  readonly bomLength: number;
+  readonly version: string;
+  readonly generation: number;
+  readonly rule: ResolvedConfig;
+  readonly identity: FileIdentity;
+}
+
+function assertEditableFile(st: Stats, absPath: string): void {
+  if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || (st.mode & 0o222) === 0) {
+    throw new EditError("UNSUPPORTED_FILE", `Expected a regular writable file with no symbolic or hard links: ${absPath}`);
+  }
+}
+
+function encodeExact(text: string, encoding: string): Buffer {
+  return encoding === "UTF-8" ? Buffer.from(text, "utf8") : encodeFromUtf8(text, encoding);
+}
+
+function decodeExact(bytes: Buffer, encoding: string): string {
+  return encoding === "UTF-8" ? bytes.toString("utf8") : iconv.decode(bytes, encoding, { stripBOM: false });
+}
+
+export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<FileSnapshot> {
+  const generation = configGeneration();
+  const resolved = await canonicalTarget(absPath);
+  const key = normalizePathKey(resolved);
+  let raw: Buffer;
+  let identity: FileIdentity;
+  try {
+    const initial = await lstat(resolved);
+    assertEditableFile(initial, absPath);
+    await access(resolved, constants.R_OK | constants.W_OK);
+    const fh = await open(resolved, "r");
+    try {
+      const before = await fh.stat();
+      if (!sameIdentity(initial, before)) throw new EditError("STALE_PLAN", "File identity changed during snapshot.");
+      raw = await fh.readFile();
+      const after = await fh.stat();
+      if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) {
+        throw new EditError("STALE_PLAN", "File changed during snapshot.");
+      }
+      identity = { dev: after.dev, ino: after.ino };
+    } finally {
+      await fh.close();
+    }
+  } catch (error) {
+    if (error instanceof EditError) throw error;
+    if (isNotFound(error) && scope.baselines.has(key)) {
+      throw new EditError("STALE_READ", `Previously read file is missing: ${absPath}. Re-read it before editing.`);
+    }
+    throw new EditError(isNotFound(error) ? "NOT_FOUND" : "UNSUPPORTED_FILE", `Cannot open ${absPath}: ${String(error)}`);
+  }
+  const version = sha1(raw);
+  const observed = scope.baselines.get(key);
+  if (observed !== undefined && observed !== version) {
+    throw new EditError("STALE_READ", `File changed after the last read: ${absPath}. Re-read it before editing.`);
+  }
+  const plan = await resolveReadPlan(resolved, raw, true);
+  if (plan.verdict.kind === "binary" || plan.verdict.kind === "unknown" || detectSupportedImageMimeType(raw)) {
+    throw new EditError("UNSUPPORTED_FILE", plan.note ?? `File encoding is not known text: ${absPath}`);
+  }
+  // ASCII is compatible with several encodings; choose the scope's write policy only when the existing bytes agree.
+  const encoding = plan.verdict.kind === "ascii"
+    ? normalizeEncoding(plan.rule.writeEncoding || plan.rule.sourceEncoding) : plan.verdict.encoding;
+  const candidateBom =
+    encoding === "UTF-8" ? BOM_BYTES.utf8 :
+    encoding === "UTF-16LE" ? BOM_BYTES.utf16le :
+    encoding === "UTF-16BE" ? BOM_BYTES.utf16be : undefined;
+  const bomLength = candidateBom && raw.subarray(0, candidateBom.length).equals(candidateBom) ? candidateBom.length : 0;
+  const body = raw.subarray(bomLength);
+  const text = decodeExact(body, encoding);
+  if (!isWellFormed(text) || plan.verdict.hasFffd || !encodeExact(text, encoding).equals(body)) {
+    throw new EditError("UNSUPPORTED_FILE", `Original bytes do not round-trip as ${encoding}: ${absPath}`);
+  }
+  if (plan.encoding !== encoding && !(plan.verdict.kind === "ascii" && text === raw.toString("utf8"))) {
+    throw new EditError("UNSUPPORTED_FILE", `Read encoding ${plan.encoding} conflicts with source encoding ${encoding}: ${absPath}`);
+  }
+  if (generation !== configGeneration()) throw new EditError("STALE_PLAN", "Encoding configuration changed during snapshot.");
+  return { absPath: resolved, key, raw, text, encoding, bomLength, version, generation, rule: plan.rule, identity };
+}
+
+export async function prepareEdit(absPath: string, edits: readonly EditReplacement[], scope: ReadScope) {
+  const snapshot = await loadSnapshot(absPath, scope);
+  return prepareEditOutput(snapshot, planEdits(snapshot.text, edits));
+}
+
+export function prepareEditOutput(snapshot: FileSnapshot, plan: PlannedText) {
+  if (plan.before !== snapshot.text) throw new EditError("STALE_PLAN", "The text plan was built from a different snapshot.");
+  if (!plan.changed) return { snapshot, plan, bytes: snapshot.raw };
+  const body = encodeExact(plan.after, snapshot.encoding);
+  if (decodeExact(body, snapshot.encoding) !== plan.after) {
+    const bad = unmappableChars(plan.after, snapshot.encoding);
+    throw new EditError("UNENCODABLE", `Replacement is not lossless in ${snapshot.encoding}: ${charListMessage(bad.slice(0, 12))}`);
+  }
+  if (snapshot.encoding === "UTF-8" && snapshot.bomLength === 0 && body.subarray(0, 3).equals(BOM_BYTES.utf8)) {
+    throw new EditError("UNENCODABLE", "A leading U+FEFF would introduce a BOM into a file without one.");
+  }
+  // Some legacy codecs combine adjacent code points. Reject edits crossing an encoding boundary.
+  if (!["UTF-8", "UTF-16LE", "UTF-16BE", "GBK", "GB2312", "GB18030"].includes(snapshot.encoding)) {
+    const original: Buffer[] = [];
+    const edited: Buffer[] = [];
+    let end = 0;
+    for (const edit of plan.ranges) {
+      const untouched = encodeExact(plan.before.slice(end, edit.start), snapshot.encoding);
+      original.push(untouched, encodeExact(plan.before.slice(edit.start, edit.end), snapshot.encoding));
+      edited.push(untouched, encodeExact(edit.text, snapshot.encoding));
+      end = edit.end;
+    }
+    const tail = encodeExact(plan.before.slice(end), snapshot.encoding);
+    original.push(tail);
+    edited.push(tail);
+    if (!Buffer.concat(original).equals(snapshot.raw.subarray(snapshot.bomLength)) || !Buffer.concat(edited).equals(body)) {
+      throw new EditError("UNENCODABLE", "Replacement crosses an encoding boundary and could change bytes outside the edit.");
+    }
+  }
+  const bytes = snapshot.bomLength ? Buffer.concat([snapshot.raw.subarray(0, snapshot.bomLength), body]) : body;
+  return { snapshot, plan, bytes };
+}
+
+export type PreparedEdit = Awaited<ReturnType<typeof prepareEdit>>;
+
+export function checkEditAbort(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new EditError("CANCELLED", "Operation cancelled before replacement.");
+}
+
+export async function commitPlanLocked(
+  prepared: PreparedEdit, scope: ReadScope, epoch: number, signal?: AbortSignal,
+  replace = atomicReplace,
+): Promise<void> {
+  checkEditAbort(signal);
+  if (scope.epoch !== epoch) throw new EditError("STALE_PLAN", "Session changed during edit.");
+  const { snapshot: s, plan, bytes } = prepared;
+  const abs = s.absPath;
+  const guard = async () => {
+    checkEditAbort(signal);
+    if (scope.epoch !== epoch || s.generation !== configGeneration()) {
+      throw new EditError("STALE_PLAN", "Session or encoding configuration changed during edit.");
+    }
+    const [current, currentRule] = await Promise.all([lstat(abs).catch(() => null), effectiveRuleFor(abs, s.raw, true)]);
+    if (!current || !sameIdentity(s.identity, current)) throw new EditError("STALE_PLAN", "Target file identity changed.");
+    assertEditableFile(current, abs);
+    if (JSON.stringify(currentRule) !== JSON.stringify(s.rule)) {
+      throw new EditError("STALE_PLAN", "Encoding configuration changed during edit.");
+    }
+    if (scope.epoch !== epoch || s.generation !== configGeneration()) {
+      throw new EditError("STALE_PLAN", "Session or encoding configuration changed during edit.");
+    }
+    const observed = scope.baselines.get(s.key);
+    if (observed !== undefined && observed !== s.version) throw new EditError("STALE_READ", "Observed source version changed.");
+    checkEditAbort(signal);
+  };
+  if (!plan.changed) {
+    await guard();
+    const current = await readFile(abs).catch(() => null);
+    if (!current?.equals(s.raw)) throw new EditError("STALE_PLAN", "File changed while checking the no-op.");
+    checkEditAbort(signal);
+    return;
+  }
+  try {
+    await replace(abs, bytes, s.raw, guard, signal);
+  } catch (error) {
+    if (error instanceof EditError) throw error;
+    throw new EditError("COMMIT_UNKNOWN", `Replacement did not report success. Re-read before retrying: ${String(error)}`, "unknown");
+  }
+  const written = await readFile(abs).catch(() => null);
+  if (!written?.equals(bytes)) {
+    throw new EditError("VERIFY_FAILED", "Replacement already ran, but read-back differs or failed. Disk was not rolled back; re-read.", "unknown");
+  }
+  afterWrite(abs, bytes, scope, s.key, epoch);
 }

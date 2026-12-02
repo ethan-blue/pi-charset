@@ -4,6 +4,8 @@ English | [简体中文](./zh-CN/CONFIG-GUIDE.md)
 
 ---
 
+**Exact edit:** `edit` keeps the detected encoding and original BOM and always verifies written bytes. Explicit whole-file conversion, `unmappable` fallbacks, and `verifyWrite: false` belong to `write`, not `edit`. For pure ASCII targets, `edit` can adopt the configured or inferred scope encoding only when existing bytes remain identical. See [the edit contract](./EDIT-ENGINE.md).
+
 ## 1. Quick Initialization & Scaffolding
 
 Inside a Pi session, scaffold `.pi-charset.json` directly without looking up package paths (updates take effect immediately without restarting Pi):

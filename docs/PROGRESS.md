@@ -1,0 +1,171 @@
+# Implementation and benchmark record
+
+## Dense grep handoff · 2026-12-02
+
+The registered grep test generates three Chinese-named C files, 96 adjacent matching lines each, CRLF with no final newline, in UTF-8, GBK and GB18030. Six (limit, context) pairs cover (1,1), (95,0), (96,1), (97,2), (289,0), (289,64). It compares the complete tool response and truncation metadata against independently rendered blocks, including overlapping context, paths, order and line numbers. The existing byte-split regression remains in the suite.
+
+At context 64, 288 hits expanded to 867,795 UTF-8 bytes and the host returned 51,171 bytes of that text. The formatter now joins at most the 51,200-byte budget plus the first overflowing record, and continues counting the full output for metadata. This bounds the joined text. Peak process memory was not measured.
+
+[Windows samples](../test/perf/results/windows-dense-search.json) contain two baseline runs (a1/a2) and two modified runs (b1/b2), six sweeps each on Pi 1.4.0. Sample zero is the first sweep in a fresh test process with uncontrolled OS cache. The first high-context observations were 52.51/51.79 ms before and 53.93/52.34 after. For the five warm sweeps, per-run median total time was 47.28/47.98 ms before and 52.29/51.27 after. Child lifetime was 33.71/34.83 → 34.70/34.83 ms, stdout callbacks 9.80/9.58 → 10.27/10.08 ms and post-close work 8.88/9.74 → 10.88/11.13 ms. Child and callback spans overlap. With context zero, modified total was 45.13/43.25 ms and post-close 3.91/4.06 ms. High-context warm runs made five fixture reads over three files. Read time includes I/O; probing and decoding were not separately timed.
+
+Run from the repository root to regenerate the fixture and timings:
+
+```powershell
+$env:CHARSET_DENSE_TIMINGS = Join-Path $env:TEMP 'dense-search.json'
+npx --no-install vitest run test/host-integration.test.ts -t "checks dense grep"
+Remove-Item Env:CHARSET_DENSE_TIMINGS
+```
+
+Windows verify passed on Pi 0.84.0, 1.4.0 and 1.7.0 with 318 passed and six skipped per host. The final joined-string size assertion also passed in the working copy. Future performance work should profile byte counting after overflow if representative workloads show a latency issue, retaining exact metadata. Production samples and paid model comparisons remain pending authorization.
+
+## Local handoff · 2026-12-02
+
+Start with [the historical design](EDITING-PLAN.md), then read the measured results below. The final 0.1.5-rc.1 working-tree source passed the full Windows gate on Pi 0.84.0, 1.4.0 and 1.7.0 separately. Each host passed type checking, 316 tests (six skipped), and package verification covering 25 Markdown files. The suite checks the installed host version against PI_HOST_VERSION. Timings below were measured on Pi 1.4.0.
+
+The registered grep UTF-8 boundary regression feeds real rg JSON stdout to the existing stream decoder one byte at a time, including every byte of the Chinese filename and line text. It requires the exact output `控制.c:2: 控制 NEEDLE`. Run `npx --no-install vitest run test/host-integration.test.ts -t "keeps Chinese grep"`. This test-only follow-up passed on Windows Pi 1.4.0 (317 passed, six skipped); the three-host counts above precede this additional assertion.
+
+1. Run `git status --short --branch` and `git diff --check`. Include untracked implementation and test files when copying this uncommitted candidate. Preserve existing local work.
+2. For correctness, run `npm run verify`. To reproduce the host matrix on Altior with its populated npm cache, run the PowerShell block below from the repository root. It installs only inside a fresh local temporary copy.
+3. For search timings, use the workload-specific commands below. The tests synthesize their own fixtures. Raw millisecond samples for eight runs are in `test/perf/results/windows-search.json`: lookup is the 256-file workload, tree is the 2,048-file lifecycle comparison (a = before, b = after), and content is the paired rg replay. In each series the first element is the first observation.
+4. Ordinary literal search, filename lookup, verified result limits, child termination and the low-hit multi-pass regex investigation are closed. Reopen only on a reproducible correctness failure or representative high-hit/context-heavy measurements showing substantial extension-side work. Production samples and paid model comparisons remain outstanding.
+
+```powershell
+$root = (Get-Location).Path
+$copy = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("pi-charset-" + [guid]::NewGuid()))
+git ls-files --cached --others --exclude-standard -- . ':(exclude).alma-snapshots/**' | ForEach-Object {
+    if (Test-Path -LiteralPath $_ -PathType Leaf) {
+        $target = Join-Path $copy.FullName $_
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) | Out-Null
+        [IO.File]::Copy((Join-Path $root $_), $target)
+    }
+}
+Push-Location $copy.FullName
+$priorHost = $env:PI_HOST_VERSION
+try {
+    npm ci --offline --no-audit --no-fund
+    if ($LASTEXITCODE) { throw "npm ci failed" }
+    foreach ($v in '1.4.0','0.84.0','1.7.0') {
+        if ($v -ne '1.4.0') {
+            npm install --offline --no-audit --no-fund --no-save --package-lock=false "@earendil-works/pi-ai@$v" "@earendil-works/pi-tui@$v" "@earendil-works/pi-coding-agent@$v"
+            if ($LASTEXITCODE) { throw "install failed for $v" }
+        }
+        $env:PI_HOST_VERSION = $v
+        npm run verify
+        if ($LASTEXITCODE) { throw "verify failed for $v" }
+    }
+} finally {
+    $env:PI_HOST_VERSION = $priorHost
+    Pop-Location
+}
+```
+
+## Editing engine
+
+Candidate 0.1.5-rc.1 passed local Windows verification with Pi 0.84.0, 1.4.0 and 1.7.0, each with 312 passing and four skipped tests before the grep change. Native sharing-lock and synthetic GBK/CRLF cases passed. Offline Pi 1.7.0 loaded the extension from the working tree. All 36 edit scenarios met the +20% p95 budget in a baseline/candidate/candidate/baseline comparison (60 warm samples per version per scenario). The largest increase was 12.27 to 12.97 ms. Production samples and paid model comparisons remain pending.
+
+After the grep change, the working tree passed type checking, 313 tests (four skipped), and the release check covering 25 Markdown files and package contents.
+
+## Search
+
+Pi registers `grep` through `createEncodingGrepDefinition`. It discovers ripgrep, applies configured encoding passes, validates each hit against the classified file, and formats context and limits. An unavailable ripgrep or search path delegates to Pi's built-in grep. File-name lookup uses the host's existing tools.
+
+The measured change concerns regex hits from a mismatched decoding pass. They are always rejected. Checking regex mode before loading source lines eliminates an entire file read, decode and split on the first such hit per file. Literal verification, file classification and subsequent encoding passes still run as before.
+
+| Windows run | First query (ms) | Warm p50 (ms) | Warm p95 (ms) | Warm min–max (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Before | 425.9 | 364.5 | 378.5 | 351.7–378.5 |
+| After | 116.5 | 81.1 | 96.8 | 76.4–96.8 |
+| After, repeat | 120.0 | 82.1 | 99.6 | 77.9–99.6 |
+
+Node 24.18.0, one machine. Each process generated 32 UTF-8 files of 90,000 CRLF filler lines plus one marker, and one GBK file with a real hit. The query deliberately produces wrong-pass hits in UTF-8 files. The first query clears extension caches; OS disk caches are uncontrolled. Each row includes 15 subsequent queries. Nearest-rank p95 is the maximum with this sample size. Timing covers the registered tool's execute method, including rg startup and output formatting. Ordinary single-pass and filename-search workloads were not timed.
+
+To reproduce, set `CHARSET_GREP_TIMINGS` to a fresh output JSON path and run `npx --no-install vitest run test/perf/grep-mismatched-pass.test.ts`. Element zero is the first query. Remaining elements are warm timings in milliseconds. Without the variable, the test uses a small fixture and checks exact context, line numbers, the match limit and GBK bytes.
+
+<details>
+<summary>Raw query timings (ms)</summary>
+
+```json
+{"before":[425.88,378.46,376.62,358.51,355.17,370.2,363.7,359.76,356.72,369.15,364.53,378.37,351.67,353.49,371.49,365.76],"after":[116.5,79.98,78.58,76.8,76.35,79.04,79.75,81.77,78.98,81.6,96.76,81.06,85.32,88.16,91.26,89.57],"after2":[119.98,80.68,99.58,78.74,80.4,82.14,77.87,80.14,80.26,82.44,82.08,84.92,87.99,99.02,87.07,81.64]}
+```
+
+</details>
+
+## Search limits and ordinary lookups
+
+In a GBK fixture, the second byte of 丂 (81 40 hex) resembles an ASCII @. Two such lines preceded real @ characters on lines 3 and 4. The old registered grep returned no match at limit 1. The fixed path validates and deduplicates streamed hits before counting them, stops rg at the accepted limit, and retains decoded lines for at most one file at a time. Regression checks cover limits 1 and 2, CRLF context, bytes, and sorted distinct results across GBK, UTF-8 and ASCII. Windows Pi 1.4.0 verification passed with 314 tests and five skipped; the optional timing test also passed separately.
+
+On the same Windows host, 256 synthetic CRLF files (half GBK and half UTF-8) contained one ASCII literal hit and one matching filename. Each of two runs issued one first query and 20 warm queries per tool, alternating extension grep and Pi find. The tools returned the expected path and grep line 2 on every call. The OS filesystem cache was uncontrolled. First-call costs include tool discovery as applicable. Warm quantiles use nearest rank.
+
+| Tool | First calls (ms) | Warm p50 (ms) | Warm p95 (ms) |
+| --- | --- | --- | --- |
+| Extension grep, literal NEEDLE | 88.4 / 93.9 | 86.6 / 88.0 | 97.1 / 108.8 |
+| Pi find, needle-*.c | 189.4 / 28.1 | 24.6 / 24.0 | 28.6 / 27.3 |
+
+```powershell
+$env:CHARSET_LOOKUP_TIMINGS = Join-Path $env:TEMP "pi-charset-lookup.json"
+npx --no-install vitest run test/host-integration.test.ts -t "measures literal"
+Remove-Item Env:CHARSET_LOOKUP_TIMINGS
+npx --no-install vitest run test/host-integration.test.ts -t "counts only verified"
+```
+
+## Large directory tree and process completion
+
+On Altior (Windows, Node 24.18.0, Pi 1.4.0), 2,048 synthetic CRLF files were split equally between GBK and UTF-8 in 32 modules three directories deep. One extra ignored file matched both queries. Every search returned exactly the visible target; grep also verified line 2. Each of four fresh test processes ran one first and ten warm queries per tool. The OS cache was uncontrolled.
+
+Before the fix, both limit-one regression runs returned after signalling rg but before its close event (0 of 1 closed). After the fix, both returned with 1 of 1 closed. The extension ignores remaining stdout after reaching the verified limit and resolves on close. The previous GBK limit regression still passes. Windows verification: 315 passed, six skipped. The opt-in benchmark passed separately.
+
+| Warm median in ms | Before, two runs | After, two runs |
+| --- | --- | --- |
+| Extension literal grep | 152.60 / 154.96 | 151.02 / 153.10 |
+| Host filename find | 26.74 / 28.62 | 27.45 / 27.94 |
+
+After the fix, first queries took 164.86 / 153.07 ms for grep and 31.64 / 29.09 ms for find. Warm maxima were 171.01 / 177.66 ms and 30.20 / 29.99 ms respectively. The full-tree query has one visible match and uses the default limit; these timings describe ordinary lookup, not the latency of stopping at the limit.
+
+Independent post-fix warm median probes (two runs, ms): uncached rg discovery 0.23 / 0.20, rg --version 8.57 / 8.22, rg --files 18.74 / 19.77, read/decode/split of the tiny GBK target 0.97 / 0.89, host find entry to fd spawn event 4.93 / 5.21, fd --version 12.30 / 12.09. Version probes include process startup and exit. Listing includes traversal and capturing paths. These overlapping probes cannot be added or subtracted to attribute the full search. No stable ordinary-query speedup was established.
+
+```powershell
+$env:CHARSET_TREE_TIMINGS = Join-Path $env:TEMP "pi-charset-tree.json"
+npx --no-install vitest run test/perf/search-tree.test.ts
+Remove-Item Env:CHARSET_TREE_TIMINGS
+```
+
+## Paired content-search timing
+
+The large-tree benchmark above now captures argv from each actual registered grep child and immediately replays the same executable and arguments against the same fixture. Two independent Windows processes each issued 11 queries per mode. The table gives the two warm medians in milliseconds after dropping the first pair. Each replay ran to completion. Registration, process observation and raw JSON capture are test-only.
+
+| Query | Registered grep | Child spawn event to close, per pass | Direct replay, per pass | Synchronous stdout callbacks |
+| --- | --- | --- | --- | --- |
+| ASCII literal | 153.85 / 155.17 | 148.61 / 149.73 | 139.71 / 140.72 | 2.51 / 2.69 |
+| Regex | 466.91 / 467.47 | 151+144+150 / 151+149+155 | 144+139+139 / 139+141+144 | 0.79 / 0.83 |
+| Regex, limit one | 407.16 / 397.53 | 147+146+99 / 149+149+98 | 141+142+136 / 141+141+139 | 2.05 / 2.39 |
+
+ASCII literals used one UTF-8 pass. Configured regex ran UTF-8, BIG5 and GB18030 in that order. Each pass produced one raw candidate; only the last pass matched the GBK file's classified encoding. A limit of one stopped that pass after validation. The ignored target stayed out. Callback spans include stream parsing and candidate validation and overlap child lifetime. The isolated tiny-file read/decode/split medians were 0.93 / 0.91 ms; cache-hit classification was not isolated from other callback work. OS caches were uncontrolled and replay always followed the registered query.
+
+Most elapsed time was inside rg content scans on this tree. The measurements do not justify another change to the matcher or decoded-file cache. Reopen this investigation if a representative synthetic workload shows callback time dominates, for example with many legitimate matches requiring context. The same PowerShell command above reproduces the new measurements. Windows verification passed 316 tests with six skipped, including checks for invalid rg syntax, expired caller deadline, accepted-hit limits and child close.
+
+## Formatter memory follow-up
+
+Windows, Node 24.18.0 and Pi 1.4.0. The probe executes the formatter extracted from the pinned baseline or working copy with decoded synthetic rows and the installed host truncation code. It omits search and decoding. Each size used eight fresh processes in ABBA ABBA order with one pre-measurement GC. The two variants produced identical content and metadata digests. Run from the repository root:
+
+```powershell
+node test/perf/grep-format-memory.mjs
+node --expose-gc test/perf/grep-format-memory.mjs bounded heavy profile
+python -X utf8 test/perf/rg-memory-win.py
+```
+
+Medians below compare original / bounded. Three files with 96 hits each and context 64 took 5.8 / 7.2 ms. Joined bytes were 867,795 / 51,207. Neither exceeded the process's earlier RSS high-water mark at the median. With 384 hits per file and context 128, elapsed time was 71.0 / 66.7 ms, joined bytes 9,089,699 / 51,230, and increases in process RSS high-water mark 67.01 / 30.97 MiB. Heap-used increases sampled at the join were 8.40 / 7.18 MiB and 50.70 / 2.40 MiB respectively. Heap, external and array-buffer values are point samples subject to GC. External allocation changes cannot be attributed to formatting. Separate standalone rg passes reported observed working-set peaks of 7.55–8.04 MiB across both sizes.
+
+The CPU sample attributed 129 ticks to anonymous frames and 13 to appendLine, including possible JIT inlining. It cannot isolate the previous end-to-end latency difference. Keep the bounded implementation. Revisit if repeated representative profiles isolate an actionable cost. Windows verify passed 318 tests, six skipped. [Paired process samples](../test/perf/results/windows-format-memory.json), [CPU sample](../test/perf/results/windows-format-profile.json), [rg samples](../test/perf/results/windows-rg-memory.json).
+
+
+## Repository sample acceptance
+
+The registered tools processed byte copies of three current working files: src/version.ts, src/grep.ts and docs/CONFIG-GUIDE.md. An independent line scan checked exact literal grep output with zero and one context line, including order, duplicate matches and exclusion of a matching .ignore decoy. A Markdown heading matched on line one. Native Pi find returned exactly the two expected TypeScript paths (membership checked without requiring host traversal order). Read matched normalized text. An isolated comment edit produced the expected bytes, repeating the obsolete edit failed without changing bytes, and the reverse edit restored the original. All three source files compared byte-for-byte equal after testing.
+
+Altior Windows, Pi 1.4.0, one targeted run in ms: grep 52.73, context grep 34.62, native find 23.88, Markdown grep 27.14, read 6.66, edit 16.20. These sequential observations do not establish a speed comparison. Full verify passed 319 tests, six skipped, including the synthetic mixed-encoding C regressions. Git listed no tracked C files. Production C and model evaluation remain outside this acceptance.
+
+```powershell
+$env:CHARSET_SELF_TIMINGS='1'
+npx --no-install vitest run test/host-integration.test.ts -t 'isolated repository samples'
+Remove-Item Env:CHARSET_SELF_TIMINGS
+```

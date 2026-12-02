@@ -1,6 +1,6 @@
 {
   "name": "pi-charset",
-  "version": "0.1.4",
+  "version": "0.1.5-rc.1",
   "description": "Encoding-aware read, write, edit, and grep extension for Pi",
   "type": "module",
   "license": "MIT",
@@ -43,6 +43,7 @@
     "CHANGELOG.zh-CN.md",
     "LICENSE",
     "docs/**/*.md",
+    "docs/zh-CN/editing-plan-architecture.png",
     "examples",
     "tools/scan-encoding.mjs"
   ],

@@ -1,0 +1,171 @@
+# 实施进度与基准记录
+
+## 高密度 grep 交接 · 2026-12-02
+
+注册 grep 回归生成三个中文名 C 文件，分别采用 UTF-8、GBK、GB18030，各有连续 96 个有效命中，使用 CRLF，末行无换行。六组（limit，context）为 (1,1)、(95,0)、(96,1)、(97,2)、(289,0)、(289,64)。独立生成预期上下文块，逐项核对完整输出、路径、行号、顺序、相邻命中的交叠上下文和截断信息。已有逐字节分块回归继续运行。
+
+context=64 时，288 个命中展开为 867,795 字节，宿主保留其中 51,171 字节。格式化器现在最多拼接 51,200 字节预算内的内容和首条超限记录；后续行继续计数，确保截断元数据准确。本次验证了拼接文本的上界，进程峰值内存尚未实测。
+
+[Windows 原始数据](../../test/perf/results/windows-dense-search.json) 包含 Pi 1.4.0 两轮基线 a1/a2 和两轮修改后 b1/b2，每轮六遍。第零遍为新测试进程首遍，操作系统缓存未清空。高上下文首次观察值前后分别为 52.51/51.79 和 53.93/52.34 ms。各轮其余五遍的热态中位数，入口总耗时由 47.28/47.98 变为 52.29/51.27 ms，子进程生命周期由 33.71/34.83 变为 34.70/34.83 ms，stdout 回调由 9.80/9.58 变为 10.27/10.08 ms，关闭后处理由 8.88/9.74 变为 10.88/11.13 ms。回调与子进程耗时有重叠。修改后 context=0 时总耗时 45.13/43.25 ms，关闭后处理 3.91/4.06 ms。大上下文热态每次读取三个夹具文件共五次；读耗时含 I/O，探测与解码尚未单独计时。
+
+在仓库根目录执行即可重新生成夹具和测量数据：
+
+```powershell
+$env:CHARSET_DENSE_TIMINGS = Join-Path $env:TEMP 'dense-search.json'
+npx --no-install vitest run test/host-integration.test.ts -t "checks dense grep"
+Remove-Item Env:CHARSET_DENSE_TIMINGS
+```
+
+Windows 上 Pi 0.84.0、1.4.0、1.7.0 分别通过 verify，各 318 项通过、6 项跳过。最终拼接字符串规模断言也已在工作副本通过。后续仅在代表性负载出现延迟问题时，分析首条超限记录之后的字节计数开销，同时保留精确元数据。生产样本与付费模型对照仍待授权。
+
+## 本地交接 · 2026-12-02
+
+从[历史原方案](EDITING-PLAN.md)进入，再按下文查阅实测结果。最终工作树的 0.1.5-rc.1 源码已在 Windows 分别通过 Pi 0.84.0、1.4.0、1.7.0 全部门槛。每个宿主均通过类型检查、316 项测试（跳过 6 项）以及覆盖 25 份 Markdown 的打包检查。测试会核对实际加载的宿主版本。下文的性能数据来自 Pi 1.4.0。
+
+新增中文路径跨块回归：通过注册的 grep 运行真实 rg，将其 JSON 输出逐字节交给现有流式解码器，覆盖文件名与命中正文中“控”的两个内部分界。断言完整输出为 `控制.c:2: 控制 NEEDLE`。复现命令为 `npx --no-install vitest run test/host-integration.test.ts -t "keeps Chinese grep"`。本轮只补测试，在 Windows Pi 1.4.0 上通过 317 项、跳过 6 项；上列三宿主数字为新增用例前的验收结果。
+
+1. 先执行 `git status --short --branch` 和 `git diff --check`。复制这个尚未提交的候选版时，包含新增源码、测试和文档，并保留已有本地改动。
+2. 正常验收运行 `npm run verify`。在已有依赖缓存的 Altior 上，从仓库根目录运行下方 PowerShell，即可在新建的本地临时副本内离线复验三个宿主。
+3. 性能复现按下文各场景命令执行，夹具由测试现场生成。八轮逐次毫秒数据保存在 `test/perf/results/windows-search.json`。lookup 是 256 文件场景，tree 是 2,048 文件的进程收尾对比（a 为修复前、b 为修复后），content 是相同 rg 命令的配对回放。每个数组首项为首次观测。
+4. 普通字面量搜索、文件名查找、有效命中上限、进程收尾和低命中多编码正则均已收口。仅在可复现的正确性失败，或有代表性的高命中、大上下文语料测出扩展侧显著开销时重开。真实生产样本与付费模型对照仍待验证。
+
+```powershell
+$root = (Get-Location).Path
+$copy = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("pi-charset-" + [guid]::NewGuid()))
+git ls-files --cached --others --exclude-standard -- . ':(exclude).alma-snapshots/**' | ForEach-Object {
+    if (Test-Path -LiteralPath $_ -PathType Leaf) {
+        $target = Join-Path $copy.FullName $_
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) | Out-Null
+        [IO.File]::Copy((Join-Path $root $_), $target)
+    }
+}
+Push-Location $copy.FullName
+$priorHost = $env:PI_HOST_VERSION
+try {
+    npm ci --offline --no-audit --no-fund
+    if ($LASTEXITCODE) { throw "npm ci failed" }
+    foreach ($v in '1.4.0','0.84.0','1.7.0') {
+        if ($v -ne '1.4.0') {
+            npm install --offline --no-audit --no-fund --no-save --package-lock=false "@earendil-works/pi-ai@$v" "@earendil-works/pi-tui@$v" "@earendil-works/pi-coding-agent@$v"
+            if ($LASTEXITCODE) { throw "install failed for $v" }
+        }
+        $env:PI_HOST_VERSION = $v
+        npm run verify
+        if ($LASTEXITCODE) { throw "verify failed for $v" }
+    }
+} finally {
+    $env:PI_HOST_VERSION = $priorHost
+    Pop-Location
+}
+```
+
+## 编辑引擎
+
+[历史方案](EDITING-PLAN.md)记录了设计时的判断和验收条件。候选版 0.1.5-rc.1 已在 Windows 上完成编辑验收。搜索改动前，Pi 0.84.0、1.4.0、1.7.0 各通过 312 项、跳过 4 项。原生共享锁与合成 GBK/CRLF 用例通过，本机 Pi 1.7.0 离线加载工作副本成功。按基线、候选、候选、基线顺序实测，每版本每场景合并 60 个热样本，36 组编辑均满足 p95 增幅不超过 20% 的门槛。最高增幅对应 12.27 至 12.97 ms。真实生产样本与付费模型对照仍待验证。
+
+本轮搜索改动后，工作副本通过类型检查、313 项测试（4 项跳过）及发布检查。发布检查覆盖 25 份 Markdown 文档和打包产物。
+
+## 搜索
+
+Pi 通过 `createEncodingGrepDefinition` 注册内容搜索工具 `grep`。扩展定位 ripgrep，按配置运行各编码轮次，结合文件分类核实命中，再输出上下文及截断提示。找不到 ripgrep 或搜索路径时委托 Pi 内置 grep。按文件名查找沿用宿主工具。
+
+本轮优化针对错误编码轮次出现的正则命中。原逻辑最终会拒绝这类命中，但此前会读取、解码并切分整个文件。将已有的正则判断提前后，同一查询中首次遇到此类文件即可省去这三步。字面量的原文复核、文件分类与后续编码轮次均保留。
+
+| Windows 测量 | 首次查询（ms） | 热态 p50（ms） | 热态 p95（ms） | 热态范围（ms） |
+| --- | ---: | ---: | ---: | ---: |
+| 优化前 | 425.9 | 364.5 | 378.5 | 351.7–378.5 |
+| 优化后 | 116.5 | 81.1 | 96.8 | 76.4–96.8 |
+| 优化后复测 | 120.0 | 82.1 | 99.6 | 77.9–99.6 |
+
+同一台 Windows 电脑、Node 24.18.0。每个进程生成 32 个 UTF-8 文件，每个含 90,000 行 CRLF 填充和一个标记，另生成一个含真实匹配行的 GBK 文件。正则刻意使 UTF-8 文件在错误编码轮次产生候选。首次查询清空扩展缓存，操作系统磁盘缓存未控制。每轮随后执行 15 次热查询；按最近秩算法，15 个样本的 p95 为最大值。计时覆盖注册工具的执行入口、rg 启动和输出格式化。普通单轮字面量查询和文件名查找尚无本轮计时数据。
+
+复现时将 `CHARSET_GREP_TIMINGS` 设为新的 JSON 输出路径，运行 `npx --no-install vitest run test/perf/grep-mismatched-pass.test.ts`。数组首项为首次查询，其余为热查询，单位为毫秒。未设置变量时以小语料回归，断言输出上下文、行号、匹配上限和 GBK 原始字节。
+
+<details>
+<summary>逐次查询耗时（ms）</summary>
+
+```json
+{"before":[425.88,378.46,376.62,358.51,355.17,370.2,363.7,359.76,356.72,369.15,364.53,378.37,351.67,353.49,371.49,365.76],"after":[116.5,79.98,78.58,76.8,76.35,79.04,79.75,81.77,78.98,81.6,96.76,81.06,85.32,88.16,91.26,89.57],"after2":[119.98,80.68,99.58,78.74,80.4,82.14,77.87,80.14,80.26,82.44,82.08,84.92,87.99,99.02,87.07,81.64]}
+```
+
+</details>
+
+## 搜索上限与常用查找
+
+GBK 字符“丂”的第二个字节是十六进制 40，与 ASCII 的 @ 相同。夹具前两行含“丂”，第 3、4 行才有真正的 @。旧版注册的 grep 在 limit=1 时返回零项。修复后逐条验证并去重，凑足有效结果即停止 rg，解码行缓存最多保留一个文件。回归覆盖上限 1、2、CRLF 上下文、源文件字节，以及 GBK、UTF-8 和 ASCII 混合搜索的排序和去重。Windows Pi 1.4.0 常规验证通过 314 项，跳过 5 项；另行启用的计时测试也通过。
+
+同机生成 256 个 CRLF 文件，GBK 和 UTF-8 各半。每种工具各有一个目标。两轮测量均交替调用扩展 grep 和 Pi 内置 find，每个入口各做首次查询一次、热查询 20 次；每次都核对路径，grep 还核对第 2 行正文。未控制系统文件缓存；首次调用可能包含工具发现。热态分位数按最近秩计算。
+
+| 入口 | 两轮首次（ms） | 两轮热态 p50（ms） | 两轮热态 p95（ms） |
+| --- | --- | --- | --- |
+| 扩展 grep，字面量 NEEDLE | 88.4 / 93.9 | 86.6 / 88.0 | 97.1 / 108.8 |
+| Pi find，文件名 needle-*.c | 189.4 / 28.1 | 24.6 / 24.0 | 28.6 / 27.3 |
+
+```powershell
+$env:CHARSET_LOOKUP_TIMINGS = Join-Path $env:TEMP "pi-charset-lookup.json"
+npx --no-install vitest run test/host-integration.test.ts -t "measures literal"
+Remove-Item Env:CHARSET_LOOKUP_TIMINGS
+npx --no-install vitest run test/host-integration.test.ts -t "counts only verified"
+```
+
+## 大目录树与子进程收尾
+
+Altior 实机（Windows、Node 24.18.0、Pi 1.4.0）生成 2,048 个 CRLF 文件，GBK 与 UTF-8 各半，分布在三级目录的 32 个模块中。另有一个被忽略的文件，同时匹配内容和文件名。每次查询都只返回可见目标，grep 还核对第 2 行。四轮各启动独立测试进程，各入口每轮一次首次查询、十次热查询，未控制操作系统缓存。
+
+修复前两次 limit=1 回归都在 rg 发出 close 事件前返回（1 个子进程，0 个已关闭）；修复后两次均为 1 个已关闭。达到有效命中上限后，扩展停止处理后续输出，并等待 close 事件再返回。此前 GBK 上限回归通过。Windows 常规验证通过 315 项、跳过 6 项，可选计时另行通过。
+
+| 热态中位数（ms） | 修复前两轮 | 修复后两轮 |
+| --- | --- | --- |
+| 扩展字面量 grep | 152.60 / 154.96 | 151.02 / 153.10 |
+| 宿主文件名 find | 26.74 / 28.62 | 27.45 / 27.94 |
+
+修复后，grep 首次为 164.86 / 153.07 ms，find 首次为 31.64 / 29.09 ms。两轮热样本最大值分别为 171.01 / 177.66 ms 和 30.20 / 29.99 ms。整树计时使用默认上限，只有一个有效命中，测的是普通查询。上限收尾由单独的密集命中用例检验。
+
+修复后各项独立探针的两轮热中位数（ms）：清缓存后发现 rg 为 0.23 / 0.20，rg --version 为 8.57 / 8.22，rg --files 为 18.74 / 19.77，读取、解码并切分小型 GBK 目标文件为 0.97 / 0.89，宿主 find 入口至 fd 的 spawn 事件为 4.93 / 5.21，fd --version 为 12.30 / 12.09。版本探针包含启动和退出，列举探针包含遍历和路径输出。这些范围有重叠，不能加减得出完整内容搜索各阶段耗时。普通查询没有显示稳定加速。
+
+```powershell
+$env:CHARSET_TREE_TIMINGS = Join-Path $env:TEMP "pi-charset-tree.json"
+npx --no-install vitest run test/perf/search-tree.test.ts
+Remove-Item Env:CHARSET_TREE_TIMINGS
+```
+
+## 内容搜索配对计时
+
+上述大目录基准现会捕获注册 grep 每次启动子进程的实际参数，在同一棵目录树上立即使用同一可执行文件、同一组参数回放内容查找。两次独立 Windows 进程各为每种查询运行 11 对，去掉首对，下表是两轮热态中位数（ms）。直接回放均完整扫描。探针仅在测试中启用。
+
+| 查询 | 注册 grep | 各轮子进程从 spawn 事件到 close | 各轮直接回放 | 同步输出回调 |
+| --- | --- | --- | --- | --- |
+| ASCII 字面量 | 153.85 / 155.17 | 148.61 / 149.73 | 139.71 / 140.72 | 2.51 / 2.69 |
+| 正则 | 466.91 / 467.47 | 151+144+150 / 151+149+155 | 144+139+139 / 139+141+144 | 0.79 / 0.83 |
+| 正则，上限 1 | 407.16 / 397.53 | 147+146+99 / 149+149+98 | 141+142+136 / 141+141+139 | 2.05 / 2.39 |
+
+字面量只运行 UTF-8。配置下的正则依次运行 UTF-8、BIG5、GB18030，各产生一个原始候选；只有最后一轮与目标 GBK 文件的分类一致。上限为 1 时，最后一轮通过校验后即停止。被忽略的目标始终未计入结果。输出回调包含流式解析及候选校验，与子进程时段重叠。单独读取、解码并切分小文件为 0.93 / 0.91 ms；分类缓存命中未从回调中进一步拆分。系统磁盘缓存未控制，每对均先跑扩展再直接回放。
+
+这棵树的大部分耗时来自 rg 内容扫描，当前数据不足以支持继续修改匹配器或解码缓存。若后续具有代表性的合成语料出现大量真实命中、需要上下文，且回调耗时成为主项，再重启优化。上节 PowerShell 命令可复现。Windows 常规验证通过 316 项、跳过 6 项，覆盖无效正则、调用方截止时间已到、有效结果上限和子进程关闭。
+
+## 上下文格式化内存复核
+
+Altior Windows，Node 24.18.0，Pi 1.4.0。脚本从固定基线或工作副本提取格式化代码，输入已解码合成行，调用已安装宿主的截断实现。每种规模按 ABBA ABBA 顺序启动八个独立进程，测量前各执行一次 GC。两种实现返回文本及元数据的摘要完全一致。仓库根目录复现命令如下。
+
+```powershell
+node test/perf/grep-format-memory.mjs
+node --expose-gc test/perf/grep-format-memory.mjs bounded heavy profile
+python -X utf8 test/perf/rg-memory-win.py
+```
+
+下面的中位数依次为原实现和有界实现。三个文件各 96 个命中、context=64，格式化耗时 5.8 / 7.2 ms，拼接 867,795 / 51,207 字节，两组进程的 RSS 高水位增量中位数均为零，启动阶段已达到更高水位。各 384 个命中、context=128 时，耗时 71.0 / 66.7 ms，拼接 9,089,699 / 51,230 字节，进程 RSS 高水位增量为 67.01 / 30.97 MiB。拼接时 JS 已用堆相对起点的增量分别为 8.40 / 7.18 和 50.70 / 2.40 MiB。堆、external、arrayBuffers 均为时点采样，受 GC 影响，无法可靠归因外部缓冲区变化。另行运行的 rg 各编码进程观测到的峰值工作集为 7.55–8.04 MiB。
+
+短 CPU 剖析中匿名帧占 129 个采样点，appendLine 占 13 个，可能含 JIT 内联。该数据不足以将上轮入口延迟差额归因于精确计数，保留现有实现。后续在代表性负载的多次剖析能定位具体开销时再优化。Windows verify 318 项通过，6 项跳过。[配对原始数据](../../test/perf/results/windows-format-memory.json)、[CPU 采样](../../test/perf/results/windows-format-profile.json)、[独立 rg 采样](../../test/perf/results/windows-rg-memory.json)。
+
+
+## 仓库自身样本验收
+
+注册工具处理当前工作副本 src/version.ts、src/grep.ts 和 docs/CONFIG-GUIDE.md 的逐字节副本。独立逐行生成普通与单行上下文 grep 的完整预期输出，核对行号、顺序、重复命中及 .ignore 排除的同样命中文件；Markdown 标题命中第一行。Pi 原生 find 恰好返回两个预期 TS 路径，按成员核对，未要求宿主遍历顺序。read 与归一化文本一致。隔离副本的一处注释编辑得到预期字节，重复旧编辑被拒且字节未变，反向编辑恢复原字节。三个来源文件都通过前后逐字节比对。
+
+Altior Windows、Pi 1.4.0 单独运行一次，普通 grep 52.73 ms、上下文 grep 34.62 ms、原生 find 23.88 ms、Markdown grep 27.14 ms、read 6.66 ms、edit 16.20 ms。顺序执行的单次耗时仅供复现参考。完整 verify 通过 319 项、跳过 6 项，包含合成多编码 C 回归。Git 未列出已跟踪的 C 文件；生产 C 和模型对照仍未验证。
+
+```powershell
+$env:CHARSET_SELF_TIMINGS='1'
+npx --no-install vitest run test/host-integration.test.ts -t 'isolated repository samples'
+Remove-Item Env:CHARSET_SELF_TIMINGS
+```
