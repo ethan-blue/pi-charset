@@ -12,13 +12,15 @@ English | [简体中文](./zh-CN/COMPATIBILITY.md)
 |---|---|---|---|---|---|
 | v0.1.5-rc.1 candidate, Windows 11 / Node 24.18.0 | `0.84.0`, `1.4.0`, `1.7.0` | PASS | 325 passed, 6 skipped per host | PASS | PASS on `1.4.0` from the installed tarball |
 | v0.1.5-rc.1 candidate, Windows 11 / Node 22.23.4 | `1.4.0` | PASS | 325 passed, 6 skipped | PASS | — |
+| v0.1.5-rc.1 `8f9e98e`, GitHub Actions `ubuntu-latest` / Node 22, 24 | `0.84.0`, `1.4.0`, `1.7.0` | PASS | 326 passed, 5 skipped per job; POSIX mode and symlink cases executed | PASS | — |
+| v0.1.5-rc.1 `8f9e98e`, GitHub Actions `windows-latest` / Node 22, 24 | `1.4.0`, `1.7.0` | PASS | 325 passed, 6 skipped per job | PASS | — |
 | v0.1.2 lockfile, Windows / Node 24 | `1.4.0` | PASS | 271 passed, 2 POSIX-only tests skipped | PASS | — |
 | v0.1.1 lockfile, Windows / Node 24 | `1.4.0` | PASS | 270 passed, 2 POSIX-only tests skipped | PASS | — |
 | Historical v0.1.0 lockfile | `0.84.3` | PASS | PASS | PASS | — |
 | Local Host Junction | `1.2.0` / `1.2.0` / `1.2.0` / `1.2.0` | PASS | PASS | PASS | PASS |
 | Clean Tarball Unpack | `1.4.0` | — | — | PASS | — |
 
-See GitHub Actions for current Windows/Linux and Node 22/24 results.
+The `8f9e98e` rows come from [CI run 47277976527](https://github.com/ethan-blue/pi-charset/actions/runs/47277976527), which exercises every job in `.github/workflows/ci.yml`. The one-test difference between operating systems is the Windows-only sharing-lock case against the two POSIX-only cases in `test/regressions.test.ts`.
 
 The root `overrides` entry keeps the checkout's host dependency on a patched `undici`. npm ignores dependency-package overrides when this extension is installed into another application: update and audit your actual Pi installation separately.
 

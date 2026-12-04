@@ -2,17 +2,17 @@
 
 ## Candidate acceptance · 2026-12-03
 
-The baseline is `bed85e5` (v0.1.4). The implementation starts at local commit `202fc73` (v0.1.5-rc.1), with the acceptance changes in the working tree.
+The baseline is `bed85e5` (v0.1.4). The implementation starts at local commit `202fc73` (v0.1.5-rc.1), and the acceptance fixes are committed as `8f9e98e`.
 
 | Task | Evidence |
 | --- | --- |
 | T01 host and contract | Lockfile host and baseline are pinned. The compatibility suite asserts the active Pi version and loads the registered extension. |
 | T02–T03 planning and preview | The shared planner resolves unique non-overlapping ranges in the original snapshot. Preview and execution tests cover stale plans and changing arguments. |
 | T04–T06 observation, commit and diagnostics | Session baselines, identity checks and the atomic replacement path have conflict and fault-injection tests. Added byte-level rejection tests for edits that would classify as binary, and a budget check for JSON-escaped diagnostic excerpts. The edit contract documents recovery codes. |
-| T07 correctness and integration | Windows 11 / Node 24.18.0 passed `npm run verify` on Pi 0.84.0, 1.4.0 and 1.7.0, with 325 passing and six skipped per host. The native sharing-lock test ran. Skips were two POSIX cases and four opt-in benchmarks. Added grep checks for both UTF-16 BOM byte orders and line numbering with bare CR. |
+| T07 correctness and integration | Windows 11 / Node 24.18.0 passed `npm run verify` on Pi 0.84.0, 1.4.0 and 1.7.0, with 325 passing and six skipped per host. The native sharing-lock test ran. Skips were two POSIX cases and four opt-in benchmarks. [Hosted CI](https://github.com/ethan-blue/pi-charset/actions/runs/47277976527) on `8f9e98e` passed all seven jobs: `ubuntu-latest` with 326 passing and five skipped per job on Node 22 and 24 across Pi 0.84.0, 1.4.0 and 1.7.0, executing the POSIX mode and symlink cases; `windows-latest` with 325 passing and six skipped per job on Node 22 and 24 across Pi 1.4.0 and 1.7.0. Added grep checks for both UTF-16 BOM byte orders and line numbering with bare CR. |
 | T08 performance and packaging | Relative links are checked against the pack list. An actual tarball installed offline in a clean directory exposed all three charset commands through Pi 1.4.0 RPC. Mock GitHub CLI runs exercised the stable and prerelease flags on both create and edit paths. |
 
-Outstanding evidence includes hosted Ubuntu/Windows CI for this revision, production C samples, and paired model-task evaluation. Production samples and model runs need a corpus and evaluation parameters. The candidate has no remote release tag. Raw byte splicing, Hashline, patch input and multi-file transactions remain outside this candidate's scope.
+Outstanding evidence is production C samples and paired model-task evaluation. Both need a corpus and evaluation parameters from the project owner. The candidate has no remote release tag; tagging and publishing wait for explicit authorization. Raw byte splicing, Hashline, patch input and multi-file transactions remain outside this candidate's scope.
 
 ### Repeatable edit timing
 
