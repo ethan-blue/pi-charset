@@ -8,13 +8,28 @@ name: Bench
 
 on:
   workflow_dispatch:
+    inputs:
+      os:
+        description: Runners to use
+        type: choice
+        options: [both, ubuntu, windows]
+        default: both
+      filter:
+        description: Edit benchmark case filter (encoding:KiB:edits regex); empty runs the full grid plus the search probes
+        type: string
+        default: ""
+      runs:
+        description: Warm samples per edit benchmark cell
+        type: string
+        default: "32"
 
 permissions:
   contents: read
 
 env:
   PI_HOST_VERSION: "1.4.0"
-  CHARSET_BENCH_RUNS: "32"
+  CHARSET_BENCH_RUNS: ${{ inputs.runs || '32' }}
+  CHARSET_BENCH_FILTER: ${{ inputs.filter || '' }}
   BENCH_OUT: ${{ github.workspace }}/bench-out
   BASELINE_SHA: bed85e5367a7f6d502ac993d46571548e9ce4d63
 
@@ -23,7 +38,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: ${{ inputs.os == 'ubuntu' && fromJSON('["ubuntu-latest"]') || inputs.os == 'windows' && fromJSON('["windows-latest"]') || fromJSON('["ubuntu-latest", "windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -85,6 +100,7 @@ jobs:
         run: CHARSET_PHASES_OUT="$BENCH_OUT/edit-phases.json" node node_modules/vitest/vitest.mjs run test/perf/edit-engine-phases.bench.test.ts
 
       - name: Search probes
+        if: ${{ inputs.filter == '' }}
         shell: bash
         run: |
           CHARSET_HITS_TIMINGS="$BENCH_OUT/grep-hits.json" node node_modules/vitest/vitest.mjs run test/perf/grep-hits.test.ts

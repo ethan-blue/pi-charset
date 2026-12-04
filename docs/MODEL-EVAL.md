@@ -14,7 +14,7 @@ The [editing plan](EDITING-PLAN.md) separates engine timing from model-assisted 
 | Model | Zhipu `glm-5.3-flash`, thinking `low` (follow-ups: thinking `medium`; `glm-5.4`) |
 | Arms | `baseline`: no extension. `charset`: `-e src/index.ts` at `81b4ebd`, zero-config (no `.pi-charset.json`) |
 | Corpus | `github.com/Semi77/2026TI_gimbal` at `b163916` — a National Undergraduate Electronic Design Contest gimbal (two-axis F32C brushless motors, encoders, PID, ADC) with Chinese comments, Keil/CCS on Windows. The same tree naturally mixes 25 GBK files with 35 UTF-8 files and one file of mixed damaged bytes. CRLF throughout. Provenance and encoding census: `test/eval/corpus.json`. The corpus is not redistributed. |
-| Variants | `natural` (bytes as cloned), `utf8` (every GBK file transcoded to UTF-8), `gbk` (every UTF-8 file transcoded to GBK). The damaged file is left untouched in all three. |
+| Variants | `natural` (bytes as cloned), `utf8` (every GBK file transcoded to UTF-8), `gbk` (every UTF-8 file transcoded to GBK), `natural-config` (natural plus a root `.pi-charset.json` declaring GBK with a narrowed candidate list). The damaged file is left untouched in all of them. |
 | Tasks | 20 single-file edits with deterministic expected bytes: constants, macros, a cast, an operator, arguments, Chinese comments (GBK), a rename across three sites, two occurrences of the same text, disambiguation by neighbouring lines, a Chinese directory path and the damaged file. Reference bytes are produced by byte-level splicing, so untouched regions are the original bytes by construction. Frozen in `test/eval/tasks.json`. |
 | Repetition | 3 runs per task per arm per variant: 6 × 20 × 3 = 360 runs. Each run copies the corpus into a fresh directory and starts a new session. |
 | Outcome | `PASS` (bytes equal reference), `MOJIBAKE_*` (U+FFFD or `EF BF BD` present that was not in the original; `*_ACHIEVED` when the requested text is present), `TIMEOUT` (300 s), `UNCHANGED`, `DRIFT`, `DIVERGED`. `intact` means non-target bytes were preserved. Any change to another `.c`/`.h` file is recorded as collateral. |
@@ -60,14 +60,16 @@ Two more pairs ran on the natural variant only (60 runs each, `test/eval/results
 | charset, glm-5.3-flash, low (main) | 60 | 0 | 0 | 0 | 3.10 | 6,271 | 153 | 4.7 s |
 | charset, glm-5.3-flash, medium | 60 | 0 | 0 | 0 | 3.07 | 6,270 | 155 | 4.9 s |
 | charset, glm-5.4, low | 60 | 0 | 0 | 0 | 3.05 | 6,091 | 157 | 6.1 s |
+| baseline, glm-5.3-flash, low, `.pi-charset.json` = GBK | 30 | 24 | 6 | 0 | 4.07 | 23,910 | 3,119 | 41.0 s |
+| charset, glm-5.3-flash, low, `.pi-charset.json` = GBK | 60 | 0 | 0 | 0 | 3.05 | 6,706 | 152 | 4.8 s |
 
-Neither more thinking nor a stronger model changes the native outcome: the tool rewrites the bytes whatever the model decides, and the model still reports success. Reasoning tokens in the native arm stay near 3,000 at every setting — the extra thinking is triggered by mojibake, not by the level. glm-5.4 gave up without writing in three runs (counted as unchanged) but was still wrong on all 15 ASCII-only GBK edits. pi-charset's cost is flat across both dimensions (6,091–6,271 tokens, 153–157 reasoning, three turns).
+Neither more thinking nor a stronger model changes the native outcome: the tool rewrites the bytes whatever the model decides, and the model still reports success. Reasoning tokens in the native arm stay near 3,000 at every setting — the extra thinking is triggered by mojibake, not by the level. glm-5.4 gave up without writing in three runs (counted as unchanged) but was still wrong on all 15 ASCII-only GBK edits. pi-charset's cost is flat across both dimensions (6,091–6,271 tokens, 153–157 reasoning, three turns). A configured deployment (`.pi-charset.json` with `sourceEncoding: "GBK"` and a narrowed candidate list at the corpus root, `natural-config` variant) reproduces the split exactly: 30/60 against 60/60, because existing files are still classified by their bytes and the declared encoding only governs ASCII and new files.
 
 ## 4. Interpretation and limits
 
 - Zero-config pi-charset is strictly better on this corpus: 100% byte-correct against 48%, 65% fewer tokens overall (77% on the natural corpus), one-sixth of the wall time overall (one-ninth on the natural corpus), and no measurable overhead on UTF-8 files.
 - The native arm's "successes" on GBK files are the dangerous case: the tool and the model both report completion and the file loses its comments.
-- One contest codebase, one model family, one thinking level, Chinese prompts, single-file deterministic edits, three repetitions. Multi-file refactors, compile or test verification, other models and configured `.pi-charset.json` deployments are outside this run. Token counts are provider-reported; monetary cost was not computed.
+- One contest codebase, one model family, Chinese prompts, single-file deterministic edits, three repetitions. Multi-file refactors, compile or test verification and other models are outside this run. Token counts are provider-reported; monetary cost was not computed.
 - Timeouts count as failures; they are the model still working at 300 s, not a tool crash.
 
 ## 5. Reproduction
@@ -87,4 +89,4 @@ foreach ($v in 'natural','utf8','gbk') { foreach ($t in 'baseline','charset') {
 node test/eval/report.cjs "$work/results"
 ```
 
-Raw records for the 360 main runs and 240 follow-up runs are committed under `test/eval/results/`. Each line holds the outcome, hashes, tool counts, edit-error excerpts, per-message usage sums and wall time for one run.
+Raw records for the 360 main runs and 360 follow-up runs are committed under `test/eval/results/`. Each line holds the outcome, hashes, tool counts, edit-error excerpts, per-message usage sums and wall time for one run.
