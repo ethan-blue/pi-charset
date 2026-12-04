@@ -4,3 +4,7 @@ node_modules/
 
 # Generated test fixtures (built from test/fixtures/build.ts via npm run fixtures)
 test/fixtures/out/
+
+# Model-task evaluation: third-party corpus and generated variants are never committed (see test/eval/corpus.json)
+test/eval/cand/
+test/eval/variants/

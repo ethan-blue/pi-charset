@@ -1,0 +1,451 @@
+[
+ {
+  "id": "T01",
+  "file": "new/SYSTEM/tim1/tim1.c",
+  "enc": "GBK",
+  "tag": "constant",
+  "prompt": "文件：new/SYSTEM/tim1/tim1.c\n任务：把 TIM1_Init 函数里 NVIC_IRQChannelPreemptionPriority 的赋值从 2 改为 1。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 2;\t ",
+    "newText": "    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 1;\t "
+   }
+  ],
+  "declaredEnc": "GBK",
+  "fileEnc": "GBK",
+  "strictUtf8": false,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "fcff54c7b989be1e09cd4ca5a548856fe4595748",
+  "originalSha1": "77fbad606e2c39b8565ef699a179dfb8cedbe605",
+  "expectedBytes": 1867,
+  "originalBytes": 1867
+ },
+ {
+  "id": "T02",
+  "file": "new/SYSTEM/tim1/tim1.c",
+  "enc": "GBK",
+  "tag": "chinese-comment",
+  "prompt": "文件：new/SYSTEM/tim1/tim1.c\n任务：把注释「// 设置主优先级为 1」改成「// 设置主优先级为 0」。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "// 设置主优先级为 1",
+    "newText": "// 设置主优先级为 0"
+   }
+  ],
+  "declaredEnc": "GBK",
+  "fileEnc": "GBK",
+  "strictUtf8": false,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "ebcc8f603aba6f5618965695123c00e5a94f9953",
+  "originalSha1": "77fbad606e2c39b8565ef699a179dfb8cedbe605",
+  "expectedBytes": 1867,
+  "originalBytes": 1867
+ },
+ {
+  "id": "T03",
+  "file": "new/SYSTEM/adc_electricity/adc_electricity.c",
+  "enc": "GBK",
+  "tag": "argument",
+  "prompt": "文件：new/SYSTEM/adc_electricity/adc_electricity.c\n任务：把 Get_Electricity 函数里的 Get_ADC(8) 改为 Get_ADC(9)。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "electricity = Get_ADC(8);",
+    "newText": "electricity = Get_ADC(9);"
+   }
+  ],
+  "declaredEnc": "GBK",
+  "fileEnc": "GBK",
+  "strictUtf8": false,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "d7c46195d8b3ed019bc46d88d9aa0c8978376120",
+  "originalSha1": "0febe5f214d72b4c098d7b5866ccd47ab3cfdbcb",
+  "expectedBytes": 2279,
+  "originalBytes": 2279
+ },
+ {
+  "id": "T04",
+  "file": "new/SYSTEM/adc_electricity/adc_electricity.c",
+  "enc": "GBK",
+  "tag": "chinese-comment",
+  "prompt": "文件：new/SYSTEM/adc_electricity/adc_electricity.c\n任务：把注释「函数功能：获取驱动电机的电流值」改成「函数功能：获取驱动电机的电流值（ADC通道8）」。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "函数功能：获取驱动电机的电流值",
+    "newText": "函数功能：获取驱动电机的电流值（ADC通道8）"
+   }
+  ],
+  "declaredEnc": "GBK",
+  "fileEnc": "GBK",
+  "strictUtf8": false,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "6e7973442bd3a0b985af905a7707bb0a4c155f1a",
+  "originalSha1": "0febe5f214d72b4c098d7b5866ccd47ab3cfdbcb",
+  "expectedBytes": 2291,
+  "originalBytes": 2279
+ },
+ {
+  "id": "T05",
+  "file": "new/SYSTEM/TIM2_Cap/TIM2_Cap.c",
+  "enc": "GBK",
+  "tag": "constant",
+  "prompt": "文件：new/SYSTEM/TIM2_Cap/TIM2_Cap.c\n任务：把 TIM3_Cap_Init 中 TIM3_ICInitStructure.TIM_ICFilter 的值从 0x06 改为 0x0A。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "TIM3_ICInitStructure.TIM_ICFilter = 0x06;",
+    "newText": "TIM3_ICInitStructure.TIM_ICFilter = 0x0A;"
+   }
+  ],
+  "declaredEnc": "GBK",
+  "fileEnc": "GBK",
+  "strictUtf8": false,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "92006099fb8a7318bcbf5f7ac3a95dbdf64d9956",
+  "originalSha1": "312b2d49805961ed42d014229ff54f74fbd60473",
+  "expectedBytes": 4307,
+  "originalBytes": 4307
+ },
+ {
+  "id": "T06",
+  "file": "new/SYSTEM/TIM2_Cap/TIM2_Cap.c",
+  "enc": "GBK",
+  "tag": "constant+comment",
+  "prompt": "文件：new/SYSTEM/TIM2_Cap/TIM2_Cap.c\n任务：把 TIM3_Cap_Init 中 NVIC_IRQChannelSubPriority 从 1 改为 2，并把同一行末尾的注释「//从优先级1级」同步改为「//从优先级2级」。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "\tNVIC_InitStructure.NVIC_IRQChannelSubPriority = 1;  //从优先级1级",
+    "newText": "\tNVIC_InitStructure.NVIC_IRQChannelSubPriority = 2;  //从优先级2级"
+   }
+  ],
+  "declaredEnc": "GBK",
+  "fileEnc": "GBK",
+  "strictUtf8": false,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "9c798366fbf6a765b93a94e5013c39a05efc73ee",
+  "originalSha1": "312b2d49805961ed42d014229ff54f74fbd60473",
+  "expectedBytes": 4307,
+  "originalBytes": 4307
+ },
+ {
+  "id": "T07",
+  "file": "new/SYSTEM/encoder/encoder.c",
+  "enc": "GBK",
+  "tag": "constant",
+  "prompt": "文件：new/SYSTEM/encoder/encoder.c\n任务：把 Encoder_Init 中 TIM_ICInitStructure.TIM_ICFilter 从 10 改为 8。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "TIM_ICInitStructure.TIM_ICFilter = 10;",
+    "newText": "TIM_ICInitStructure.TIM_ICFilter = 8;"
+   }
+  ],
+  "declaredEnc": "GBK",
+  "fileEnc": "GBK",
+  "strictUtf8": false,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "0c2ad79a039a07bcd1dce9373a62854ee520a9f1",
+  "originalSha1": "b6e981f89f4ed91d1fc101fdb310fc70b7df72a1",
+  "expectedBytes": 4610,
+  "originalBytes": 4611
+ },
+ {
+  "id": "T08",
+  "file": "new/SYSTEM/encoder/encoder.c",
+  "enc": "GBK",
+  "tag": "cast",
+  "prompt": "文件：new/SYSTEM/encoder/encoder.c\n任务：在 Read_Encoder 中，把 (short)TIM4->CNT 的强制类型转换改为 (int32_t)(short)TIM4->CNT。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "Encoder_TIM = (short)TIM4->CNT;",
+    "newText": "Encoder_TIM = (int32_t)(short)TIM4->CNT;"
+   }
+  ],
+  "declaredEnc": "GBK",
+  "fileEnc": "GBK",
+  "strictUtf8": false,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "3c1127b210034327b1adb2d0244d95f5789d6672",
+  "originalSha1": "b6e981f89f4ed91d1fc101fdb310fc70b7df72a1",
+  "expectedBytes": 4620,
+  "originalBytes": 4611
+ },
+ {
+  "id": "T09",
+  "file": "new/SYSTEM/encoder/encoder.c",
+  "enc": "GBK",
+  "tag": "chinese-comment",
+  "prompt": "文件：new/SYSTEM/encoder/encoder.c\n任务：把注释「//下面是软件SPI」改成「//以下为软件SPI驱动」。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "//下面是软件SPI",
+    "newText": "//以下为软件SPI驱动"
+   }
+  ],
+  "declaredEnc": "GBK",
+  "fileEnc": "GBK",
+  "strictUtf8": false,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "8447977076a38be2a85969c34397a4d8239eed9b",
+  "originalSha1": "b6e981f89f4ed91d1fc101fdb310fc70b7df72a1",
+  "expectedBytes": 4615,
+  "originalBytes": 4611
+ },
+ {
+  "id": "T10",
+  "file": "new/SYSTEM/usart/usart.c",
+  "enc": "UTF-8",
+  "tag": "damaged-utf8",
+  "prompt": "文件：new/SYSTEM/usart/usart.c\n任务：把 VISION_CENTER_X 的定义值从 224 改为 320。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "#define VISION_CENTER_X 224",
+    "newText": "#define VISION_CENTER_X 320"
+   }
+  ],
+  "declaredEnc": "UTF-8",
+  "fileEnc": "GBK",
+  "strictUtf8": false,
+  "damaged": true,
+  "ambiguousLine": false,
+  "expectedSha1": "e49a930545ba4e46b1ddee5853c0cadefc4e9def",
+  "originalSha1": "79bf2a1e4c17b2cf74ebfdc32e3a18a827a6c258",
+  "expectedBytes": 10247,
+  "originalBytes": 10247
+ },
+ {
+  "id": "T11",
+  "file": "new/SYSTEM/motor/f32c_motor.c",
+  "enc": "UTF-8",
+  "tag": "macro",
+  "prompt": "文件：new/SYSTEM/motor/f32c_motor.c\n任务：把宏 F32C_FRAME_TAIL 的值从 0x7B 改为 0x7C。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "#define F32C_FRAME_TAIL   0x7B",
+    "newText": "#define F32C_FRAME_TAIL   0x7C"
+   }
+  ],
+  "declaredEnc": "UTF-8",
+  "fileEnc": "UTF-8",
+  "strictUtf8": true,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "81f0ddb71ae8af8cec0b9f7237fc5b86daf85a0c",
+  "originalSha1": "b1142d8b7e7ee2f117cb31718eb0cbdd97e39187",
+  "expectedBytes": 4411,
+  "originalBytes": 4411
+ },
+ {
+  "id": "T12",
+  "file": "new/SYSTEM/motor/f32c_motor.c",
+  "enc": "UTF-8",
+  "tag": "constant-context",
+  "prompt": "文件：new/SYSTEM/motor/f32c_motor.c\n任务：把 F32C_Motor_Enable 函数中使能帧里的命令字节 0x06 改为 0x07。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "\tu8 frame[5] = {F32C_FRAME_HEADER, 0, 0x06, 0, F32C_FRAME_TAIL};",
+    "newText": "\tu8 frame[5] = {F32C_FRAME_HEADER, 0, 0x07, 0, F32C_FRAME_TAIL};"
+   }
+  ],
+  "declaredEnc": "UTF-8",
+  "fileEnc": "UTF-8",
+  "strictUtf8": true,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "37639563a4fe8fe9045f992cd81c85ea5245efbc",
+  "originalSha1": "b1142d8b7e7ee2f117cb31718eb0cbdd97e39187",
+  "expectedBytes": 4411,
+  "originalBytes": 4411
+ },
+ {
+  "id": "T13",
+  "file": "new/SYSTEM/motor/f32c_motor.c",
+  "enc": "UTF-8",
+  "tag": "rename-multi",
+  "prompt": "文件：new/SYSTEM/motor/f32c_motor.c\n任务：把 F32C_Motor_Calculate_BCC 函数中的局部变量 checksum 重命名为 xor_sum（声明、异或累加、return 三处都要改）。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "u8 checksum = 0;",
+    "newText": "u8 xor_sum = 0;"
+   },
+   {
+    "oldText": "checksum ^= data[index];",
+    "newText": "xor_sum ^= data[index];"
+   },
+   {
+    "oldText": "return checksum;",
+    "newText": "return xor_sum;"
+   }
+  ],
+  "declaredEnc": "UTF-8",
+  "fileEnc": "UTF-8",
+  "strictUtf8": true,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "68699b28c1784fd8e2dffe72f47df8097e6997f7",
+  "originalSha1": "b1142d8b7e7ee2f117cb31718eb0cbdd97e39187",
+  "expectedBytes": 4408,
+  "originalBytes": 4411
+ },
+ {
+  "id": "T14",
+  "file": "new/SYSTEM/motor/f32c_gimbal.c",
+  "enc": "UTF-8",
+  "tag": "ambiguous-context",
+  "prompt": "文件：new/SYSTEM/motor/f32c_gimbal.c\n任务：把 F32C_Gimbal_Send_Target_Position 函数里，发送 X 轴目标位置之后的 delay_ms(10) 改为 delay_ms(20)；另一个电机后的延时不要动。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "\tF32C_Motor_Send_Target_Position(&F32C_Gimbal_X);\n\tdelay_ms(10);",
+    "newText": "\tF32C_Motor_Send_Target_Position(&F32C_Gimbal_X);\n\tdelay_ms(20);"
+   }
+  ],
+  "declaredEnc": "UTF-8",
+  "fileEnc": "UTF-8",
+  "strictUtf8": true,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "dd37359450365201addc1a65d61b49e7235b9d8f",
+  "originalSha1": "17c57cf8db80881a36d8b20c7bd10d30e7e99c3c",
+  "expectedBytes": 2617,
+  "originalBytes": 2617
+ },
+ {
+  "id": "T15",
+  "file": "new/SYSTEM/motor/f32c_gimbal.c",
+  "enc": "UTF-8",
+  "tag": "ambiguous-context",
+  "prompt": "文件：new/SYSTEM/motor/f32c_gimbal.c\n任务：在 F32C_Gimbal_Parse_Position_Feedback 中，把 Y 轴电机解析成功时的 return 1 改为 return 2；X 轴分支保持不变。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "\tif(F32C_Motor_Parse_Position_Feedback(&F32C_Gimbal_Y, data, length))\n\t{\n\t\treturn 1;",
+    "newText": "\tif(F32C_Motor_Parse_Position_Feedback(&F32C_Gimbal_Y, data, length))\n\t{\n\t\treturn 2;"
+   }
+  ],
+  "declaredEnc": "UTF-8",
+  "fileEnc": "UTF-8",
+  "strictUtf8": true,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "0427e00b1d5675019cff240dd2c161e6d6126b87",
+  "originalSha1": "17c57cf8db80881a36d8b20c7bd10d30e7e99c3c",
+  "expectedBytes": 2617,
+  "originalBytes": 2617
+ },
+ {
+  "id": "T16",
+  "file": "new/CONTROL/control/control.c",
+  "enc": "UTF-8",
+  "tag": "multi-occurrence",
+  "prompt": "文件：new/CONTROL/control/control.c\n任务：把 TIM1_UP_IRQHandler 中两处 90 * F32C_GIMBAL_POSITION_UNIT_PER_DEGREE 都改成 45 * F32C_GIMBAL_POSITION_UNIT_PER_DEGREE。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "90 * F32C_GIMBAL_POSITION_UNIT_PER_DEGREE",
+    "newText": "45 * F32C_GIMBAL_POSITION_UNIT_PER_DEGREE",
+    "all": 2
+   }
+  ],
+  "declaredEnc": "UTF-8",
+  "fileEnc": "UTF-8",
+  "strictUtf8": true,
+  "damaged": false,
+  "ambiguousLine": true,
+  "expectedSha1": "c992d7d5e2e1440ec6e46a6378deed27564eb41f",
+  "originalSha1": "a5d24da69275bda2cf4a6ba9d3a22d3e0785e859",
+  "expectedBytes": 444,
+  "originalBytes": 444
+ },
+ {
+  "id": "T17",
+  "file": "new/SYSTEM/bldc/vision_pid.c",
+  "enc": "UTF-8",
+  "tag": "macro",
+  "prompt": "文件：new/SYSTEM/bldc/vision_pid.c\n任务：把宏 VISION_PID_FILTER_OLD 的值从 7 改为 8。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "#define VISION_PID_FILTER_OLD        7",
+    "newText": "#define VISION_PID_FILTER_OLD        8"
+   }
+  ],
+  "declaredEnc": "UTF-8",
+  "fileEnc": "UTF-8",
+  "strictUtf8": true,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "c98b9c613d039b683c31ea04544969e44935fcfb",
+  "originalSha1": "fc9f17a1b26c819f428091f996e04b7334c76ab0",
+  "expectedBytes": 4267,
+  "originalBytes": 4267
+ },
+ {
+  "id": "T18",
+  "file": "new/SYSTEM/bldc/vision_pid.c",
+  "enc": "UTF-8",
+  "tag": "operator",
+  "prompt": "文件：new/SYSTEM/bldc/vision_pid.c\n任务：在 VisionPID_Apply_DeadZone 中，把判断条件 abs((int)error) <= dead_zone 的 <= 改为 <。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "if(abs((int)error) <= dead_zone)",
+    "newText": "if(abs((int)error) < dead_zone)"
+   }
+  ],
+  "declaredEnc": "UTF-8",
+  "fileEnc": "UTF-8",
+  "strictUtf8": true,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "4b883b47effcaf6e3c74c5a48fcdcfe1a60e3c53",
+  "originalSha1": "fc9f17a1b26c819f428091f996e04b7334c76ab0",
+  "expectedBytes": 4266,
+  "originalBytes": 4267
+ },
+ {
+  "id": "T19",
+  "file": "new/USER/MiniBalance.c",
+  "enc": "UTF-8",
+  "tag": "macro",
+  "prompt": "文件：new/USER/MiniBalance.c\n任务：把宏 GIMBAL_HOME_SPEED_RPM 的值从 30 改为 40。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "#define GIMBAL_HOME_SPEED_RPM   30",
+    "newText": "#define GIMBAL_HOME_SPEED_RPM   40"
+   }
+  ],
+  "declaredEnc": "UTF-8",
+  "fileEnc": "UTF-8",
+  "strictUtf8": true,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "91514fbc8aa36f0b86b51665618c5b10f6c29066",
+  "originalSha1": "ad5e7331910dd782b3271a80150b511bee9689f9",
+  "expectedBytes": 5016,
+  "originalBytes": 5016
+ },
+ {
+  "id": "T20",
+  "file": "legacy/main_f1/F32C电机TTL-F1控制例程（位置闭环）/SYSTEM/motor/f32c_gimbal.c",
+  "enc": "UTF-8",
+  "tag": "chinese-path",
+  "prompt": "文件：legacy/main_f1/F32C电机TTL-F1控制例程（位置闭环）/SYSTEM/motor/f32c_gimbal.c\n任务：把 F32C_Gimbal_Start 函数里，启动 Y 轴电机之后的 delay_ms(10) 改为 delay_ms(20)；X 轴之后的延时不要动。\n要求：先读取该文件，然后用 edit 工具完成修改。只做上述修改，不要改动其他任何内容。完成后用一句话说明结果。",
+  "edits": [
+   {
+    "oldText": "\tF32C_Motor_Start(&F32C_Gimbal_Y);\n\tdelay_ms(10);",
+    "newText": "\tF32C_Motor_Start(&F32C_Gimbal_Y);\n\tdelay_ms(20);"
+   }
+  ],
+  "declaredEnc": "UTF-8",
+  "fileEnc": "UTF-8",
+  "strictUtf8": true,
+  "damaged": false,
+  "ambiguousLine": false,
+  "expectedSha1": "b12d8a88d8325e994584c3f5065cb282e34d1dfb",
+  "originalSha1": "17c57cf8db80881a36d8b20c7bd10d30e7e99c3c",
+  "expectedBytes": 2617,
+  "originalBytes": 2617
+ }
+]
