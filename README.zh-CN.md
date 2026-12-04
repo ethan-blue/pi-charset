@@ -166,4 +166,4 @@ npm run verify          # 依次运行 typecheck + test + check:release
 
 [MIT](./LICENSE) © 2026 ethan-blue
 
-[编辑引擎原方案](docs/zh-CN/EDITING-PLAN.md) · [实施进度与基准](docs/zh-CN/PROGRESS.md)
+[编辑引擎原方案](docs/zh-CN/EDITING-PLAN.md) · [实施进度与基准](docs/zh-CN/PROGRESS.md) · [模型任务对照](docs/zh-CN/MODEL-EVAL.md)

@@ -43,6 +43,14 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | A-22 | 宿主真实加载器加载 `src/index.ts` 与 RPC 模式启动 | PASS | `test/host-integration.test.ts` |
 | A-23 | 非 UTF-8 文件 `edit` 预览 diff 计算与缓存失效 | PASS | `test/edit-preview.test.ts` |
 | A-24 | npm 包内容、链接及干净目录安装加载验证 | PASS | `tools/check-release.mjs` 与[候选版验收记录](PROGRESS.md) |
+| A-25 | 所有编辑在同一快照中按唯一精确匹配定位；歧义（包括自身重叠的命中）和相交范围在写入前拒绝 | PASS | `test/edit-plan.test.ts`，契约见 [`EDIT-ENGINE.md`](EDIT-ENGINE.md) |
+| A-26 | 预览与执行共用同一计划；预览过期或参数变化时以 `STALE_PLAN` 拒绝 | PASS | `test/edit-preview.test.ts`、`test/edit-transaction.test.ts` |
+| A-27 | 已读版本按会话隔离：模型可见读取后文件被外部修改则报 `STALE_READ`；预览与内部读取不刷新该版本 | PASS | `test/edit-preview.test.ts`、`test/edit-transaction.test.ts` |
+| A-28 | UTF-8 BOM、GBK、GB18030、UTF-16LE/BE 编辑保持编码、BOM、行尾、EOF 及未触及字节；不可编码、会被判成二进制以及整份删空的输出在写入前拒绝且不动字节 | PASS | `test/edit-transaction.test.ts`、`test/roundtrip.test.ts` |
+| A-29 | 替换前复核文件身份与字节，替换后回读；`TEMP_WRITE_FAILED`、`VERIFY_FAILED`、`COMMIT_UNKNOWN` 均带提交状态且从不回滚 | PASS | `test/edit-transaction.test.ts`、`test/edit-win-lock.test.ts` |
+| A-30 | 拒绝符号链接、硬链接和只读目标，原始字节不变 | PASS | `test/edit-transaction.test.ts`、`test/regressions.test.ts` |
+| A-31 | 失败诊断取自真实原文，JSON 转义后仍不超过 4 KiB | PASS | `test/edit-plan.test.ts` |
+| A-32 | 在混编码语料上用模型驱动任务对照原生 `edit` 与 pi-charset | PASS | `test/eval/` 脚本与原始记录；结果见 [`MODEL-EVAL.md`](./MODEL-EVAL.md) |
 
 ## 2. 测试套件分布
 
@@ -59,7 +67,10 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | `test/line-endings.test.ts` | `CRLF`、`LF`、`MIXED` 与 `NONE` 行尾识别与还原 |
 | `test/operations.test.ts` | `read`/`write`/`edit` 工具操作、`newFileLineEnding`、混合换行拦截、SHA-1 基线校验 |
 | `test/grep.test.ts` | 多趟编码搜索、逐文件判定过滤、上下文按文件编码解码、零配置多编码搜索 |
-| `test/edit-preview.test.ts` | 同步预览路由缓存、GB 文件异步 diff 预览、单字节 `force` 路由 |
+| `test/edit-preview.test.ts` | 预览与执行共用计划、过期计划与过期读取拒绝、流式参数只渲染最新一次 |
+| `test/edit-plan.test.ts` | 纯函数精确规划：含重叠命中的唯一性、批量相交、CRLF 映射、原样替换与显式 EOF 修改的区分、有界诊断、100 次乱序批次对照独立拼接 |
+| `test/edit-transaction.test.ts` | 多编码字节级编辑安全、BOM 与 EOF 保持、整份删空、链接与只读目标、会话快照、取消与提交故障注入 |
+| `test/edit-win-lock.test.ts` | 原生 Windows 共享占用超过重试窗口（仅 Windows） |
 | `test/shell.test.ts` | 流式 Shell 输出转码、跨块多字节拆分、尾部截断 UTF-8 识别、单文件读取命令识别 |
 | `test/sysnote.test.ts` | 条件式系统提示注入与 `tool_result` 消息队列 |
 | `test/zero-config.test.ts` | 零配置自适应读写编辑与同目录邻居编码推断 |
@@ -68,3 +79,6 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | `test/host-integration.test.ts` | 扩展注册、`/charset-status` + `/charset-init` + `/charset-scan` 脚手架命令与 `discoverAndLoadExtensions` 加载器验证 |
 | `test/perf/io-latency.test.ts` | 300 次 8.7KB GBK 读写循环与 1MB 文件读写延迟 |
 | `test/perf/grep-scale.test.ts` | 2000 个 GBK/UTF-8 混合文件搜索与 `AbortSignal` 取消延迟 |
+| `test/perf/grep-mismatched-pass.test.ts`、`test/perf/search-tree.test.ts` | 错误编码趟正则命中拒绝并保持 GBK 上下文与行号、子进程收尾、按需计时探针 |
+| `test/perf/edit-engine.bench.test.ts`、`test/perf/edit-engine-phases.bench.test.ts` | 按需启用的 36 场景编辑基准与分阶段计时（`CHARSET_BENCH_OUT`、`CHARSET_PHASES_OUT`）；原始样本在 `test/perf/results/` |
+| `test/eval/` | 原生与 pi-charset 成对模型任务对照的脚本、冻结任务集、语料来源与原始记录；用 Node 运行，不属于 vitest |

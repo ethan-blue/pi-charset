@@ -43,6 +43,14 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | A-22 | Load `src/index.ts` via `discoverAndLoadExtensions` and CLI RPC mode | PASS | `test/host-integration.test.ts` |
 | A-23 | Compute encoding-aware `edit` preview diffs and invalidate preview cache | PASS | `test/edit-preview.test.ts` |
 | A-24 | Verify npm package contents and links, then load the installed package in a clean directory | PASS | `tools/check-release.mjs` and the [candidate acceptance record](PROGRESS.md) |
+| A-25 | Resolve every edit against one snapshot with a unique exact match; reject ambiguous (including overlapping) occurrences and overlapping ranges before any write | PASS | `test/edit-plan.test.ts`, contract in [`EDIT-ENGINE.md`](EDIT-ENGINE.md) |
+| A-26 | Use one plan for preview and execution; reject a stale preview or changed arguments with `STALE_PLAN` | PASS | `test/edit-preview.test.ts`, `test/edit-transaction.test.ts` |
+| A-27 | Scope the observed version to the session: external changes after a model-visible read fail with `STALE_READ`; preview and internal reads never refresh it | PASS | `test/edit-preview.test.ts`, `test/edit-transaction.test.ts` |
+| A-28 | Preserve encoding, BOM, line endings, EOF and untouched bytes across UTF-8 BOM, GBK, GB18030 and UTF-16LE/BE edits; reject unencodable or binary-classifying output and empty whole bodies without touching bytes | PASS | `test/edit-transaction.test.ts`, `test/roundtrip.test.ts` |
+| A-29 | Recheck identity and bytes before replacement and read back afterwards; report `TEMP_WRITE_FAILED`, `VERIFY_FAILED` and `COMMIT_UNKNOWN` with commit state and never roll back | PASS | `test/edit-transaction.test.ts`, `test/edit-win-lock.test.ts` |
+| A-30 | Reject symbolic links, hard links and read-only targets with original bytes intact | PASS | `test/edit-transaction.test.ts`, `test/regressions.test.ts` |
+| A-31 | Return bounded diagnostics from actual source within 4 KiB, including JSON-escaped text | PASS | `test/edit-plan.test.ts` |
+| A-32 | Compare native `edit` and pi-charset on model-driven tasks over a mixed-encoding corpus | PASS | `test/eval/` harness and raw records; results in [`MODEL-EVAL.md`](MODEL-EVAL.md) |
 
 ## 2. Test Suite Breakdown
 
@@ -59,7 +67,10 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | `test/line-endings.test.ts` | `CRLF`, `LF`, `MIXED`, and `NONE` detection and restoration |
 | `test/operations.test.ts` | `read`/`write`/`edit` operations, `newFileLineEnding`, mixed line-ending guard, SHA-1 baseline check |
 | `test/grep.test.ts` | Multi-pass search, per-file classification filtering, context decoding, zero-config multi-encoding search |
-| `test/edit-preview.test.ts` | Synchronous preview routing cache, async diff rendering for GB files, single-byte `force` routing |
+| `test/edit-preview.test.ts` | Shared preview and execution plan, stale plan and stale read rejection, latest-arguments-only rendering |
+| `test/edit-plan.test.ts` | Pure exact planning: uniqueness with overlapping occurrences, batch overlap, CRLF mapping, no-op versus explicit EOF change, bounded diagnostics, 100 shuffled batches against an independent splice |
+| `test/edit-transaction.test.ts` | Byte-level edit safety across encodings, BOM and EOF preservation, whole-body deletion, links and read-only targets, session snapshots, cancellation and commit fault injection |
+| `test/edit-win-lock.test.ts` | Native Windows sharing violation outlasting retries (Windows only) |
 | `test/shell.test.ts` | Streaming shell output transcoding, split multi-byte chunks, incomplete UTF-8 tail detection, file dump detection |
 | `test/sysnote.test.ts` | Conditional system prompt injection and `tool_result` notice queue |
 | `test/zero-config.test.ts` | Zero-config self-adaptive read, write, edit, and same-directory sibling inference |
@@ -68,3 +79,6 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | `test/host-integration.test.ts` | Extension registration, `/charset-status` + `/charset-init` + `/charset-scan` scaffolding commands, and `discoverAndLoadExtensions` loader test |
 | `test/perf/io-latency.test.ts` | 300x 8.7KB GBK read/write loop and 1MB file read/write latency |
 | `test/perf/grep-scale.test.ts` | 2,000-file mixed GBK/UTF-8 search and `AbortSignal` cancellation latency |
+| `test/perf/grep-mismatched-pass.test.ts`, `test/perf/search-tree.test.ts` | Wrong-pass regex rejection with GBK context and line numbers, child-process teardown, opt-in timing probes |
+| `test/perf/edit-engine.bench.test.ts`, `test/perf/edit-engine-phases.bench.test.ts` | Opt-in 36-scenario edit benchmark and per-stage timings (`CHARSET_BENCH_OUT`, `CHARSET_PHASES_OUT`); raw samples under `test/perf/results/` |
+| `test/eval/` | Paired model-task harness, frozen task set, corpus provenance and raw records for the native versus pi-charset comparison; run with Node, not vitest |

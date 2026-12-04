@@ -24,6 +24,27 @@ const execute = (file: string, edits = replace, scope = createReadScope(), signa
   createCharsetEditDefinition(dir, scope).execute("call", { path: file, edits }, signal, undefined, undefined as never);
 
 describe("byte-level edit safety", () => {
+  it.each([["UTF-8", ""], ["UTF-8", "efbbbf"], ["GBK", ""], ["GB18030", ""], ["UTF-16LE", "fffe"], ["UTF-16BE", "feff"]])(
+    "deleting the whole body keeps only the BOM (%s %s)",
+    async (encoding, bom) => {
+      const file = join(dir, "empty.c");
+      const body = iconv.encode("int a = 1;\r\n中文\r\n", encoding);
+      writeFileSync(file, Buffer.concat([Buffer.from(bom, "hex"), body]));
+      const result = await execute(file, [{ oldText: iconv.decode(body, encoding), newText: "" }]);
+      expect(result.details.status).toBe("applied");
+      // The BOM is a file property; the emptied body must not add or drop one.
+      expect(readFileSync(file)).toEqual(Buffer.from(bom, "hex"));
+      expect(readdirSync(dir).filter((name) => name.includes(".tmp"))).toEqual([]);
+    },
+  );
+
+  it("rejects emptying a BOM-less UTF-16 body that classifies as binary without touching bytes", async () => {
+    const file = join(dir, "utf16.c");
+    const body = iconv.encode("int a = 1;\r\n中文\r\n", "UTF-16LE");
+    writeFileSync(file, body);
+    await expect(execute(file, [{ oldText: iconv.decode(body, "UTF-16LE"), newText: "" }])).rejects.toThrow("UNSUPPORTED_FILE");
+    expect(readFileSync(file)).toEqual(body);
+  });
   it.each([["UTF-8", ""], ["UTF-16LE", "fffe"]])(
     "rejects a leading NUL that would make %s output binary",
     async (encoding, bom) => {
