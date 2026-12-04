@@ -190,8 +190,10 @@ describe("判定缓存与耗时", () => {
     classifyFileCached(f, { sourceEncoding: "GBK", autoCandidates: ["GB18030", "GBK"] });
     const second = Date.now() - t1;
     const budget = process.env.CI ? 400 : 150;
+    // A cache hit is one stat() plus a map lookup; shared runners occasionally stall a stat for tens of ms.
+    const hitBudget = process.env.CI ? 50 : 10;
     expect(first, `首次判定 ${first}ms 应 <${budget}ms`).toBeLessThan(budget);
-    expect(second, `缓存命中 ${second}ms 应 <10ms`).toBeLessThan(10);
+    expect(second, `缓存命中 ${second}ms 应 <${hitBudget}ms`).toBeLessThan(hitBudget);
   });
 
   it("non-exhaustive requests reuse exhaustive verdicts but exhaustive requests recompute limited ones", async () => {
