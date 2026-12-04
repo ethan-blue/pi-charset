@@ -42,7 +42,7 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | A-21 | Sub-session tool inheritance | N/A | Host-dependent; documented in [`README.md`](../README.md) scope table |
 | A-22 | Load `src/index.ts` via `discoverAndLoadExtensions` and CLI RPC mode | PASS | `test/host-integration.test.ts` |
 | A-23 | Compute encoding-aware `edit` preview diffs and invalidate preview cache | PASS | `test/edit-preview.test.ts` |
-| A-24 | Verify `npm pack --dry-run` file whitelist and clean directory loading | PASS | `tools/check-release.mjs` |
+| A-24 | Verify npm package contents and links, then load the installed package in a clean directory | PASS | `tools/check-release.mjs` and the [candidate acceptance record](PROGRESS.md) |
 
 ## 2. Test Suite Breakdown
 

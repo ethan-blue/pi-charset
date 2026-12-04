@@ -24,7 +24,7 @@ import {
   normalizeEncoding,
   unmappableChars,
 } from "./encoding/converter";
-import { classifyBuffer, describeVerdict, invalidateClassifyCache } from "./encoding/classify";
+import { classifyBuffer, containsNul, describeVerdict, invalidateClassifyCache } from "./encoding/classify";
 import {
   detectLineEndingKind,
   restoreLineEndings,
@@ -608,6 +608,11 @@ export function prepareEditOutput(snapshot: FileSnapshot, plan: PlannedText) {
   }
   if (snapshot.encoding === "UTF-8" && snapshot.bomLength === 0 && body.subarray(0, 3).equals(BOM_BYTES.utf8)) {
     throw new EditError("UNENCODABLE", "A leading U+FEFF would introduce a BOM into a file without one.");
+  }
+  // The classifier probes BOM-less files for NUL and tests the UTF-32LE marker before UTF-16LE.
+  if ((snapshot.bomLength === 0 && containsNul(body)) ||
+      (snapshot.encoding === "UTF-16LE" && snapshot.bomLength > 0 && plan.after.startsWith("\u0000"))) {
+    throw new EditError("UNENCODABLE", "Replacement would make the edited file classify as binary.");
   }
   // Some legacy codecs combine adjacent code points. Reject edits crossing an encoding boundary.
   if (!["UTF-8", "UTF-16LE", "UTF-16BE", "GBK", "GB2312", "GB18030"].includes(snapshot.encoding)) {

@@ -42,7 +42,7 @@ node tools/scan-encoding.mjs D:/path/to/project --init
 When no `.pi-charset.json` is present up the directory tree, `pi-charset` operates in **zero-config self-adaptive mode**:
 - **Existing Files**: `read`, `write`, and `edit` classify each file by its bytes. Existing `GBK`, `GB18030`, `Big5`, `UTF-16`, and `UTF-8` files are decoded to UTF-8 on read and written back in their original encoding, line-ending style (`CRLF` or `LF`), and BOM, with all three write safety gates active.
 - **New & Pure-ASCII Files**: `pi-charset` scans up to 16 sibling files in the same directory (prioritizing the same file extension group such as `.c`/`.h`) and inherits the dominant encoding and line ending (defaulting to `UTF-8` if no CJK siblings exist).
-- **Multi-Encoding `grep`**: Regex patterns and non-ASCII literals run across `UTF-8` and `GB18030` passes and deduplicate matches by `file:line`. ASCII-only regexes also need these passes: for example, `\p{Han}` matches Chinese characters despite containing only ASCII syntax.
+- **Multi-Encoding `grep`**: The first pass searches UTF-8 and detects UTF-16 by BOM. Zero-config searches add a GB18030 pass for regex and non-ASCII literals, then deduplicate by `file:line`. ASCII-only regexes can also match legacy text, for example when using `\p{Han}`.
 - `.pi-charset.json` is only needed when you want to override defaults (e.g., strict GBK enforcement for new/ASCII files, single-byte `ISO-8859-1` with `force: true`, explicit encoding migration, or enabling `transcodeBash`).
 
 ## 3. Configuration Reference

@@ -42,7 +42,7 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | A-21 | 子会话工具继承 | 未覆盖 | 取决于宿主子会话创建方式，已在 [`README.zh-CN.md`](../../README.zh-CN.md) 边界表说明 |
 | A-22 | 宿主真实加载器加载 `src/index.ts` 与 RPC 模式启动 | PASS | `test/host-integration.test.ts` |
 | A-23 | 非 UTF-8 文件 `edit` 预览 diff 计算与缓存失效 | PASS | `test/edit-preview.test.ts` |
-| A-24 | `npm pack --dry-run` 打包清单与干净目录加载验证 | PASS | `tools/check-release.mjs` |
+| A-24 | npm 包内容、链接及干净目录安装加载验证 | PASS | `tools/check-release.mjs` 与[候选版验收记录](PROGRESS.md) |
 
 ## 2. 测试套件分布
 

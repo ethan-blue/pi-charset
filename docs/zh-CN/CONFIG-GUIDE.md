@@ -42,7 +42,7 @@ node tools/scan-encoding.mjs D:/path/to/project --init
 当工作目录向上查找不到 `.pi-charset.json` 时，扩展默认运行在**零配置自适应模式**：
 - **已存在文件**：`read`、`write`、`edit` 直接根据文件自身字节判定编码。`GBK`、`GB18030`、`Big5`、`UTF-16` 与 `UTF-8` 文件在读取时自动解码为 UTF-8，在写入时自动保持原文件编码、原行尾（`CRLF` 或 `LF`）与 BOM，并默认启用全部三道写入门禁。
 - **新建文件与纯 ASCII 文件**：自动扫描同目录下最多 16 个相邻文件（优先匹配同语言后缀族，如 `.c`/`.h`），继承同目录的主流编码与行尾格式（同目录无传统编码文件时默认 `UTF-8`）。
-- **多编码搜索（`grep`）**：正则搜索或非 ASCII 字面量搜索执行 `UTF-8 + GB18030` 双趟搜索并按 `file:line` 去重。纯 ASCII 正则也需要分趟，例如 `\p{Han}` 虽然模式只含 ASCII，匹配的却是中文。
+- **多编码搜索（`grep`）**：首趟搜索 UTF-8，并通过 BOM 自动识别 UTF-16。零配置时，正则与非 ASCII 字面量追加 GB18030 搜索趟，再按 `file:line` 去重。纯 ASCII 正则也可能命中传统编码文本，例如使用 `\p{Han}` 时。
 - 仅在需要对新建/纯 ASCII 文件严格固定编码、指定单字节编码（`ISO-8859-1` + `force: true`）、跨编码迁移或开启 `transcodeBash` 时，才需要创建 `.pi-charset.json`。
 
 ## 3. 配置字段参考

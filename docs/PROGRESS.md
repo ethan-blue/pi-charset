@@ -1,12 +1,34 @@
 # Implementation and benchmark record
 
+## Candidate acceptance · 2026-12-03
+
+The baseline is `bed85e5` (v0.1.4). The implementation starts at local commit `202fc73` (v0.1.5-rc.1), with the acceptance changes in the working tree.
+
+| Task | Evidence |
+| --- | --- |
+| T01 host and contract | Lockfile host and baseline are pinned. The compatibility suite asserts the active Pi version and loads the registered extension. |
+| T02–T03 planning and preview | The shared planner resolves unique non-overlapping ranges in the original snapshot. Preview and execution tests cover stale plans and changing arguments. |
+| T04–T06 observation, commit and diagnostics | Session baselines, identity checks and the atomic replacement path have conflict and fault-injection tests. Added byte-level rejection tests for edits that would classify as binary, and a budget check for JSON-escaped diagnostic excerpts. The edit contract documents recovery codes. |
+| T07 correctness and integration | Windows 11 / Node 24.18.0 passed `npm run verify` on Pi 0.84.0, 1.4.0 and 1.7.0, with 325 passing and six skipped per host. The native sharing-lock test ran. Skips were two POSIX cases and four opt-in benchmarks. Added grep checks for both UTF-16 BOM byte orders and line numbering with bare CR. |
+| T08 performance and packaging | Relative links are checked against the pack list. An actual tarball installed offline in a clean directory exposed all three charset commands through Pi 1.4.0 RPC. Mock GitHub CLI runs exercised the stable and prerelease flags on both create and edit paths. |
+
+Outstanding evidence includes hosted Ubuntu/Windows CI for this revision, production C samples, and paired model-task evaluation. Production samples and model runs need a corpus and evaluation parameters. The candidate has no remote release tag. Raw byte splicing, Hashline, patch input and multi-file transactions remain outside this candidate's scope.
+
+### Repeatable edit timing
+
+The same byte-checked benchmark ran against v0.1.4 and the candidate in baseline, candidate, candidate, baseline order on Windows 11 with Node 24.18.0, Pi 1.4.0 and local NTFS fixtures. Each of the 36 cases had 60 warm samples per version and separate first observations with uncontrolled OS cache. Across the first sweep, 35 cases met the historical +20% p95 budget. UTF-16LE at 10 KiB with 20 edits measured 12.15 ms before and 14.61 ms after (+20.28%). A focused repeat with 240 warm samples per version measured 11.00 and 12.19 ms (+10.81%). Keep the checks and record both observations.
+
+The repository file `test/perf/results/windows-edit-acceptance.json` preserves all four runs, the focused repeat and 12 candidate phase profiles. At 1 MiB with five edits, diff generation had the largest median phase in all four tested codecs. The phase probe includes snapshot I/O in decode and validation in commit. It does not isolate CPU cost from OS I/O. Use the [benchmark command](EDIT-ENGINE.md#verify-a-candidate) with `CHARSET_BENCH_RUNS=32` for each full run. The focused repeat uses `CHARSET_BENCH_FILTER=^UTF-16LE:10:20$` and `CHARSET_BENCH_RUNS=122`.
+
+For the baseline runs, extract `git archive bed85e5` to a scratch directory, use the same installed lockfile dependencies as the candidate, and copy only `test/perf/edit-engine.bench.test.ts` into the baseline. The harness imports each checkout's own registered tool.
+
 ## Dense grep handoff · 2026-12-02
 
 The registered grep test generates three Chinese-named C files, 96 adjacent matching lines each, CRLF with no final newline, in UTF-8, GBK and GB18030. Six (limit, context) pairs cover (1,1), (95,0), (96,1), (97,2), (289,0), (289,64). It compares the complete tool response and truncation metadata against independently rendered blocks, including overlapping context, paths, order and line numbers. The existing byte-split regression remains in the suite.
 
 At context 64, 288 hits expanded to 867,795 UTF-8 bytes and the host returned 51,171 bytes of that text. The formatter now joins at most the 51,200-byte budget plus the first overflowing record, and continues counting the full output for metadata. This bounds the joined text. Peak process memory was not measured.
 
-[Windows samples](../test/perf/results/windows-dense-search.json) contain two baseline runs (a1/a2) and two modified runs (b1/b2), six sweeps each on Pi 1.4.0. Sample zero is the first sweep in a fresh test process with uncontrolled OS cache. The first high-context observations were 52.51/51.79 ms before and 53.93/52.34 after. For the five warm sweeps, per-run median total time was 47.28/47.98 ms before and 52.29/51.27 after. Child lifetime was 33.71/34.83 → 34.70/34.83 ms, stdout callbacks 9.80/9.58 → 10.27/10.08 ms and post-close work 8.88/9.74 → 10.88/11.13 ms. Child and callback spans overlap. With context zero, modified total was 45.13/43.25 ms and post-close 3.91/4.06 ms. High-context warm runs made five fixture reads over three files. Read time includes I/O; probing and decoding were not separately timed.
+`test/perf/results/windows-dense-search.json` contains two baseline runs (a1/a2) and two modified runs (b1/b2), six sweeps each on Pi 1.4.0. Sample zero is the first sweep in a fresh test process with uncontrolled OS cache. The first high-context observations were 52.51/51.79 ms before and 53.93/52.34 after. For the five warm sweeps, per-run median total time was 47.28/47.98 ms before and 52.29/51.27 after. Child lifetime was 33.71/34.83 → 34.70/34.83 ms, stdout callbacks 9.80/9.58 → 10.27/10.08 ms and post-close work 8.88/9.74 → 10.88/11.13 ms. Child and callback spans overlap. With context zero, modified total was 45.13/43.25 ms and post-close 3.91/4.06 ms. High-context warm runs made five fixture reads over three files. Read time includes I/O; probing and decoding were not separately timed.
 
 Run from the repository root to regenerate the fixture and timings:
 
@@ -24,7 +46,7 @@ Start with [the historical design](EDITING-PLAN.md), then read the measured resu
 
 The registered grep UTF-8 boundary regression feeds real rg JSON stdout to the existing stream decoder one byte at a time, including every byte of the Chinese filename and line text. It requires the exact output `控制.c:2: 控制 NEEDLE`. Run `npx --no-install vitest run test/host-integration.test.ts -t "keeps Chinese grep"`. This test-only follow-up passed on Windows Pi 1.4.0 (317 passed, six skipped); the three-host counts above precede this additional assertion.
 
-1. Run `git status --short --branch` and `git diff --check`. Include untracked implementation and test files when copying this uncommitted candidate. Preserve existing local work.
+1. Run `git status --short --branch` and `git diff --check`. Include any new implementation and test files when copying a working-tree candidate.
 2. For correctness, run `npm run verify`. To reproduce the host matrix on Altior with its populated npm cache, run the PowerShell block below from the repository root. It installs only inside a fresh local temporary copy.
 3. For search timings, use the workload-specific commands below. The tests synthesize their own fixtures. Raw millisecond samples for eight runs are in `test/perf/results/windows-search.json`: lookup is the 256-file workload, tree is the 2,048-file lifecycle comparison (a = before, b = after), and content is the paired rg replay. In each series the first element is the first observation.
 4. Ordinary literal search, filename lookup, verified result limits, child termination and the low-hit multi-pass regex investigation are closed. Reopen only on a reproducible correctness failure or representative high-hit/context-heavy measurements showing substantial extension-side work. Production samples and paid model comparisons remain outstanding.
@@ -155,7 +177,7 @@ python -X utf8 test/perf/rg-memory-win.py
 
 Medians below compare original / bounded. Three files with 96 hits each and context 64 took 5.8 / 7.2 ms. Joined bytes were 867,795 / 51,207. Neither exceeded the process's earlier RSS high-water mark at the median. With 384 hits per file and context 128, elapsed time was 71.0 / 66.7 ms, joined bytes 9,089,699 / 51,230, and increases in process RSS high-water mark 67.01 / 30.97 MiB. Heap-used increases sampled at the join were 8.40 / 7.18 MiB and 50.70 / 2.40 MiB respectively. Heap, external and array-buffer values are point samples subject to GC. External allocation changes cannot be attributed to formatting. Separate standalone rg passes reported observed working-set peaks of 7.55–8.04 MiB across both sizes.
 
-The CPU sample attributed 129 ticks to anonymous frames and 13 to appendLine, including possible JIT inlining. It cannot isolate the previous end-to-end latency difference. Keep the bounded implementation. Revisit if repeated representative profiles isolate an actionable cost. Windows verify passed 318 tests, six skipped. [Paired process samples](../test/perf/results/windows-format-memory.json), [CPU sample](../test/perf/results/windows-format-profile.json), [rg samples](../test/perf/results/windows-rg-memory.json).
+The CPU sample attributed 129 ticks to anonymous frames and 13 to appendLine, including possible JIT inlining. It cannot isolate the previous end-to-end latency difference. Keep the bounded implementation. Revisit if repeated representative profiles isolate an actionable cost. Windows verify passed 318 tests, six skipped. `test/perf/results/windows-format-memory.json`, `test/perf/results/windows-format-profile.json`, `test/perf/results/windows-rg-memory.json`.
 
 
 ## Repository sample acceptance

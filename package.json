@@ -41,6 +41,8 @@
     "README.zh-CN.md",
     "CHANGELOG.md",
     "CHANGELOG.zh-CN.md",
+    "CONTRIBUTING.md",
+    "CONTRIBUTING.zh-CN.md",
     "LICENSE",
     "docs/**/*.md",
     "docs/zh-CN/editing-plan-architecture.png",

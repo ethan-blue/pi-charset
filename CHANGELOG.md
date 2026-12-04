@@ -16,6 +16,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Bind edits to a per-session observed version and immutable snapshot, preserving encoding, BOM, line endings, and untouched bytes. Reject stale previews, unsupported links, and unencodable replacements before writing.
 - Return bounded source hints and distinguish pre-replacement errors from uncertain or failed post-replacement verification.
 
+### Fixed
+
+- Keep UTF-16 BOM matches from ripgrep's automatic pass and preserve line numbering with bare CR.
+- Reject edits that would turn a text file into a binary file under the byte classifier.
+- Keep escaped source hints within the diagnostic byte budget.
+- Check relative links against the packaged files and include both contribution guides.
+- Keep prereleases on the npm `next` channel and mark them as prereleases on GitHub.
+
 ## [0.1.4] - 2026-10-28
 
 ### Fixed

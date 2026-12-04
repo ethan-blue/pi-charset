@@ -49,6 +49,19 @@ describe("exact edits against one original snapshot", () => {
     }
   });
 
+  it("bounds diagnostic bytes even when source characters need JSON escapes", () => {
+    const text = Array.from({ length: 4 }, (_, i) => `sensor${"\u0001".repeat(250)}${i}`).join("\n");
+    try {
+      planEdits(text, [change("sensor missing", "x")]);
+    } catch (error) {
+      const message = (error as Error).message;
+      expect(message).toMatch(/NOT_FOUND[\s\S]*L1: "sensor/);
+      expect(Buffer.byteLength(message)).toBeLessThan(4096);
+      return;
+    }
+    throw new Error("expected failed plan");
+  });
+
   it("matches a deterministic independent splice for 100 shuffled batches", () => {
     let state = 42;
     const next = () => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0);

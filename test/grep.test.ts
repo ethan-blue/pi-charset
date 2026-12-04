@@ -87,6 +87,25 @@ const cfg = (o: Record<string, unknown> = { sourceEncoding: "UTF-8" }) =>
   writeFileSync(join(root, ".pi-charset.json"), JSON.stringify(o));
 
 describe("searchFiles 多编码搜索", () => {
+  it.each([true, false])("finds BOM-marked UTF-16 in the automatic pass (literal=%s)", async (literal) => {
+    for (const [name, encoding, bom] of [["be", "utf16be", "feff"], ["le", "utf16le", "fffe"]]) {
+      writeFileSync(join(root, name + ".txt"), Buffer.concat([
+        Buffer.from(bom, "hex"), iconv.encode("开头\r\n控制 NEEDLE\r\n结尾", encoding),
+      ]));
+    }
+    const result = await searchFiles(root, { pattern: literal ? "NEEDLE" : "\\p{Han}+ NEEDLE", literal, context: 1 });
+    expect(result?.text).toBe([
+      "be.txt-1- 开头", "be.txt:2: 控制 NEEDLE", "be.txt-3- 结尾",
+      "le.txt-1- 开头", "le.txt:2: 控制 NEEDLE", "le.txt-3- 结尾",
+    ].join("\n"));
+  });
+
+  it("uses ripgrep's LF-delimited line numbers when a line contains bare CR", async () => {
+    writeFileSync(join(root, "text.txt"), "prefix\rNEEDLE\r\nlast");
+    const result = await searchFiles(root, { pattern: "NEEDLE", literal: true, context: 1 });
+    expect(result?.text).toBe("text.txt:1: prefixNEEDLE\ntext.txt-2- last");
+  });
+
   it("finds ASCII pattern in a UTF-8 file", async () => {
     cfg();
     writeFileSync(join(root, "a.txt"), "hello world\nfoo bar\n", "utf-8");

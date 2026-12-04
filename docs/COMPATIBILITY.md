@@ -10,6 +10,8 @@ English | [简体中文](./zh-CN/COMPATIBILITY.md)
 
 | Environment | Host Version | Typecheck | Full Test Suite | Extension Loader (`discoverAndLoadExtensions`) | CLI Smoke (`pi --mode rpc`) |
 |---|---|---|---|---|---|
+| v0.1.5-rc.1 candidate, Windows 11 / Node 24.18.0 | `0.84.0`, `1.4.0`, `1.7.0` | PASS | 325 passed, 6 skipped per host | PASS | PASS on `1.4.0` from the installed tarball |
+| v0.1.5-rc.1 candidate, Windows 11 / Node 22.23.4 | `1.4.0` | PASS | 325 passed, 6 skipped | PASS | — |
 | v0.1.2 lockfile, Windows / Node 24 | `1.4.0` | PASS | 271 passed, 2 POSIX-only tests skipped | PASS | — |
 | v0.1.1 lockfile, Windows / Node 24 | `1.4.0` | PASS | 270 passed, 2 POSIX-only tests skipped | PASS | — |
 | Historical v0.1.0 lockfile | `0.84.3` | PASS | PASS | PASS | — |

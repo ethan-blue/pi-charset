@@ -22,7 +22,7 @@
 
 此外，`npm run check:release` 还会自动校验：
 - `package.json` 的 Pi 扩展清单规范（`keywords` 含 `pi-package`、`pi.extensions` 入口文件存在）；
-- 全仓所有 Markdown 文档中的相对路径链接是否全部有效；
+- 工作区和 npm 包内 Markdown 文档的相对链接是否有效；
 - `npm pack --dry-run` 打包产物白名单是否干净（不含测试样本、临时文件或快照目录）。
 
 ## 标准发版步骤
@@ -58,4 +58,6 @@ git push origin main --follow-tags
 推送 `v*.*.*` 标签后，GitHub Actions 会自动触发 `.github/workflows/release.yml`：
 1. **跨平台验证（`verify`）**：在 Ubuntu 与 Windows 上执行 `npm ci`、`node tools/check-release.mjs --tag vX.Y.Z`、`npm run typecheck` 与 `npm test`。
 2. **创建 GitHub Release（`github-release`）**：从 `CHANGELOG.md` 自动提取对应版本的发布说明，执行 `npm pack` 生成 `.tgz` 归档包，并创建附带安装包产物的 GitHub Release。
-3. **可选 npm 官方源发布（`npm-publish`）**：当仓库变量 `ENABLE_NPM_PUBLISH` 设为 `true` 时，通过 GitHub OIDC Trusted Publishing 自动执行 `npm publish --provenance --access public`。
+3. **可选 npm 官方源发布（`npm-publish`）**：当 `ENABLE_NPM_PUBLISH` 为 `true` 时，通过 GitHub OIDC Trusted Publishing 发布并附带来源证明。
+
+含 SemVer 预发布后缀的标签（例如 `v0.1.5-rc.1`）在 GitHub 标记为预发布，在 npm 使用 `next` 分发标签。稳定版本使用 `latest`。

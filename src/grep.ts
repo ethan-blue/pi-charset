@@ -341,7 +341,8 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
     if (!hit) {
       const v = classifyFileCached(abs, ruleContextFor(abs, found));
       const text = v.kind === "binary" || v.kind === "unknown" ? "" : decodeWith(v.encoding, abs);
-      hit = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+      // Match ripgrep's LF-delimited line numbers, including lines containing a bare CR.
+      hit = text.split("\n");
       lineCache.clear();
       lineCache.set(abs, hit);
     }
@@ -366,6 +367,8 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
   const trusted = (abs: string, m: RawMatch): boolean => {
     const v = classifyFileCached(abs, ruleContextFor(abs, found));
     if (v.kind === "binary" || v.kind === "unknown") return false;
+    // The automatic pass uses the file's UTF-16 BOM before searching.
+    if (m.encoding === "UTF-8" && (v.kind === "utf16le" || v.kind === "utf16be")) return true;
     if (v.kind === "ascii" || sameDecodeFamily(v.encoding, m.encoding)) return true;
     if (isUtf16Or32(v.encoding) || isUtf16Or32(m.encoding)) return false;
 

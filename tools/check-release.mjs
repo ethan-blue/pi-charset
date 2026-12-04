@@ -126,6 +126,7 @@ function collectMarkdownFiles(dir, acc = []) {
 }
 
 const mdFiles = collectMarkdownFiles(root);
+const relativeLinks = new Map();
 for (const mdPath of mdFiles) {
   const raw = fs.readFileSync(mdPath, "utf-8");
   const withoutFences = raw.replace(/```[\s\S]*?```/g, "");
@@ -142,10 +143,15 @@ for (const mdPath of mdFiles) {
     const cleanTarget = rawTarget.split("#")[0];
     if (!cleanTarget) continue;
     const resolved = path.resolve(path.dirname(mdPath), cleanTarget);
+    const relDoc = path.relative(root, mdPath).replace(/\\/g, "/");
     if (!fs.existsSync(resolved)) {
-      const relDoc = path.relative(root, mdPath).replace(/\\/g, "/");
       fail(`${relDoc}: broken relative link "${rawTarget}"`);
+      continue;
     }
+    const target = path.relative(root, resolved).replace(/\\/g, "/");
+    const links = relativeLinks.get(relDoc) ?? [];
+    links.push({ rawTarget, target, directory: fs.statSync(resolved).isDirectory() });
+    relativeLinks.set(relDoc, links);
   }
 }
 
@@ -172,7 +178,21 @@ if (!skipPack) {
           windowsHide: true,
         });
     const parsed = JSON.parse(out);
-    const files = (parsed[0]?.files ?? []).map((f) => f.path);
+    const files = new Set((parsed[0]?.files ?? []).map((f) => f.path));
+    const directories = new Set();
+    for (const file of files) {
+      for (let dir = path.posix.dirname(file); dir !== "."; dir = path.posix.dirname(dir)) {
+        directories.add(dir);
+      }
+    }
+    for (const [doc, links] of relativeLinks) {
+      if (!files.has(doc)) continue;
+      for (const { rawTarget, target, directory } of links) {
+        if (!(directory ? target === "" || directories.has(target) : files.has(target))) {
+          fail(`${doc}: relative link "${rawTarget}" is missing from the npm tarball`);
+        }
+      }
+    }
     const requiredFiles = [
       "package.json",
       "LICENSE",
@@ -186,7 +206,7 @@ if (!skipPack) {
       "tools/scan-encoding.mjs",
     ];
     for (const req of requiredFiles) {
-      if (!files.includes(req)) {
+      if (!files.has(req)) {
         fail(`npm pack tarball is missing required file: ${req}`);
       }
     }

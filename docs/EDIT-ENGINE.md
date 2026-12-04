@@ -4,7 +4,7 @@ English | [简体中文](./zh-CN/EDIT-ENGINE.md)
 
 ## Contract
 
-- One existing regular writable file per call. Symbolic/hard-linked file targets, ambiguous encoding, invalid source bytes, bare CR, and mixed line endings are not supported.
+- Each call edits one existing writable regular file. Links, invalid source bytes, a conflicting read encoding, bare CR, and mixed line endings are rejected. If multiple legacy codecs round-trip, the configured preference and candidate order determine the verdict.
 - Match `oldText` literally against one original snapshot, using the source's uniform line endings. An empty search, a repeated match (including overlapping occurrences), or overlapping replacements reject the entire batch. An empty replacement deletes the match. Replacements cannot refer to text inserted earlier in the batch.
 - There is no fuzzy, indentation, quote, NFKC, or full-width/half-width rewrite. Suggestions are bounded actual source excerpts, never implicit replacements.
 - The original BOM and encoding are preserved; unaffected text is not changed. For uniform LF/CRLF files, replacement line endings adopt that style. Changes to trailing newlines must be explicit. If the file has no newlines, a replacement may introduce one uniform style. Byte-identical changes return `unchanged` without updating mtime.
@@ -18,7 +18,7 @@ English | [简体中文](./zh-CN/EDIT-ENGINE.md)
 | --- | --- |
 | `NOT_FOUND`, `AMBIGUOUS_MATCH`, `OVERLAPPING_EDITS`, `INVALID_INPUT` | Re-read and send a unique exact block or independent non-overlapping edits. |
 | `STALE_READ`, `STALE_PLAN` | Re-read. Review changed content/configuration before making a new call. |
-| `UNENCODABLE`, `UNSUPPORTED_FILE` | Keep the original bytes; review the source encoding or revise the replacement. Explicit conversion belongs to `write`. |
+| `UNENCODABLE`, `UNSUPPORTED_FILE` | Review the source encoding or revise the replacement. Edits that would make a text file classify as binary are rejected before writing. Explicit conversion belongs to `write`. |
 | `CANCELLED` | Replacement had not started. |
 | `TEMP_WRITE_FAILED` | The temporary file could not be prepared. No replacement was attempted. Check disk space or write permissions. |
 | `VERIFY_FAILED`, `COMMIT_UNKNOWN` | Re-read the actual file. Do not repeat or roll back blindly. |

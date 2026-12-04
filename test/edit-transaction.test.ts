@@ -24,6 +24,17 @@ const execute = (file: string, edits = replace, scope = createReadScope(), signa
   createCharsetEditDefinition(dir, scope).execute("call", { path: file, edits }, signal, undefined, undefined as never);
 
 describe("byte-level edit safety", () => {
+  it.each([["UTF-8", ""], ["UTF-16LE", "fffe"]])(
+    "rejects a leading NUL that would make %s output binary",
+    async (encoding, bom) => {
+      const file = join(dir, "nul.txt");
+      const before = Buffer.concat([Buffer.from(bom, "hex"), iconv.encode("start 中文", encoding)]);
+      writeFileSync(file, before);
+      await expect(execute(file, [{ oldText: "start", newText: "\u0000start" }])).rejects.toThrow("UNENCODABLE");
+      expect(readFileSync(file)).toEqual(before);
+    },
+  );
+
   it.each([
     ["UTF-8", "efbbbf", "\ufeff中文"], ["UTF-8", "", "中文"],
     ["UTF-16LE", "fffe", "\ufeff中文"], ["UTF-16BE", "feff", "中文"],

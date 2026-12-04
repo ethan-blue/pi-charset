@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RELEASE_CHANNEL: ${{ contains(github.ref_name, '-') && 'next' || 'latest' }}
+
 jobs:
   verify:
     strategy:
@@ -64,7 +67,7 @@ jobs:
           node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=6)?0:1)' "$(npm --version)" || npm install -g npm@^11.6.0
 
       - run: npm ci
-      - run: npm publish --provenance --access public
+      - run: npm publish --provenance --access public --tag "$RELEASE_CHANNEL"
 
   github-release:
     needs: verify
@@ -92,10 +95,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ github.ref_name }}"
+          TAG="$GITHUB_REF_NAME"
+          flags=(--latest)
+          if [[ "$RELEASE_CHANNEL" == next ]]; then
+            flags=(--prerelease --latest=false)
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md --latest
+            gh release edit "$TAG" --title "$TAG" --notes-file release-notes.md "${flags[@]}"
             gh release upload "$TAG" pi-charset-*.tgz --clobber
           else
-            gh release create "$TAG" pi-charset-*.tgz --title "$TAG" --notes-file release-notes.md --verify-tag --latest
+            gh release create "$TAG" pi-charset-*.tgz --title "$TAG" --notes-file release-notes.md --verify-tag "${flags[@]}"
           fi

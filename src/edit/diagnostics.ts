@@ -31,7 +31,8 @@ export function suggestLines(text: string, oldText: string): string {
     const trimmed = raw.trim();
     const score = trimmed.includes(first) ? 100 : tokens.reduce((sum, token) => sum + Number(trimmed.includes(token)), 0);
     if (score && (hints.length < 3 || score > hints[2].score)) {
-      hints.push({ score, line, content: raw.replace(/\r$/, "").slice(0, 256) });
+      // JSON can use six bytes per code unit. Three 200-unit prefixes fit within 4 KiB.
+      hints.push({ score, line, content: raw.replace(/\r$/, "").slice(0, 200) });
       hints.sort((a, b) => b.score - a.score || a.line - b.line);
       if (hints.length > 3) hints.pop();
     }

@@ -20,7 +20,7 @@ Every release enforces strict synchronization across five artifacts via `npm run
 4. [`CHANGELOG.md`](../CHANGELOG.md) (`## [<version>] - YYYY-MM-DD`)
 5. [`CHANGELOG.zh-CN.md`](../CHANGELOG.zh-CN.md) (`## [<version>] - YYYY-MM-DD`)
 
-`npm run check:release` also validates Pi package manifest fields (`keywords` containing `pi-package` and `pi.extensions` entrypoints), relative Markdown links across all documentation files, and the `npm pack --dry-run` tarball file list.
+`npm run check:release` also validates Pi package manifest fields, relative Markdown links in the checkout and npm tarball, and the `npm pack --dry-run` tarball file list.
 
 ## Step-by-Step Release Process
 
@@ -57,4 +57,6 @@ git push origin main --follow-tags
 Pushing a `v*.*.*` tag triggers `.github/workflows/release.yml`:
 1. **Cross-Platform Verification (`verify`)**: Runs `npm ci`, `node tools/check-release.mjs --tag vX.Y.Z`, `npm run typecheck`, and `npm test` on Ubuntu and Windows.
 2. **GitHub Release (`github-release`)**: Extracts the matching section from `CHANGELOG.md`, builds the `.tgz` package via `npm pack`, and publishes a GitHub Release with the tarball attached.
-3. **Optional npm Registry Publish (`npm-publish`)**: Runs `npm publish --provenance --access public` via GitHub OIDC Trusted Publishing when the repository variable `ENABLE_NPM_PUBLISH` is set to `true`.
+3. **Optional npm Registry Publish (`npm-publish`)**: Publishes with provenance via GitHub OIDC Trusted Publishing when `ENABLE_NPM_PUBLISH` is `true`.
+
+Tags with a SemVer prerelease suffix (such as `v0.1.5-rc.1`) are marked as prereleases on GitHub and use the `next` dist-tag on npm. Stable releases use `latest`.
