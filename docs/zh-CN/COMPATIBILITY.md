@@ -13,15 +13,15 @@
 | v0.1.5-rc.1 候选版，Windows 11 / Node 24.18.0 | `0.84.0`、`1.4.0`、`1.7.0` | PASS | 每个宿主 325 项通过、6 项跳过 | PASS | `1.4.0` 安装 tarball 后通过 |
 | v0.1.5-rc.1 候选版，Windows 11 / Node 22.23.4 | `1.4.0` | PASS | 325 项通过、6 项跳过 | PASS | — |
 | v0.1.5-rc.1 工作区，Windows 11 / Node 24.18.0，全局安装 | `1.8.0` | PASS | 332 项通过、6 项跳过 | PASS | PASS（RPC 返回 `charset-status`、`charset-init`、`charset-scan`）；也是 600 次模型对照的宿主 |
-| v0.1.5-rc.1 `8f9e98e`，GitHub Actions `ubuntu-latest` / Node 22、24 | `0.84.0`、`1.4.0`、`1.7.0` | PASS | 每个 job 326 项通过、5 项跳过；POSIX 权限位与符号链接用例已执行 | PASS | — |
-| v0.1.5-rc.1 `8f9e98e`，GitHub Actions `windows-latest` / Node 22、24 | `1.4.0`、`1.7.0` | PASS | 每个 job 325 项通过、6 项跳过 | PASS | — |
+| v0.1.5-rc.1 `9abef3a`，GitHub Actions `ubuntu-latest` / Node 22、24 | `0.84.0`、`1.4.0`、`1.7.0` | PASS | 每个 job 333 项通过、5 项跳过；POSIX 权限位与符号链接用例已执行 | PASS | — |
+| v0.1.5-rc.1 `9abef3a`，GitHub Actions `windows-latest` / Node 22、24 | `1.4.0`、`1.7.0` | PASS | 每个 job 332 项通过、6 项跳过 | PASS | — |
 | v0.1.2 锁文件，Windows / Node 24 | `1.4.0` | PASS | 271 项通过，2 项 POSIX 测试跳过 | PASS | — |
 | v0.1.1 锁文件，Windows / Node 24 | `1.4.0` | PASS | 270 项通过，2 项 POSIX 测试跳过 | PASS | — |
 | v0.1.0 历史锁文件 | `0.84.3` | PASS | PASS | PASS | — |
 | 本机宿主环境 (Junction) | `1.2.0` / `1.2.0` / `1.2.0` / `1.2.0` | PASS | PASS | PASS | PASS |
 | 干净目录打包加载 | `1.4.0` | — | — | PASS | — |
 
-`8f9e98e` 两行来自 [CI run 47277976527](https://github.com/ethan-blue/pi-charset/actions/runs/47277976527)，覆盖 `.github/workflows/ci.yml` 的全部 job。两个操作系统的用例数相差一项，原因是 Windows 专属的共享占用用例与 `test/regressions.test.ts` 中两个 POSIX 专属用例互为跳过。
+`9abef3a` 两行来自 [CI run 47341656194](https://github.com/ethan-blue/pi-charset/actions/runs/47341656194)，覆盖 `.github/workflows/ci.yml` 的全部 job；候选版首次托管运行为 `8f9e98e` 的 [47277976527](https://github.com/ethan-blue/pi-charset/actions/runs/47277976527)。两个操作系统的用例数相差一项，原因是 Windows 专属的共享占用用例与 `test/regressions.test.ts` 中两个 POSIX 专属用例互为跳过。
 
 根项目中的 `overrides` 用于将本仓库测试环境的 `undici` 更新到已修复版本。扩展安装进其他应用时，npm 不会采用依赖包内的 `overrides`；实际运行 Pi 的环境仍需单独升级和审计。
 
