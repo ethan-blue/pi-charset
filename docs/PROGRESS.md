@@ -47,7 +47,18 @@ The plan lists 10 MiB as a diagnostic, not a target. With `CHARSET_BENCH_SIZES=1
 
 ### Hosted timing runs
 
-`.github/workflows/bench.yml` runs every timing probe on `ubuntu-latest` and `windows-latest` on demand (`workflow_dispatch`): the 36-scenario edit benchmark in baseline/candidate/candidate/baseline order against `bed85e5`, the stage probe, the search probes and the repository-sample timings. Artifacts are recorded under `test/perf/results/` as `linux-*` / `hosted-windows-*` when a run is captured; runner timing is a cross-check of the local numbers, not a latency guarantee.
+`.github/workflows/bench.yml` runs every timing probe on `ubuntu-latest` and `windows-latest` on demand (`workflow_dispatch`, with `os`, `filter` and `runs` inputs). Run 47376712153 on `6c6f1a0` used 4-vCPU runners with Node 24.22.3 and ripgrep 15.1.0 / 16.0.0. The 36-scenario edit benchmark followed the baseline/candidate/candidate/baseline order against `bed85e5` with 32 runs per cell (60 warm samples per side). Runner timing is a cross-check of the local Windows numbers, not a latency guarantee.
+
+| 1 MiB p50 ms, before → after | Ubuntu | Hosted Windows |
+| --- | ---: | ---: |
+| UTF-8, 1 / 5 / 20 edits | 53→42, 80→42, 176→45 | 78→64, 100→65, 193→69 |
+| GBK, 1 / 5 / 20 edits | 132→68, 153→70, 260→77 | 166→92, 176→93, 276→97 |
+| GB18030, 1 / 5 / 20 edits | 145→71, 162→72, 271→75 | 174→95, 182→96, 276→98 |
+| UTF-16LE, 1 / 5 / 20 edits | 39→22, 52→23, 108→27 | 61→43, 73→47, 128→47 |
+
+Both runners: zero failures on both sides, 34 of 36 cells within the +20% p95 budget, peak RSS equal or lower (Ubuntu 568→540 MiB, Windows 499→473 MiB for the second run of each side). The two cells over budget were 10 KiB operations whose medians improved. A focused retest (run 47379722842, 122 runs per cell, 240 warm samples per side) brought all three Windows cells inside the budget (+8.0%, −38.7%, −25.9%). On Ubuntu the medians stayed equal or better (UTF-8 1.98 vs 2.04 ms, GBK 2.40 vs 2.99, GB18030 2.23 vs 3.14) while two p95 tails remained 1.4 ms and 2.9 ms higher on operations of 2–3 ms; the stage probe shows commit-phase spikes of 40–50 ms landing on both sides of the shared disk, and the candidate issues a few more `lstat`/`fstat` calls per edit for the snapshot and guard. Both runs are kept: `test/perf/results/hosted-<os>-bench.json` and `hosted-<os>-retest.json`.
+
+Search probes on the same run. Ubuntu: first search over the 60-file GBK set 207–210 ms against 44–54 ms warm (the cold classification cost is 4–5× on Linux too), deep hit in a 7 MB file 141 ms, dense context 5–25 ms, wrong-pass regex 35 ms first / 17 ms warm, 2,048-file tree literal 14 / 12 ms and regex 35 / 36 ms, repository samples grep 17.5 / 5.7 ms, read 3.6 ms, edit 6.1 ms. Hosted Windows: 262–300 ms cold against 99–140 ms warm, deep hit 170 ms, dense 45–74 ms, tree literal 74 / 73 ms, regex 225 / 218 ms. Linux is the fast regression environment the plan named; the Windows numbers track the local Altior figures within runner noise.
 
 ## Dense grep handoff · 2026-12-02
 
