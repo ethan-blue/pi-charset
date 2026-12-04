@@ -12,7 +12,11 @@ type Execute = (id: string, input: { path: string; edits: Edit[] }) => Promise<u
 const quantile = (values: number[], q: number) => [...values].sort((a, b) => a - b)[Math.ceil(q * values.length) - 1];
 
 describe.skipIf(!process.env.CHARSET_BENCH_OUT)("repeatable end-to-end edit benchmark", () => {
-  it("records both exact inputs and observed timing samples", { timeout: 180_000 }, async () => {
+  // CHARSET_BENCH_SIZES (KiB, comma-separated) and CHARSET_BENCH_EDITS override the default grid; a 10 MiB
+  // size is a stress diagnostic only and is not part of the acceptance budget.
+  const sizesKiB = (process.env.CHARSET_BENCH_SIZES ?? "10,100,1024").split(",").map(Number);
+  const editCounts = (process.env.CHARSET_BENCH_EDITS ?? "1,5,20").split(",").map(Number);
+  it("records both exact inputs and observed timing samples", { timeout: Number(process.env.CHARSET_BENCH_TIMEOUT_MS || 180_000) }, async () => {
     const root = mkdtempSync(join(tmpdir(), "pi-edit-bench-"));
     const project = process.cwd();
     process.chdir(root);
@@ -27,7 +31,7 @@ describe.skipIf(!process.env.CHARSET_BENCH_OUT)("repeatable end-to-end edit benc
       if (!execute) throw new Error("edit was not registered");
       const rows = [];
       for (const [encoding, bom] of [["UTF-8", ""], ["GBK", ""], ["GB18030", ""], ["UTF-16LE", "fffe"]]) {
-        for (const targetBytes of [10 * 1024, 100 * 1024, 1024 * 1024]) {
+        for (const targetBytes of sizesKiB.map((kib) => kib * 1024)) {
           const lines: string[] = [];
           const head = encoding === "GB18030" ? "控制模块𠀀" : "控制模块";
           const unitSize = iconv.encode(`int timer_000000 = 1; /* ${head} */\r\n`, encoding).length;
@@ -37,7 +41,7 @@ describe.skipIf(!process.env.CHARSET_BENCH_OUT)("repeatable end-to-end edit benc
           const source = lines.join("");
           const encode = (input: string) => Buffer.concat([Buffer.from(bom, "hex"), iconv.encode(input, encoding)]);
           const original = encode(source);
-          for (const count of [1, 5, 20]) {
+          for (const count of editCounts) {
             const key = `${encoding}:${targetBytes / 1024}:${count}`;
             if (process.env.CHARSET_BENCH_FILTER && !new RegExp(process.env.CHARSET_BENCH_FILTER).test(key)) continue;
             const chosen = new Set<number>(Array.from({ length: count }, (_, i) => Math.floor((i + 1) * lines.length / (count + 1))));

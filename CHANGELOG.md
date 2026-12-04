@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Keep escaped source hints within the diagnostic byte budget.
 - Check relative links against the packaged files and include both contribution guides.
 - Keep prereleases on the npm `next` channel and mark them as prereleases on GitHub.
+- Reject `write` to a hard-linked file instead of silently breaking the link, matching `edit`.
 
 ## [0.1.4] - 2026-10-28
 

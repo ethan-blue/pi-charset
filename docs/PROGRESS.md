@@ -37,6 +37,18 @@ A search used to decode every file with a hit in full and to classify it with th
 
 The remaining cold cost is one decode-and-encode round-trip per hit file, which is the price of the exact round-trip guarantee that `read` and `edit` rely on. Output is byte-identical: the dense, Chinese-path, bare-CR and UTF-16 BOM regressions are unchanged. Raw samples: `test/perf/results/windows-grep-hits.json`; reproduce with `CHARSET_HITS_TIMINGS=<json path>` and `npx --no-install vitest run test/perf/grep-hits.test.ts`.
 
+### 10 MiB stress diagnostic
+
+The plan lists 10 MiB as a diagnostic, not a target. With `CHARSET_BENCH_SIZES=10240` on Windows 11 / Node 24.18.0 / Pi 1.4.0, every cell was byte-exact with zero failures: UTF-8 p50 415 ms (1 edit) and 461 ms (20 edits), GBK 879 / 903 ms, GB18030 808 / 849 ms, UTF-16LE 266 / 284 ms. The phase probe attributes the superlinear growth to the host's `generateDiffString`, which runs a Myers diff over the whole file before pi-charset truncates the display: at 10 MiB it takes 357–409 ms in the legacy codecs against 15–34 ms at 1 MiB, and the native host `edit` pays the same cost. pi-charset's own decode and encode phases grow about 12× per 10× size (`test/perf/results/windows-stress-10mib.json`). Windowing the diff around the planned ranges is the remaining avenue for very large files; it was not needed to meet the 1 MiB budget.
+
+### Write path consistency
+
+`atomicReplace` now refuses a destination with more than one hard link, as the edit path already did through `assertEditableFile`. A temp-file rename would have given the written path a fresh inode and silently left the other names on the old content. Both `write` and `edit` reject it with a reason and leave every name intact; `test/regressions.test.ts` covers `write` on both platforms.
+
+### Hosted timing runs
+
+`.github/workflows/bench.yml` runs every timing probe on `ubuntu-latest` and `windows-latest` on demand (`workflow_dispatch`): the 36-scenario edit benchmark in baseline/candidate/candidate/baseline order against `bed85e5`, the stage probe, the search probes and the repository-sample timings. Artifacts are recorded under `test/perf/results/` as `linux-*` / `hosted-windows-*` when a run is captured; runner timing is a cross-check of the local numbers, not a latency guarantee.
+
 ## Dense grep handoff · 2026-12-02
 
 The registered grep test generates three Chinese-named C files, 96 adjacent matching lines each, CRLF with no final newline, in UTF-8, GBK and GB18030. Six (limit, context) pairs cover (1,1), (95,0), (96,1), (97,2), (289,0), (289,64). It compares the complete tool response and truncation metadata against independently rendered blocks, including overlapping context, paths, order and line numbers. The existing byte-split regression remains in the suite.

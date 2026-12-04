@@ -1,5 +1,5 @@
 import { beforeEach, afterEach, describe, it, expect } from "vitest";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, unlinkSync, existsSync, chmodSync, statSync, symlinkSync, lstatSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, unlinkSync, existsSync, chmodSync, statSync, symlinkSync, linkSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import iconv from "iconv-lite";
 import { makeWriteOperations, makeReadOperations, prepareEdit, createReadScope, clearReadBaselines, atomicReplace } from "../src/operations";
@@ -135,6 +135,18 @@ describe("encoding safety regressions", () => {
     const p = join(root, "target.txt"), link = join(root, "link.txt"); writeFileSync(p, "中文\n"); symlinkSync(p, link);
     await expect(makeWriteOperations().writeFile(link, "修改\n")).rejects.toThrow(/symlink/);
     expect(lstatSync(link).isSymbolicLink()).toBe(true); expect(readFileSync(p, "utf8")).toBe("中文\n");
+  });
+  it("rejects writing a hard-linked file on every platform and leaves both names intact", async () => {
+    putConfig(root, { sourceEncoding: "UTF-8" });
+    const p = join(root, "origin.c"), alias = join(root, "alias.c");
+    writeFileSync(p, "int a = 1; // 中文\n");
+    linkSync(p, alias);
+    // A temp-file rename would give the written path a fresh inode and strand the other name.
+    await expect(makeWriteOperations().writeFile(p, "int a = 2; // 修改\n")).rejects.toThrow(/硬链接/);
+    expect(readFileSync(p, "utf8")).toBe("int a = 1; // 中文\n");
+    expect(readFileSync(alias, "utf8")).toBe("int a = 1; // 中文\n");
+    expect(statSync(p).nlink).toBe(2);
+    expect(readdirSync(root).filter((n) => n.includes(".tmp"))).toEqual([]);
   });
   it.skipIf(!findRg())("supports Rust inline flags and Unicode regex across GBK and UTF-8", async () => {
     putConfig(root, { sourceEncoding: "GBK" });

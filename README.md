@@ -140,7 +140,7 @@ Run inside a Pi session:
 | Shell output redirection (`echo >`, `Set-Content`) | No | Bypasses file tools; use `write` or `edit` instead |
 | CLI startup `@file` arguments | No | Read by the host before extensions load |
 
-Atomic replacement avoids partially written files, but it is not a cross-process transaction or lock. Avoid editing the same file concurrently with external tools. Writes to symbolic links are rejected; edit the target file directly. Existing permission modes are retained, but ownership, ACLs, extended attributes, hard-link relationships, and crash durability are not guaranteed by this replacement scheme.
+Atomic replacement avoids partially written files, but it is not a cross-process transaction or lock. Avoid editing the same file concurrently with external tools. Writes to symbolic links and to files with more than one hard link are rejected, because a replacement would silently break the link; edit the target directly or remove the extra link first. Existing permission modes are retained, but ownership, ACLs, extended attributes, and crash durability are not guaranteed by this replacement scheme.
 
 ## Documentation
 

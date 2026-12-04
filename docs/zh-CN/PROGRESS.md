@@ -37,6 +37,18 @@
 
 剩余的冷缓存成本是每个命中文件一次 decode+encode 往返，这是 `read` 与 `edit` 所依赖的精确往返保证的代价。输出逐字节不变：密集、中文路径、裸 CR 与 UTF-16 BOM 回归均未改动。原始样本：`test/perf/results/windows-grep-hits.json`；设置 `CHARSET_HITS_TIMINGS=<json 路径>` 后运行 `npx --no-install vitest run test/perf/grep-hits.test.ts` 复现。
 
+### 10 MiB 压力诊断
+
+计划书将 10 MiB 列为诊断而非目标。在 Windows 11 / Node 24.18.0 / Pi 1.4.0 上设置 `CHARSET_BENCH_SIZES=10240`，每格均字节精确、零失败：UTF-8 p50 415 ms（1 处）与 461 ms（20 处），GBK 879 / 903 ms，GB18030 808 / 849 ms，UTF-16LE 266 / 284 ms。分阶段探针将超线性增长归因于宿主的 `generateDiffString`：它在 pi-charset 截断显示之前对整文件做 Myers diff，10 MiB 时传统编码要 357–409 ms，而 1 MiB 时为 15–34 ms；原生宿主 `edit` 同样要付这笔开销。pi-charset 自身的解码与编码阶段约每 10 倍大小增长 12 倍（`test/perf/results/windows-stress-10mib.json`）。对超大文件，按计划范围对 diff 开窗是剩下的优化途径；要满足 1 MiB 预算并不需要它。
+
+### 写入路径一致性
+
+`atomicReplace` 现在拒绝硬链接数大于 1 的目标文件，与 `edit` 路径通过 `assertEditableFile` 已有的行为一致。临时文件 rename 会让写入路径指向新 inode，其他路径名则悄悄留在旧内容上。`write` 与 `edit` 均带原因拒绝并保持所有路径名不变；`test/regressions.test.ts` 在两个平台上覆盖 `write`。
+
+### 托管计时运行
+
+`.github/workflows/bench.yml` 按需（`workflow_dispatch`）在 `ubuntu-latest` 与 `windows-latest` 上运行全部计时探针：36 场景编辑基准以基线/候选/候选/基线顺序对照 `bed85e5`，以及分阶段探针、搜索探针和仓库样本计时。采集到运行后，产物以 `linux-*` / `hosted-windows-*` 记入 `test/perf/results/`；runner 计时是对本机数字的交叉验证，不是延迟保证。
+
 ## 高密度 grep 交接 · 2026-12-02
 
 注册 grep 回归生成三个中文名 C 文件，分别采用 UTF-8、GBK、GB18030，各有连续 96 个有效命中，使用 CRLF，末行无换行。六组（limit，context）为 (1,1)、(95,0)、(96,1)、(97,2)、(289,0)、(289,64)。独立生成预期上下文块，逐项核对完整输出、路径、行号、顺序、相邻命中的交叠上下文和截断信息。已有逐字节分块回归继续运行。

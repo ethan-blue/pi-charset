@@ -35,3 +35,5 @@ npx vitest run test/perf/edit-engine.bench.test.ts
 ```
 
 The fixture generates checked edits for UTF-8, GBK, GB18030 and UTF-16LE at roughly 10 KiB, 100 KiB and 1 MiB, with 1, 5 or 20 replacements. Collect baseline and candidate results on the same machine, filesystem, Node and Pi versions; keep byte validation enabled. The first result per case is reported separately (not a fresh process for each case); the report includes raw warm samples and peak RSS for the test process.
+
+`CHARSET_BENCH_SIZES` (KiB) and `CHARSET_BENCH_EDITS` replace the default grid, `CHARSET_BENCH_FILTER` selects cases by `encoding:KiB:edits`, and `CHARSET_PHASES_SIZES` does the same for the stage probe. A 10 MiB size is a stress diagnostic, not a budget target. Search timings have their own opt-in probes: `CHARSET_HITS_TIMINGS` (`test/perf/grep-hits.test.ts`), `CHARSET_GREP_TIMINGS`, `CHARSET_TREE_TIMINGS`, `CHARSET_DENSE_TIMINGS` and `CHARSET_LOOKUP_TIMINGS`. `.github/workflows/bench.yml` runs all of them on hosted Ubuntu and Windows runners on demand and uploads the JSON as artifacts.

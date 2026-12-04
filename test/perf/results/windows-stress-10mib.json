@@ -1,0 +1,906 @@
+{
+ "description": "Stress diagnostic only (plan §11.1): 10 MiB files, 1 and 20 edits, 8 runs per cell (cold sample separate, first warm sample dropped by the harness). Phase probe adds a 1024 KiB row for scaling comparison with 5 edits. Not part of the acceptance budget.",
+ "platform": "win32 10.0.26300",
+ "node": "v24.18.0",
+ "pi": "1.4.0",
+ "cpu": "AMD Ryzen 9 7945HX with Radeon Graphics        ",
+ "maxRssKiB": 804800,
+ "editBenchmark": {
+  "platform": "win32",
+  "arch": "x64",
+  "node": "v24.18.0",
+  "pi": "1.4.0",
+  "cpu": "AMD Ryzen 9 7945HX with Radeon Graphics        ",
+  "maxRssKiB": 804800,
+  "rows": [
+   {
+    "encoding": "UTF-8",
+    "targetBytes": 10485760,
+    "bytes": 10485762,
+    "edits": 1,
+    "coldMs": 442.719,
+    "samples": [
+     390.213,
+     339.259,
+     434.591,
+     420.648,
+     448.249,
+     415.333
+    ],
+    "failureCount": 0,
+    "p50Ms": 415.333,
+    "p95Ms": 448.249
+   },
+   {
+    "encoding": "UTF-8",
+    "targetBytes": 10485760,
+    "bytes": 10485762,
+    "edits": 20,
+    "coldMs": 506.435,
+    "samples": [
+     556.848,
+     460.773,
+     455.547,
+     418.856,
+     460.816,
+     467.439
+    ],
+    "failureCount": 0,
+    "p50Ms": 460.773,
+    "p95Ms": 556.848
+   },
+   {
+    "encoding": "GBK",
+    "targetBytes": 10485760,
+    "bytes": 10485796,
+    "edits": 1,
+    "coldMs": 922.79,
+    "samples": [
+     931.078,
+     868.529,
+     886.261,
+     879.17,
+     891.167,
+     855.939
+    ],
+    "failureCount": 0,
+    "p50Ms": 879.17,
+    "p95Ms": 931.078
+   },
+   {
+    "encoding": "GBK",
+    "targetBytes": 10485760,
+    "bytes": 10485796,
+    "edits": 20,
+    "coldMs": 861.156,
+    "samples": [
+     907.604,
+     897.894,
+     895.853,
+     903.471,
+     914,
+     906.47
+    ],
+    "failureCount": 0,
+    "p50Ms": 903.471,
+    "p95Ms": 914
+   },
+   {
+    "encoding": "GB18030",
+    "targetBytes": 10485760,
+    "bytes": 10485762,
+    "edits": 1,
+    "coldMs": 818.827,
+    "samples": [
+     801.967,
+     815.042,
+     822.038,
+     814.928,
+     808.04,
+     773.465
+    ],
+    "failureCount": 0,
+    "p50Ms": 808.04,
+    "p95Ms": 822.038
+   },
+   {
+    "encoding": "GB18030",
+    "targetBytes": 10485760,
+    "bytes": 10485762,
+    "edits": 20,
+    "coldMs": 778.462,
+    "samples": [
+     856.721,
+     849.029,
+     870.359,
+     844.551,
+     872.978,
+     806.61
+    ],
+    "failureCount": 0,
+    "p50Ms": 849.029,
+    "p95Ms": 872.978
+   },
+   {
+    "encoding": "UTF-16LE",
+    "targetBytes": 10485760,
+    "bytes": 10485806,
+    "edits": 1,
+    "coldMs": 257.173,
+    "samples": [
+     252.549,
+     266.355,
+     290.91,
+     274.55,
+     287.371,
+     266.244
+    ],
+    "failureCount": 0,
+    "p50Ms": 266.355,
+    "p95Ms": 290.91
+   },
+   {
+    "encoding": "UTF-16LE",
+    "targetBytes": 10485760,
+    "bytes": 10485806,
+    "edits": 20,
+    "coldMs": 278.767,
+    "samples": [
+     284.38,
+     287.691,
+     284.402,
+     296.574,
+     286.188,
+     278.651
+    ],
+    "failureCount": 0,
+    "p50Ms": 284.402,
+    "p95Ms": 296.574
+   }
+  ]
+ },
+ "phaseProbe": {
+  "platform": "win32",
+  "node": "v24.18.0",
+  "pi": "1.4.0",
+  "rows": [
+   {
+    "encoding": "UTF-8",
+    "targetKiB": 1024,
+    "bytes": 1048600,
+    "edits": 5,
+    "samples": [
+     {
+      "decodeMs": 22.649,
+      "planMs": 4.239,
+      "encodeMs": 2.142,
+      "diffMs": 36.081,
+      "commitMs": 13.633
+     },
+     {
+      "decodeMs": 4.155,
+      "planMs": 2.755,
+      "encodeMs": 1.771,
+      "diffMs": 24.723,
+      "commitMs": 8.12
+     },
+     {
+      "decodeMs": 4.144,
+      "planMs": 2.654,
+      "encodeMs": 1.883,
+      "diffMs": 32.307,
+      "commitMs": 7.742
+     },
+     {
+      "decodeMs": 4.126,
+      "planMs": 2.666,
+      "encodeMs": 1.831,
+      "diffMs": 25.166,
+      "commitMs": 7.962
+     },
+     {
+      "decodeMs": 4.181,
+      "planMs": 2.63,
+      "encodeMs": 2.071,
+      "diffMs": 31.071,
+      "commitMs": 8.461
+     },
+     {
+      "decodeMs": 4.297,
+      "planMs": 2.602,
+      "encodeMs": 1.868,
+      "diffMs": 23.47,
+      "commitMs": 8.497
+     },
+     {
+      "decodeMs": 4.684,
+      "planMs": 2.597,
+      "encodeMs": 1.908,
+      "diffMs": 27.802,
+      "commitMs": 7.875
+     },
+     {
+      "decodeMs": 4.075,
+      "planMs": 2.698,
+      "encodeMs": 1.876,
+      "diffMs": 23.177,
+      "commitMs": 7.614
+     },
+     {
+      "decodeMs": 4.622,
+      "planMs": 2.653,
+      "encodeMs": 2.031,
+      "diffMs": 27.704,
+      "commitMs": 7.908
+     },
+     {
+      "decodeMs": 3.974,
+      "planMs": 2.632,
+      "encodeMs": 1.852,
+      "diffMs": 24.267,
+      "commitMs": 17.067
+     },
+     {
+      "decodeMs": 4.463,
+      "planMs": 3.558,
+      "encodeMs": 1.963,
+      "diffMs": 24.1,
+      "commitMs": 7.91
+     },
+     {
+      "decodeMs": 4.268,
+      "planMs": 2.599,
+      "encodeMs": 1.973,
+      "diffMs": 26.498,
+      "commitMs": 7.658
+     }
+    ]
+   },
+   {
+    "encoding": "UTF-8",
+    "targetKiB": 10240,
+    "bytes": 10485790,
+    "edits": 5,
+    "samples": [
+     {
+      "decodeMs": 25.56,
+      "planMs": 25.59,
+      "encodeMs": 15.898,
+      "diffMs": 334.141,
+      "commitMs": 32.148
+     },
+     {
+      "decodeMs": 25.816,
+      "planMs": 110.589,
+      "encodeMs": 15.99,
+      "diffMs": 318.433,
+      "commitMs": 40.646
+     },
+     {
+      "decodeMs": 25.476,
+      "planMs": 27.71,
+      "encodeMs": 19.603,
+      "diffMs": 397.81,
+      "commitMs": 38.704
+     },
+     {
+      "decodeMs": 31.293,
+      "planMs": 42.788,
+      "encodeMs": 23.272,
+      "diffMs": 394.9,
+      "commitMs": 34.85
+     },
+     {
+      "decodeMs": 32.808,
+      "planMs": 28.616,
+      "encodeMs": 24.698,
+      "diffMs": 382.136,
+      "commitMs": 36.924
+     },
+     {
+      "decodeMs": 30.76,
+      "planMs": 42.785,
+      "encodeMs": 22.71,
+      "diffMs": 390.73,
+      "commitMs": 36.485
+     },
+     {
+      "decodeMs": 32.743,
+      "planMs": 46.133,
+      "encodeMs": 24.067,
+      "diffMs": 390.229,
+      "commitMs": 35.825
+     },
+     {
+      "decodeMs": 31.463,
+      "planMs": 41.542,
+      "encodeMs": 22.752,
+      "diffMs": 385.307,
+      "commitMs": 37.974
+     },
+     {
+      "decodeMs": 30.776,
+      "planMs": 36.956,
+      "encodeMs": 17.23,
+      "diffMs": 416.848,
+      "commitMs": 39.866
+     },
+     {
+      "decodeMs": 36.618,
+      "planMs": 80.199,
+      "encodeMs": 18.53,
+      "diffMs": 403.482,
+      "commitMs": 44.333
+     },
+     {
+      "decodeMs": 39.69,
+      "planMs": 29.712,
+      "encodeMs": 16.935,
+      "diffMs": 408.914,
+      "commitMs": 46.815
+     },
+     {
+      "decodeMs": 37.612,
+      "planMs": 33.301,
+      "encodeMs": 29.006,
+      "diffMs": 417.923,
+      "commitMs": 41.91
+     }
+    ]
+   },
+   {
+    "encoding": "GBK",
+    "targetKiB": 1024,
+    "bytes": 1048608,
+    "edits": 5,
+    "samples": [
+     {
+      "decodeMs": 29.072,
+      "planMs": 4.495,
+      "encodeMs": 11.249,
+      "diffMs": 26.384,
+      "commitMs": 9.148
+     },
+     {
+      "decodeMs": 28.313,
+      "planMs": 14.916,
+      "encodeMs": 15.465,
+      "diffMs": 34.926,
+      "commitMs": 10.216
+     },
+     {
+      "decodeMs": 26.652,
+      "planMs": 4.607,
+      "encodeMs": 11.929,
+      "diffMs": 37.536,
+      "commitMs": 8.21
+     },
+     {
+      "decodeMs": 28.045,
+      "planMs": 2.923,
+      "encodeMs": 11.362,
+      "diffMs": 26.02,
+      "commitMs": 8.493
+     },
+     {
+      "decodeMs": 25.803,
+      "planMs": 2.933,
+      "encodeMs": 11.26,
+      "diffMs": 33.64,
+      "commitMs": 9.157
+     },
+     {
+      "decodeMs": 26.727,
+      "planMs": 2.946,
+      "encodeMs": 11.14,
+      "diffMs": 26.879,
+      "commitMs": 8.789
+     },
+     {
+      "decodeMs": 25.48,
+      "planMs": 2.97,
+      "encodeMs": 11.195,
+      "diffMs": 35.437,
+      "commitMs": 9.196
+     },
+     {
+      "decodeMs": 26.946,
+      "planMs": 2.939,
+      "encodeMs": 11.191,
+      "diffMs": 26.569,
+      "commitMs": 11.294
+     },
+     {
+      "decodeMs": 25.454,
+      "planMs": 2.948,
+      "encodeMs": 11.201,
+      "diffMs": 26.743,
+      "commitMs": 8.757
+     },
+     {
+      "decodeMs": 25.164,
+      "planMs": 2.918,
+      "encodeMs": 11.31,
+      "diffMs": 36.665,
+      "commitMs": 8.469
+     },
+     {
+      "decodeMs": 25.496,
+      "planMs": 2.926,
+      "encodeMs": 11.268,
+      "diffMs": 26.217,
+      "commitMs": 9.335
+     },
+     {
+      "decodeMs": 26.565,
+      "planMs": 2.954,
+      "encodeMs": 11.282,
+      "diffMs": 33.753,
+      "commitMs": 9.322
+     }
+    ]
+   },
+   {
+    "encoding": "GBK",
+    "targetKiB": 10240,
+    "bytes": 10485783,
+    "edits": 5,
+    "samples": [
+     {
+      "decodeMs": 277.761,
+      "planMs": 32.143,
+      "encodeMs": 143.283,
+      "diffMs": 398.57,
+      "commitMs": 25.261
+     },
+     {
+      "decodeMs": 330.982,
+      "planMs": 31.13,
+      "encodeMs": 121.101,
+      "diffMs": 409.171,
+      "commitMs": 25.395
+     },
+     {
+      "decodeMs": 315.698,
+      "planMs": 31.046,
+      "encodeMs": 141.739,
+      "diffMs": 398.804,
+      "commitMs": 30.213
+     },
+     {
+      "decodeMs": 329.868,
+      "planMs": 31.477,
+      "encodeMs": 136.756,
+      "diffMs": 395.185,
+      "commitMs": 24.418
+     },
+     {
+      "decodeMs": 367.25,
+      "planMs": 32.897,
+      "encodeMs": 132.675,
+      "diffMs": 412.242,
+      "commitMs": 24.285
+     },
+     {
+      "decodeMs": 328.105,
+      "planMs": 36.005,
+      "encodeMs": 132.738,
+      "diffMs": 406.021,
+      "commitMs": 25.735
+     },
+     {
+      "decodeMs": 286.151,
+      "planMs": 33.149,
+      "encodeMs": 145.107,
+      "diffMs": 419.208,
+      "commitMs": 24.525
+     },
+     {
+      "decodeMs": 322.872,
+      "planMs": 31.376,
+      "encodeMs": 142.207,
+      "diffMs": 428.02,
+      "commitMs": 24.312
+     },
+     {
+      "decodeMs": 318.387,
+      "planMs": 30.956,
+      "encodeMs": 119.514,
+      "diffMs": 402.604,
+      "commitMs": 25.044
+     },
+     {
+      "decodeMs": 319.59,
+      "planMs": 31.256,
+      "encodeMs": 135.502,
+      "diffMs": 404.485,
+      "commitMs": 25.482
+     },
+     {
+      "decodeMs": 322.974,
+      "planMs": 32.156,
+      "encodeMs": 121.719,
+      "diffMs": 418.712,
+      "commitMs": 24.146
+     },
+     {
+      "decodeMs": 298.393,
+      "planMs": 35.39,
+      "encodeMs": 118.371,
+      "diffMs": 419.332,
+      "commitMs": 24.389
+     }
+    ]
+   },
+   {
+    "encoding": "GB18030",
+    "targetKiB": 1024,
+    "bytes": 1048580,
+    "edits": 5,
+    "samples": [
+     {
+      "decodeMs": 29.595,
+      "planMs": 4.609,
+      "encodeMs": 11.93,
+      "diffMs": 40.674,
+      "commitMs": 9.89
+     },
+     {
+      "decodeMs": 28.129,
+      "planMs": 2.897,
+      "encodeMs": 11.893,
+      "diffMs": 25.526,
+      "commitMs": 13.558
+     },
+     {
+      "decodeMs": 32.615,
+      "planMs": 2.814,
+      "encodeMs": 12.231,
+      "diffMs": 24.183,
+      "commitMs": 10.157
+     },
+     {
+      "decodeMs": 26.893,
+      "planMs": 2.906,
+      "encodeMs": 12.034,
+      "diffMs": 26.327,
+      "commitMs": 12.137
+     },
+     {
+      "decodeMs": 26.789,
+      "planMs": 2.898,
+      "encodeMs": 11.943,
+      "diffMs": 23.857,
+      "commitMs": 8.847
+     },
+     {
+      "decodeMs": 27.048,
+      "planMs": 2.838,
+      "encodeMs": 11.924,
+      "diffMs": 24.47,
+      "commitMs": 13.34
+     },
+     {
+      "decodeMs": 26.746,
+      "planMs": 2.812,
+      "encodeMs": 11.823,
+      "diffMs": 24.461,
+      "commitMs": 8.968
+     },
+     {
+      "decodeMs": 28.072,
+      "planMs": 2.839,
+      "encodeMs": 12.138,
+      "diffMs": 24.341,
+      "commitMs": 11.598
+     },
+     {
+      "decodeMs": 26.843,
+      "planMs": 2.817,
+      "encodeMs": 11.916,
+      "diffMs": 24.374,
+      "commitMs": 8.455
+     },
+     {
+      "decodeMs": 28.47,
+      "planMs": 2.812,
+      "encodeMs": 11.903,
+      "diffMs": 24.809,
+      "commitMs": 12.753
+     },
+     {
+      "decodeMs": 26.361,
+      "planMs": 2.699,
+      "encodeMs": 11.116,
+      "diffMs": 23.536,
+      "commitMs": 8.808
+     },
+     {
+      "decodeMs": 27.638,
+      "planMs": 3.019,
+      "encodeMs": 11.943,
+      "diffMs": 24.358,
+      "commitMs": 11.486
+     }
+    ]
+   },
+   {
+    "encoding": "GB18030",
+    "targetKiB": 10240,
+    "bytes": 10485763,
+    "edits": 5,
+    "samples": [
+     {
+      "decodeMs": 345.999,
+      "planMs": 29.653,
+      "encodeMs": 136.894,
+      "diffMs": 353.506,
+      "commitMs": 24.732
+     },
+     {
+      "decodeMs": 350.009,
+      "planMs": 30.228,
+      "encodeMs": 133.348,
+      "diffMs": 357.421,
+      "commitMs": 25.251
+     },
+     {
+      "decodeMs": 351.922,
+      "planMs": 30.417,
+      "encodeMs": 142.262,
+      "diffMs": 357.999,
+      "commitMs": 23.687
+     },
+     {
+      "decodeMs": 353.772,
+      "planMs": 29.323,
+      "encodeMs": 136.282,
+      "diffMs": 344.186,
+      "commitMs": 24.39
+     },
+     {
+      "decodeMs": 357.836,
+      "planMs": 30.318,
+      "encodeMs": 154.583,
+      "diffMs": 351.118,
+      "commitMs": 24.85
+     },
+     {
+      "decodeMs": 360.043,
+      "planMs": 31.336,
+      "encodeMs": 164.651,
+      "diffMs": 362.21,
+      "commitMs": 24.979
+     },
+     {
+      "decodeMs": 355.218,
+      "planMs": 31.27,
+      "encodeMs": 155.975,
+      "diffMs": 349.904,
+      "commitMs": 23.624
+     },
+     {
+      "decodeMs": 351.315,
+      "planMs": 29.413,
+      "encodeMs": 156.652,
+      "diffMs": 354.23,
+      "commitMs": 24.78
+     },
+     {
+      "decodeMs": 354.096,
+      "planMs": 31.308,
+      "encodeMs": 172.073,
+      "diffMs": 360.022,
+      "commitMs": 23.878
+     },
+     {
+      "decodeMs": 348.892,
+      "planMs": 30.863,
+      "encodeMs": 136.487,
+      "diffMs": 349.012,
+      "commitMs": 24.246
+     },
+     {
+      "decodeMs": 297.822,
+      "planMs": 34.337,
+      "encodeMs": 127.164,
+      "diffMs": 397.243,
+      "commitMs": 25.051
+     },
+     {
+      "decodeMs": 302.806,
+      "planMs": 34.656,
+      "encodeMs": 126.605,
+      "diffMs": 397.275,
+      "commitMs": 26.882
+     }
+    ]
+   },
+   {
+    "encoding": "UTF-16LE",
+    "targetKiB": 1024,
+    "bytes": 1048608,
+    "edits": 5,
+    "samples": [
+     {
+      "decodeMs": 5.696,
+      "planMs": 3.147,
+      "encodeMs": 0.761,
+      "diffMs": 22.113,
+      "commitMs": 9.293
+     },
+     {
+      "decodeMs": 5.853,
+      "planMs": 1.66,
+      "encodeMs": 0.653,
+      "diffMs": 14.714,
+      "commitMs": 7.694
+     },
+     {
+      "decodeMs": 5.003,
+      "planMs": 1.534,
+      "encodeMs": 0.669,
+      "diffMs": 15.762,
+      "commitMs": 8.607
+     },
+     {
+      "decodeMs": 4.452,
+      "planMs": 1.526,
+      "encodeMs": 0.637,
+      "diffMs": 20.474,
+      "commitMs": 8.408
+     },
+     {
+      "decodeMs": 3.895,
+      "planMs": 1.602,
+      "encodeMs": 0.668,
+      "diffMs": 14.703,
+      "commitMs": 7.926
+     },
+     {
+      "decodeMs": 5.414,
+      "planMs": 3.042,
+      "encodeMs": 0.928,
+      "diffMs": 15.722,
+      "commitMs": 8.31
+     },
+     {
+      "decodeMs": 4.064,
+      "planMs": 1.584,
+      "encodeMs": 0.693,
+      "diffMs": 19.053,
+      "commitMs": 8.578
+     },
+     {
+      "decodeMs": 4.073,
+      "planMs": 1.549,
+      "encodeMs": 0.649,
+      "diffMs": 14.147,
+      "commitMs": 8.602
+     },
+     {
+      "decodeMs": 4.086,
+      "planMs": 1.538,
+      "encodeMs": 0.631,
+      "diffMs": 14.318,
+      "commitMs": 7.855
+     },
+     {
+      "decodeMs": 5.277,
+      "planMs": 1.541,
+      "encodeMs": 0.667,
+      "diffMs": 20.593,
+      "commitMs": 8.777
+     },
+     {
+      "decodeMs": 4.748,
+      "planMs": 1.56,
+      "encodeMs": 0.637,
+      "diffMs": 14.902,
+      "commitMs": 8.427
+     },
+     {
+      "decodeMs": 4.113,
+      "planMs": 1.554,
+      "encodeMs": 0.73,
+      "diffMs": 15.195,
+      "commitMs": 8.757
+     }
+    ]
+   },
+   {
+    "encoding": "UTF-16LE",
+    "targetKiB": 10240,
+    "bytes": 10485814,
+    "edits": 5,
+    "samples": [
+     {
+      "decodeMs": 25.212,
+      "planMs": 18.497,
+      "encodeMs": 5.191,
+      "diffMs": 188.382,
+      "commitMs": 29.226
+     },
+     {
+      "decodeMs": 25.231,
+      "planMs": 17.023,
+      "encodeMs": 6.101,
+      "diffMs": 210.024,
+      "commitMs": 36.544
+     },
+     {
+      "decodeMs": 25.398,
+      "planMs": 17.551,
+      "encodeMs": 5.755,
+      "diffMs": 195.641,
+      "commitMs": 31.421
+     },
+     {
+      "decodeMs": 24.522,
+      "planMs": 17.18,
+      "encodeMs": 6.035,
+      "diffMs": 200.444,
+      "commitMs": 36.662
+     },
+     {
+      "decodeMs": 24.94,
+      "planMs": 17.152,
+      "encodeMs": 5.8,
+      "diffMs": 204.288,
+      "commitMs": 32.767
+     },
+     {
+      "decodeMs": 25.137,
+      "planMs": 18.669,
+      "encodeMs": 5.96,
+      "diffMs": 205.686,
+      "commitMs": 33.094
+     },
+     {
+      "decodeMs": 25.578,
+      "planMs": 17.411,
+      "encodeMs": 5.807,
+      "diffMs": 197.407,
+      "commitMs": 39.754
+     },
+     {
+      "decodeMs": 26.095,
+      "planMs": 18.13,
+      "encodeMs": 5.857,
+      "diffMs": 196.112,
+      "commitMs": 36.235
+     },
+     {
+      "decodeMs": 25.602,
+      "planMs": 16.953,
+      "encodeMs": 5.81,
+      "diffMs": 203.048,
+      "commitMs": 35.43
+     },
+     {
+      "decodeMs": 26.481,
+      "planMs": 16.899,
+      "encodeMs": 5.716,
+      "diffMs": 199.03,
+      "commitMs": 35.02
+     },
+     {
+      "decodeMs": 24.975,
+      "planMs": 17.106,
+      "encodeMs": 5.846,
+      "diffMs": 195.679,
+      "commitMs": 34.08
+     },
+     {
+      "decodeMs": 26.104,
+      "planMs": 17.28,
+      "encodeMs": 5.808,
+      "diffMs": 197.175,
+      "commitMs": 36.061
+     }
+    ]
+   }
+  ]
+ },
+ "notes": "Diff generation (host generateDiffString over the whole file) is the largest and most superlinear phase at 10 MiB; the native host edit pays the same cost. pi-charset decode+encode grows roughly 12x per 10x size (iconv tables plus allocation)."
+}

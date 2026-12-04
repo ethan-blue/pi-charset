@@ -48,7 +48,7 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | A-27 | Scope the observed version to the session: external changes after a model-visible read fail with `STALE_READ`; preview and internal reads never refresh it | PASS | `test/edit-preview.test.ts`, `test/edit-transaction.test.ts` |
 | A-28 | Preserve encoding, BOM, line endings, EOF and untouched bytes across UTF-8 BOM, GBK, GB18030 and UTF-16LE/BE edits; reject unencodable or binary-classifying output and empty whole bodies without touching bytes | PASS | `test/edit-transaction.test.ts`, `test/roundtrip.test.ts` |
 | A-29 | Recheck identity and bytes before replacement and read back afterwards; report `TEMP_WRITE_FAILED`, `VERIFY_FAILED` and `COMMIT_UNKNOWN` with commit state and never roll back | PASS | `test/edit-transaction.test.ts`, `test/edit-win-lock.test.ts` |
-| A-30 | Reject symbolic links, hard links and read-only targets with original bytes intact | PASS | `test/edit-transaction.test.ts`, `test/regressions.test.ts` |
+| A-30 | Reject symbolic links, hard links and read-only targets for `edit` and `write` with original bytes intact | PASS | `test/edit-transaction.test.ts`, `test/regressions.test.ts` |
 | A-31 | Return bounded diagnostics from actual source within 4 KiB, including JSON-escaped text | PASS | `test/edit-plan.test.ts` |
 | A-32 | Compare native `edit` and pi-charset on model-driven tasks over a mixed-encoding corpus | PASS | `test/eval/` harness and raw records; results in [`MODEL-EVAL.md`](MODEL-EVAL.md) |
 

@@ -35,3 +35,5 @@ npx vitest run test/perf/edit-engine.bench.test.ts
 ```
 
 语料由测试生成并逐字节检查：UTF-8、GBK、GB18030 和 UTF-16LE，约 10 KiB、100 KiB、1 MiB，以及 1、5、20 次替换。请在同一机器、文件系统、Node 和 Pi 版本下采样，保留字节校验。报告单列每组首次执行（并非每次都重启进程）、原始热路径样本与测试进程峰值 RSS。
+
+`CHARSET_BENCH_SIZES`（KiB）与 `CHARSET_BENCH_EDITS` 替换默认网格，`CHARSET_BENCH_FILTER` 按 `encoding:KiB:edits` 选取用例，`CHARSET_PHASES_SIZES` 对分阶段探针做同样的事。10 MiB 属于压力诊断，不是预算目标。搜索计时有各自的按需探针：`CHARSET_HITS_TIMINGS`（`test/perf/grep-hits.test.ts`）、`CHARSET_GREP_TIMINGS`、`CHARSET_TREE_TIMINGS`、`CHARSET_DENSE_TIMINGS` 与 `CHARSET_LOOKUP_TIMINGS`。`.github/workflows/bench.yml` 可按需在托管 Ubuntu 与 Windows runner 上运行全部探针并将 JSON 作为产物上传。

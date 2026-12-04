@@ -48,7 +48,7 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | A-27 | 已读版本按会话隔离：模型可见读取后文件被外部修改则报 `STALE_READ`；预览与内部读取不刷新该版本 | PASS | `test/edit-preview.test.ts`、`test/edit-transaction.test.ts` |
 | A-28 | UTF-8 BOM、GBK、GB18030、UTF-16LE/BE 编辑保持编码、BOM、行尾、EOF 及未触及字节；不可编码、会被判成二进制以及整份删空的输出在写入前拒绝且不动字节 | PASS | `test/edit-transaction.test.ts`、`test/roundtrip.test.ts` |
 | A-29 | 替换前复核文件身份与字节，替换后回读；`TEMP_WRITE_FAILED`、`VERIFY_FAILED`、`COMMIT_UNKNOWN` 均带提交状态且从不回滚 | PASS | `test/edit-transaction.test.ts`、`test/edit-win-lock.test.ts` |
-| A-30 | 拒绝符号链接、硬链接和只读目标，原始字节不变 | PASS | `test/edit-transaction.test.ts`、`test/regressions.test.ts` |
+| A-30 | `edit` 与 `write` 均拒绝符号链接、硬链接和只读目标，原始字节不变 | PASS | `test/edit-transaction.test.ts`、`test/regressions.test.ts` |
 | A-31 | 失败诊断取自真实原文，JSON 转义后仍不超过 4 KiB | PASS | `test/edit-plan.test.ts` |
 | A-32 | 在混编码语料上用模型驱动任务对照原生 `edit` 与 pi-charset | PASS | `test/eval/` 脚本与原始记录；结果见 [`MODEL-EVAL.md`](./MODEL-EVAL.md) |
 

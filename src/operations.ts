@@ -423,6 +423,13 @@ export async function atomicReplace(
         `拒写 ${absPath}：该路径为符号链接（symlink）。为防止替换符号链接本身或引发安全竞态，已拒绝写入。请直接对目标文件进行修改。`,
       );
     }
+    if (lst.isFile() && lst.nlink > 1) {
+      // Replacing a hard-linked path with a fresh inode would silently leave the other
+      // names on the old content. Refuse instead, as the edit path already does.
+      throw new Error(
+        `拒写 ${absPath}：该文件有 ${lst.nlink} 个硬链接。替换会断开与其他路径名的关联，已拒绝写入。请直接修改原文件或先解除硬链接。`,
+      );
+    }
     if (lst.isFile()) {
       // POSIX rename checks directory permissions, not the destination's write
       // bit. Respect the existing file's access policy before replacing it.

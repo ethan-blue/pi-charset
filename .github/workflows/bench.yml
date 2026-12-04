@@ -1,0 +1,101 @@
+name: Bench
+
+# Manual timing run on hosted runners. Uploads every perf probe as an artifact so the raw
+# samples can be recorded under test/perf/results without treating runner timing as a
+# latency guarantee. The edit benchmark follows the acceptance protocol: baseline bed85e5
+# (v0.1.4) and the candidate are measured in baseline, candidate, candidate, baseline order
+# with the same installed dependencies.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PI_HOST_VERSION: "1.4.0"
+  CHARSET_BENCH_RUNS: "32"
+  BENCH_OUT: ${{ github.workspace }}/bench-out
+  BASELINE_SHA: bed85e5367a7f6d502ac993d46571548e9ce4d63
+
+jobs:
+  bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install ripgrep (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: Install ripgrep (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ripgrep -y
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: Prepare output directory and baseline checkout
+        shell: bash
+        run: |
+          mkdir -p "$BENCH_OUT"
+          BASELINE="$(node -e "console.log(require('path').join(require('os').tmpdir(),'charset-baseline'))")"
+          git fetch --depth=1 origin "$BASELINE_SHA"
+          mkdir -p "$BASELINE"
+          git archive "$BASELINE_SHA" | tar -x -C "$BASELINE"
+          # Same installed dependencies on both sides; only the bench test is copied over.
+          node -e "require('fs').symlinkSync(process.argv[1], process.argv[2], process.platform === 'win32' ? 'junction' : 'dir')" \
+            "$(node -e "console.log(require('path').resolve('node_modules'))")" "$BASELINE/node_modules"
+          cp test/perf/edit-engine.bench.test.ts "$BASELINE/test/perf/"
+          echo "BASELINE=$BASELINE" >> "$GITHUB_ENV"
+
+      - name: Record environment
+        shell: bash
+        run: |
+          {
+            echo "runner: ${{ matrix.os }}"
+            echo "node: $(node --version)"
+            echo "rg: $(rg --version | head -n 1)"
+            echo "cpu: $(nproc 2>/dev/null || echo n/a) logical cores"
+            echo "kernel: $(uname -srm 2>/dev/null || ver 2>/dev/null || echo n/a)"
+          } | tee "$BENCH_OUT/environment.txt"
+
+      - name: Edit benchmark, baseline a1 then candidate b1
+        shell: bash
+        run: |
+          cd "$BASELINE" && CHARSET_BENCH_OUT="$BENCH_OUT/edit-a1.json" node node_modules/vitest/vitest.mjs run test/perf/edit-engine.bench.test.ts
+          cd "$GITHUB_WORKSPACE" && CHARSET_BENCH_OUT="$BENCH_OUT/edit-b1.json" node node_modules/vitest/vitest.mjs run test/perf/edit-engine.bench.test.ts
+
+      - name: Edit benchmark, candidate b2 then baseline a2
+        shell: bash
+        run: |
+          cd "$GITHUB_WORKSPACE" && CHARSET_BENCH_OUT="$BENCH_OUT/edit-b2.json" node node_modules/vitest/vitest.mjs run test/perf/edit-engine.bench.test.ts
+          cd "$BASELINE" && CHARSET_BENCH_OUT="$BENCH_OUT/edit-a2.json" node node_modules/vitest/vitest.mjs run test/perf/edit-engine.bench.test.ts
+
+      - name: Edit stage timings
+        shell: bash
+        run: CHARSET_PHASES_OUT="$BENCH_OUT/edit-phases.json" node node_modules/vitest/vitest.mjs run test/perf/edit-engine-phases.bench.test.ts
+
+      - name: Search probes
+        shell: bash
+        run: |
+          CHARSET_HITS_TIMINGS="$BENCH_OUT/grep-hits.json" node node_modules/vitest/vitest.mjs run test/perf/grep-hits.test.ts
+          CHARSET_GREP_TIMINGS="$BENCH_OUT/grep-mismatched-pass.json" node node_modules/vitest/vitest.mjs run test/perf/grep-mismatched-pass.test.ts
+          CHARSET_TREE_TIMINGS="$BENCH_OUT/search-tree.json" node node_modules/vitest/vitest.mjs run test/perf/search-tree.test.ts
+          CHARSET_DENSE_TIMINGS="$BENCH_OUT/dense-search.json" node node_modules/vitest/vitest.mjs run test/host-integration.test.ts -t "checks dense grep"
+          CHARSET_LOOKUP_TIMINGS="$BENCH_OUT/lookup-search.json" node node_modules/vitest/vitest.mjs run test/host-integration.test.ts -t "measures literal"
+          CHARSET_SELF_TIMINGS=1 node node_modules/vitest/vitest.mjs run test/host-integration.test.ts -t "isolated repository samples" | tee "$BENCH_OUT/repository-samples.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.os }}-${{ github.sha }}
+          path: bench-out/
+          retention-days: 90
