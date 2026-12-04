@@ -40,18 +40,37 @@ Across all 360 runs the native arm passed 87 of 180 and silently corrupted 81 fi
 
 **Where the two arms are equal.** On UTF-8 files where both arms pass, pi-charset is not more expensive: natural variant 6,413 vs 6,609 tokens per run (−3.0%), `utf8` variant 6,274 vs 6,515 (−3.7%), with the same number of turns (3.2 vs 3.2, 3.1 vs 3.1). The measured saving therefore comes entirely from avoided rework on non-UTF-8 files.
 
+**Medians hide the tail.** On the natural corpus the native arm's median run costs 6,780 tokens against 6,217, and three turns each; its 90th-percentile wall time is 273 s against 5 s. A typical ASCII-only edit of a GBK file (T01, T03, T05, T07, T08) costs the native arm 6,063 tokens and pi-charset 5,724 — the same money, but 0 of 15 native runs preserve the file. The Chinese-comment family (T02, T04, T06, T09) averages 107k tokens and 8.6 turns for the native arm against 5.6k and 3.0 for pi-charset.
+
+**The model does not surface the problem.** Of the 81 corrupted native runs, 78 end with the model stating the change is done ("已完成…"). Only 13 of 120 native runs on non-UTF-8 files mention the encoding or garbled text in their final reply, and 7 of those are timeouts.
+
 **Diagnostics.** All seven pi-charset edit errors are the two-occurrence task (T16): `[NOT_FOUND; not_applied] Could not exactly locate edits[0] … Actual source lines …`. The model widened `oldText` on the next call and passed every time. The native arm produced 54 edit errors across the same task set.
 
 **The damaged file (T10).** `new/SYSTEM/usart/usart.c` is mostly UTF-8 with every `。` truncated to `E3 80 3F` and four GBK lines in the middle. Only GBK round-trips those bytes, so the classifier reports `cjk:GBK` and the model sees mojibake for the UTF-8 portion. The ASCII edit still writes back byte-exactly (3/3 PASS in every variant), while the native arm corrupts it (9/9). pi-charset guarantees byte preservation here, not a correct view; Chinese-text edits on such a file would not match and were not tested.
 
-## 3. Interpretation and limits
+## 3. Follow-ups: thinking level and a stronger model
+
+Two more pairs ran on the natural variant only (60 runs each, `test/eval/results/natural-<tool>-<suffix>.jsonl`):
+
+| Natural / arm | PASS | Mojibake | Timeout | Unchanged | Turns | Tokens | Reasoning | Wall mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline, glm-5.3-flash, low (main) | 30 | 24 | 6 | 0 | 4.20 | 26,726 | 3,167 | 42.8 s |
+| baseline, glm-5.3-flash, medium | 30 | 24 | 6 | 0 | 4.10 | 22,575 | 3,046 | 41.5 s |
+| baseline, glm-5.4, low | 30 | 23 | 4 | 3 | 3.88 | 20,256 | 3,068 | 47.4 s |
+| charset, glm-5.3-flash, low (main) | 60 | 0 | 0 | 0 | 3.10 | 6,271 | 153 | 4.7 s |
+| charset, glm-5.3-flash, medium | 60 | 0 | 0 | 0 | 3.07 | 6,270 | 155 | 4.9 s |
+| charset, glm-5.4, low | 60 | 0 | 0 | 0 | 3.05 | 6,091 | 157 | 6.1 s |
+
+Neither more thinking nor a stronger model changes the native outcome: the tool rewrites the bytes whatever the model decides, and the model still reports success. Reasoning tokens in the native arm stay near 3,000 at every setting — the extra thinking is triggered by mojibake, not by the level. glm-5.4 gave up without writing in three runs (counted as unchanged) but was still wrong on all 15 ASCII-only GBK edits. pi-charset's cost is flat across both dimensions (6,091–6,271 tokens, 153–157 reasoning, three turns).
+
+## 4. Interpretation and limits
 
 - Zero-config pi-charset is strictly better on this corpus: 100% byte-correct against 48%, 65% fewer tokens overall (77% on the natural corpus), one-sixth of the wall time overall (one-ninth on the natural corpus), and no measurable overhead on UTF-8 files.
 - The native arm's "successes" on GBK files are the dangerous case: the tool and the model both report completion and the file loses its comments.
 - One contest codebase, one model family, one thinking level, Chinese prompts, single-file deterministic edits, three repetitions. Multi-file refactors, compile or test verification, other models and configured `.pi-charset.json` deployments are outside this run. Token counts are provider-reported; monetary cost was not computed.
 - Timeouts count as failures; they are the model still working at 300 s, not a tool crash.
 
-## 4. Reproduction
+## 5. Reproduction
 
 The harness lives in `test/eval/` and keeps the corpus and generated files under `%TEMP%\charset-eval` (override with `EVAL_WORK`). It needs a global Pi install with a configured provider; `EVAL_MODEL`, `EVAL_THINKING` and `EVAL_TIMEOUT_MS` override the defaults.
 
@@ -68,4 +87,4 @@ foreach ($v in 'natural','utf8','gbk') { foreach ($t in 'baseline','charset') {
 node test/eval/report.cjs "$work/results"
 ```
 
-Raw records for the 360 main runs are committed under `test/eval/results/`. Each line holds the outcome, hashes, tool counts, edit-error excerpts, per-message usage sums and wall time for one run.
+Raw records for the 360 main runs and 240 follow-up runs are committed under `test/eval/results/`. Each line holds the outcome, hashes, tool counts, edit-error excerpts, per-message usage sums and wall time for one run.
