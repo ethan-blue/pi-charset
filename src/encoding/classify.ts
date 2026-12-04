@@ -40,6 +40,12 @@ export interface ClassifyConfig {
   force?: boolean;
 }
 
+export interface ClassifyOptions {
+  /** Stop after the first candidate that round-trips. `read`, `write` and `edit` keep the exhaustive
+   * candidate list for `/charset-init`; read-only consumers such as `grep` only need the verdict. */
+  exhaustive?: boolean;
+}
+
 export const DEFAULT_AUTO_CANDIDATES: string[] = [...AUTO_CJK_CANDIDATES];
 /** Buffers larger than 512KB short-circuit after the first matching candidate. */
 export const FULL_SCAN_LIMIT = 512 * 1024;
@@ -134,7 +140,8 @@ function configVerdict(b: Buffer, enc: string, reason: "force" | "undecidable"):
   };
 }
 
-export function classifyBuffer(B: Buffer, cfg: ClassifyConfig | null = null): Verdict {
+export function classifyBuffer(B: Buffer, cfg: ClassifyConfig | null = null, opts: ClassifyOptions = {}): Verdict {
+  const exhaustiveWanted = opts.exhaustive !== false;
   if (B.length === 0) {
     return { kind: "utf8", encoding: "UTF-8", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
   }
@@ -192,7 +199,8 @@ export function classifyBuffer(B: Buffer, cfg: ClassifyConfig | null = null): Ve
       exhaustive = false;
       break;
     }
-    if (B.length > FULL_SCAN_LIMIT) {
+    // Large files and read-only callers stop at the first lossless candidate.
+    if (B.length > FULL_SCAN_LIMIT || !exhaustiveWanted) {
       exhaustive = false;
       break;
     }
@@ -218,6 +226,8 @@ interface CacheEntry {
   mtimeMs: number;
   size: number;
   verdict: Verdict;
+  /** True when the caller asked for a non-exhaustive scan; an exhaustive request must recompute. */
+  limited: boolean;
 }
 const fileCache = new Map<string, CacheEntry>();
 const fsStat = fsp.stat;
@@ -228,18 +238,21 @@ function cfgKeyPart(cfg: ClassifyConfig | null): string {
   return `${cfg.sourceEncoding ?? "-"}|${(cfg.autoCandidates ?? []).join(",")}|${cfg.force ? 1 : 0}`;
 }
 
-export function classifyFileCached(absPath: string, cfg: ClassifyConfig | null): Verdict {
+export function classifyFileCached(absPath: string, cfg: ClassifyConfig | null, opts: ClassifyOptions = {}): Verdict {
   const key = cacheKey(absPath, cfg);
+  const exhaustiveWanted = opts.exhaustive !== false;
   let st;
   try {
     st = statSync(absPath);
   } catch {
-    return classifyBuffer(Buffer.alloc(0), cfg);
+    return classifyBuffer(Buffer.alloc(0), cfg, opts);
   }
   const hit = fileCache.get(key);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.verdict;
-  const verdict = classifyBuffer(readFileSync(absPath), cfg);
-  store(key, st, verdict);
+  // A verdict produced for a non-exhaustive request cannot answer an exhaustive one. Early exits
+  // chosen by the classifier itself (configured preference, files over the full-scan limit) are final.
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size && (!hit.limited || !exhaustiveWanted)) return hit.verdict;
+  const verdict = classifyBuffer(readFileSync(absPath), cfg, opts);
+  store(key, st, verdict, !exhaustiveWanted);
   return verdict;
 }
 
@@ -262,8 +275,8 @@ function cacheKey(absPath: string, cfg: ClassifyConfig | null): string {
   return normalizePathKey(absPath) + CFG_SEP + cfgKeyPart(cfg);
 }
 
-function store(key: string, st: { mtimeMs: number; size: number }, verdict: Verdict): void {
-  fileCache.set(key, { mtimeMs: st.mtimeMs, size: st.size, verdict });
+function store(key: string, st: { mtimeMs: number; size: number }, verdict: Verdict, limited = false): void {
+  fileCache.set(key, { mtimeMs: st.mtimeMs, size: st.size, verdict, limited });
   if (fileCache.size > 20000) {
     for (const k of [...fileCache.keys()].slice(0, 10000)) fileCache.delete(k);
   }

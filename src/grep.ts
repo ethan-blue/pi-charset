@@ -18,7 +18,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { findNearestConfig, resolveFileRule, type FoundConfig } from "./config";
 import { classifyFileCached } from "./encoding/classify";
-import { isSingleByteEncoding, normalizeEncoding, decodeToUtf8 } from "./encoding/converter";
+import { decodeToUtf8, isSingleByteEncoding, isStatefulEncoding, normalizeEncoding } from "./encoding/converter";
 
 export const grepSchema = Type.Object({
   pattern: Type.String({ description: "Regex (or literal when literal=true) pattern to search for" }),
@@ -91,47 +91,6 @@ export function findRg(): string | null {
 
 export function resetRgCache(): void {
   _rgCache = undefined;
-}
-
-/** Extract the literal directory prefix preceding the first glob metacharacter (or "." if none). */
-export function globDirPrefix(pattern: string): string {
-  const idxs = [pattern.indexOf("*"), pattern.indexOf("?"), pattern.indexOf("[")].filter((i) => i >= 0);
-  const idx = idxs.length ? Math.min(...idxs) : -1;
-  const dirPart = idx === -1 ? pattern : pattern.slice(0, idx);
-  const lastSlash = dirPart.lastIndexOf("/");
-  if (lastSlash === -1) return ".";
-  return dirPart.slice(0, lastSlash) || ".";
-}
-
-export interface EncodingGroup {
-  encoding: string;
-  includeDirs: string[];
-  excludeDirs: string[];
-}
-
-export function buildEncodingGroups(found: FoundConfig): EncodingGroup[] {
-  const { config } = found;
-  const defaultEncoding = config.sourceEncoding;
-  const overrideGroups = new Map<string, Set<string>>();
-  const excludeDirs = new Set<string>();
-
-  for (const ov of config.overrides ?? []) {
-    const enc = ov.encoding ?? defaultEncoding;
-    if (enc === defaultEncoding) continue;
-    const dir = globDirPrefix(ov.pattern);
-    if (dir === ".") continue;
-    excludeDirs.add(dir);
-    if (!overrideGroups.has(enc)) overrideGroups.set(enc, new Set());
-    overrideGroups.get(enc)!.add(dir);
-  }
-
-  const groups: EncodingGroup[] = [
-    { encoding: defaultEncoding, includeDirs: [], excludeDirs: [...excludeDirs].sort() },
-  ];
-  for (const [encoding, dirs] of overrideGroups) {
-    groups.push({ encoding, includeDirs: [...dirs].sort(), excludeDirs: [] });
-  }
-  return groups;
 }
 
 const GB_SUPERSET = "GB18030";
@@ -236,15 +195,22 @@ function runRgPass(
     };
     const child = spawn(rg, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
     const abort = () => child.kill();
-    let buf = "";
+    // Only the partial last line of a chunk is carried over, so splitting stays linear in output size.
+    let carry = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
       if (settled || hitLimit || signal?.aborted) return;
-      buf += chunk;
-      let nl: number;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl);
-        buf = buf.slice(nl + 1);
-        if (!line.trim()) continue;
+      const text = carry ? carry + chunk : chunk;
+      carry = "";
+      let pos = 0;
+      for (;;) {
+        const nl = text.indexOf("\n", pos);
+        if (nl < 0) {
+          carry = text.slice(pos);
+          break;
+        }
+        const line = text.slice(pos, nl);
+        pos = nl + 1;
+        if (!line) continue;
         let ev: {
           type?: string;
           data?: { path?: { text?: string }; line_number?: number; lines?: { text?: string } };
@@ -335,26 +301,20 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
   const used: string[] = [];
   const skipped: string[] = [];
 
-  const lineCache = new Map<string, string[]>();
-  const linesOf = (abs: string): string[] => {
-    let hit = lineCache.get(abs);
-    if (!hit) {
-      const v = classifyFileCached(abs, ruleContextFor(abs, found));
-      const text = v.kind === "binary" || v.kind === "unknown" ? "" : decodeWith(v.encoding, abs);
-      // Match ripgrep's LF-delimited line numbers, including lines containing a bare CR.
-      hit = text.split("\n");
-      lineCache.clear();
-      lineCache.set(abs, hit);
-    }
-    return hit;
+  // The exhaustive candidate list only serves /charset-init; a search needs the verdict alone.
+  const verdictFor = (abs: string) => {
+    const v = classifyFileCached(abs, ruleContextFor(abs, found), { exhaustive: false });
+    return v.kind === "binary" || v.kind === "unknown" ? null : v;
   };
-  const isUtf16Or32 = (enc: string): boolean => {
-    try {
-      const norm = normalizeEncoding(enc).toUpperCase();
-      return norm.startsWith("UTF-16") || norm.startsWith("UTF-32");
-    } catch {
-      return false;
-    }
+  // ripgrep reports each file's matches consecutively and output is sorted by file, so one entry suffices.
+  let source: LineSource | null = null;
+  const sourceFor = (abs: string): LineSource | null => {
+    // Hits arrive per file; the cached entry must not cost a stat() per line.
+    if (source && source.abs === abs) return source;
+    const v = verdictFor(abs);
+    if (!v) return null;
+    source = lineSourceFor(abs, v.encoding);
+    return source;
   };
 
   // Regex semantics belong to ripgrep. Never re-run arbitrary patterns in Node's
@@ -365,18 +325,18 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
 
   /** Verify a match against the file's classified encoding to discard false-positive mojibake hits. */
   const trusted = (abs: string, m: RawMatch): boolean => {
-    const v = classifyFileCached(abs, ruleContextFor(abs, found));
-    if (v.kind === "binary" || v.kind === "unknown") return false;
+    const v = verdictFor(abs);
+    if (!v) return false;
     // The automatic pass uses the file's UTF-16 BOM before searching.
     if (m.encoding === "UTF-8" && (v.kind === "utf16le" || v.kind === "utf16be")) return true;
     if (v.kind === "ascii" || sameDecodeFamily(v.encoding, m.encoding)) return true;
-    if (isUtf16Or32(v.encoding) || isUtf16Or32(m.encoding)) return false;
+    if (isUtf16Or32Encoding(v.encoding) || isUtf16Or32Encoding(m.encoding)) return false;
 
     // Literal ASCII searches can safely reuse a byte-oriented UTF-8 pass, but
     // only if the literal is also present in the correctly decoded source line.
     // Regex matches from a mismatched encoding wait for their proper pass.
     if (!input.literal) return false;
-    const line = linesOf(abs)[m.line - 1];
+    const line = sourceFor(abs)?.text(m.line);
     return line !== undefined && literalHitsLine(line);
   };
 
@@ -403,7 +363,10 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
     for (const match of matches) collected.push(match);
   }
 
-  return formatLikeBuiltin(searchPath, collected, effectiveLimit, input, used, skipped, linesOf);
+  return formatLikeBuiltin(searchPath, collected, effectiveLimit, input, used, skipped, {
+    text: (abs, line) => sourceFor(abs)?.text(line),
+    count: (abs) => sourceFor(abs)?.count ?? 0,
+  });
 }
 
 function formatLikeBuiltin(
@@ -413,7 +376,7 @@ function formatLikeBuiltin(
   input: GrepInput,
   used: string[],
   skipped: string[],
-  readLines: (abs: string) => string[],
+  lines: { text(abs: string, line: number): string | undefined; count(abs: string): number },
 ): SearchResult {
   const details: SearchResult["details"] = {};
   if (matches.length === 0) {
@@ -453,23 +416,23 @@ function formatLikeBuiltin(
   };
   for (const m of matches) {
     const rel = formatPath(m.file);
-    const lines = readLines(m.file);
     if (contextValue === 0) {
-      const lineText = lines[m.line - 1] ?? m.text ?? "";
+      const lineText = lines.text(m.file, m.line) ?? m.text ?? "";
       const sanitized = lineText.replace(/\r\n/g, "\n").replace(/\r/g, "").replace(/\n$/, "");
       const { text: t, wasTruncated } = truncateLine(sanitized);
       if (wasTruncated) linesTruncated = true;
       appendLine(`${rel}:${m.line}: ${t}`);
       continue;
     }
-    if (!lines.length) {
+    const total = lines.count(m.file);
+    if (!total) {
       appendLine(`${rel}:${m.line}: (unable to read file)`);
       continue;
     }
     const start = Math.max(1, m.line - contextValue);
-    const end = Math.min(lines.length, m.line + contextValue);
+    const end = Math.min(total, m.line + contextValue);
     for (let cur = start; cur <= end; cur++) {
-      const sanitized = (lines[cur - 1] ?? "").replace(/\r/g, "");
+      const sanitized = (lines.text(m.file, cur) ?? "").replace(/\r/g, "");
       const { text: t, wasTruncated } = truncateLine(sanitized);
       if (wasTruncated) linesTruncated = true;
       appendLine(cur === m.line ? `${rel}:${cur}: ${t}` : `${rel}-${cur}- ${t}`);
@@ -499,8 +462,69 @@ function formatLikeBuiltin(
   return { text: output, details, searchedWith: used, skippedPasses: skipped };
 }
 
-function decodeWith(encoding: string, abs: string): string {
-  return decodeToUtf8(readFileSync(abs), encoding);
+interface LineSource {
+  abs: string;
+  encoding: string;
+  /** Number of LF-delimited lines, matching ripgrep's numbering even when a line contains a bare CR. */
+  count: number;
+  /** Decoded line without its LF terminator; undefined outside the file. */
+  text(line: number): string | undefined;
+}
+
+/** Tiny files decode once; even one line costs more to set up than the whole decode. */
+const WHOLE_DECODE_LIMIT = 64 * 1024;
+/** Once a search asks for this many lines of one larger file, decode the rest of it once. */
+const WHOLE_DECODE_AFTER = 64;
+
+/**
+ * Provide a file's lines to a search. Large files are indexed by LF so sparse hits decode only the lines
+ * they print or verify, and switch to one whole-file decode once hits turn dense. Scanning raw bytes for
+ * 0x0A is exact for every stateless encoding we support except UTF-16/32, where the byte can sit inside a
+ * code unit; those and stateful encodings always decode the whole file.
+ */
+function lineSourceFor(abs: string, encoding: string): LineSource | null {
+  let raw: Buffer;
+  try {
+    raw = readFileSync(abs);
+  } catch {
+    return null;
+  }
+  const whole = (): LineSource | null => {
+    try {
+      const rows = decodeToUtf8(raw, encoding).split("\n");
+      return { abs, encoding, count: rows.length, text: (line) => rows[line - 1] };
+    } catch {
+      return null;
+    }
+  };
+  if (raw.length <= WHOLE_DECODE_LIMIT || isUtf16Or32Encoding(encoding) || isStatefulEncoding(encoding)) return whole();
+  const starts: number[] = [0];
+  for (let i = 0; i < raw.length; i++) if (raw[i] === 0x0a) starts.push(i + 1);
+  let requests = 0;
+  let rows: string[] | null = null;
+  return {
+    abs, encoding, count: starts.length,
+    text: (line) => {
+      const from = starts[line - 1];
+      if (from === undefined) return undefined;
+      if (rows) return rows[line - 1];
+      const to = starts[line] ?? raw.length;
+      const decoded = decodeToUtf8(raw.subarray(from, to), encoding);
+      if (++requests >= WHOLE_DECODE_AFTER) {
+        try { rows = decodeToUtf8(raw, encoding).split("\n"); } catch { /* Keep range decoding. */ }
+      }
+      return decoded.endsWith("\n") ? decoded.slice(0, -1) : decoded;
+    },
+  };
+}
+
+function isUtf16Or32Encoding(encoding: string): boolean {
+  try {
+    const norm = normalizeEncoding(encoding).toUpperCase();
+    return norm.startsWith("UTF-16") || norm.startsWith("UTF-32");
+  } catch {
+    return false;
+  }
 }
 
 export function createEncodingGrepDefinition(cwd: string): ToolDefinition<typeof grepSchema, GrepDetails> {

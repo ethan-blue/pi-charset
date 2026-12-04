@@ -194,6 +194,29 @@ describe("判定缓存与耗时", () => {
     expect(second, `缓存命中 ${second}ms 应 <10ms`).toBeLessThan(10);
   });
 
+  it("non-exhaustive requests reuse exhaustive verdicts but exhaustive requests recompute limited ones", async () => {
+    const { mkdtempSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "classify-limited-"));
+    const f = join(dir, "ambiguous.c");
+    // This GB2312 text round-trips under all seven automatic candidates.
+    writeFileSync(f, iconv.encode("/* 中文注释 */\r\nint value = 1;\r\n", "GB2312"));
+    const cfg = null;
+    const quick = classifyFileCached(f, cfg, { exhaustive: false });
+    expect(quick.encoding).toBe("GB18030");
+    expect(quick.exhaustive).toBe(false);
+    expect(quick.candidates).toEqual(["GB18030"]);
+    // A non-exhaustive request keeps hitting the limited entry.
+    expect(classifyFileCached(f, cfg, { exhaustive: false }).candidates).toEqual(["GB18030"]);
+    // An exhaustive request recomputes and stores the full candidate list.
+    const full = classifyFileCached(f, cfg);
+    expect(full.candidates).toEqual(["GB18030", "GBK", "GB2312", "Big5", "Shift_JIS", "EUC-KR", "EUC-JP"]);
+    expect(full.ambiguous).toBe(true);
+    // Both request kinds are served from the exhaustive entry afterwards.
+    expect(classifyFileCached(f, cfg, { exhaustive: false }).candidates.length).toBe(7);
+  });
+
   it("文件修改后缓存自动失效重算", async () => {
     const { mkdtempSync, writeFileSync } = await import("node:fs");
     const { tmpdir } = await import("node:os");

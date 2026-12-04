@@ -15,6 +15,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Use one exact edit plan for preview and execution in all encodings. Repeated or overlapping matches are rejected; fuzzy normalization is no longer applied. A no-op does not overwrite the file.
 - Bind edits to a per-session observed version and immutable snapshot, preserving encoding, BOM, line endings, and untouched bytes. Reject stale previews, unsupported links, and unencodable replacements before writing.
 - Return bounded source hints and distinguish pre-replacement errors from uncertain or failed post-replacement verification.
+- Decode only the lines a search prints or verifies and classify hit files without the exhaustive candidate list; the first search over a legacy-encoded tree is about 3.5× faster with byte-identical output.
 
 ### Fixed
 

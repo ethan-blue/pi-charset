@@ -3,77 +3,13 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import iconv from "iconv-lite";
-import { searchFiles, buildEncodingGroups, buildEncodingPasses, globDirPrefix, findRg } from "../src/grep";
+import { searchFiles, buildEncodingPasses, findRg } from "../src/grep";
 import { clearConfigCache, type FoundConfig } from "../src/config";
 
 let root: string;
 beforeEach(() => {
   clearConfigCache();
   root = mkdtempSync(join(tmpdir(), "grep-"));
-});
-
-describe("globDirPrefix", () => {
-  it("extracts the directory prefix before the first glob char", () => {
-    expect(globDirPrefix("openspec/**")).toBe("openspec");
-    expect(globDirPrefix("builder/jinja/templates/**")).toBe("builder/jinja/templates");
-    expect(globDirPrefix("docs/**")).toBe("docs");
-    expect(globDirPrefix(".config/**")).toBe(".config");
-    expect(globDirPrefix("legacy/*.c")).toBe("legacy");
-  });
-
-  it("returns '.' for bare-filename / root-level patterns", () => {
-    expect(globDirPrefix("*.py")).toBe(".");
-    expect(globDirPrefix("*.md")).toBe(".");
-  });
-});
-
-describe("buildEncodingGroups", () => {
-  it("single default group when no overrides", () => {
-    const found: FoundConfig = {
-      config: { sourceEncoding: "GB18030" },
-      configDir: "/proj",
-    };
-    const groups = buildEncodingGroups(found);
-    expect(groups).toHaveLength(1);
-    expect(groups[0].encoding).toBe("GB18030");
-    expect(groups[0].includeDirs).toEqual([]);
-    expect(groups[0].excludeDirs).toEqual([]);
-  });
-
-  it("splits default group (excluding override dirs) from override groups", () => {
-    const found: FoundConfig = {
-      config: {
-        sourceEncoding: "GB18030",
-        overrides: [
-          { pattern: "openspec/**", encoding: "UTF-8" },
-          { pattern: "docs/**", encoding: "UTF-8" },
-        ],
-      },
-      configDir: "/proj",
-    };
-    const groups = buildEncodingGroups(found);
-    const def = groups.find((g) => g.encoding === "GB18030")!;
-    const utf = groups.find((g) => g.encoding === "UTF-8")!;
-    expect(def).toBeTruthy();
-    expect(def.excludeDirs.sort()).toEqual(["docs", "openspec"]);
-    expect(def.includeDirs).toEqual([]);
-    expect(utf).toBeTruthy();
-    expect(utf.includeDirs.sort()).toEqual(["docs", "openspec"]);
-  });
-
-  it("override matching the default encoding does not create a separate group", () => {
-    const found: FoundConfig = {
-      config: {
-        sourceEncoding: "GB18030",
-        overrides: [{ pattern: "gbstuff/**", encoding: "GB18030" }],
-      },
-      configDir: "/proj",
-    };
-    const groups = buildEncodingGroups(found);
-    expect(groups).toHaveLength(1);
-    expect(groups[0].encoding).toBe("GB18030");
-    expect(groups[0].excludeDirs).toEqual([]);
-  });
 });
 
 describe("findRg", () => {

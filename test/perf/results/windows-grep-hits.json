@@ -1,0 +1,1393 @@
+{
+ "description": "Per-hit file access cost in searchFiles before and after the line-range reader and non-exhaustive classification. Workloads: 60 GBK files (236 KB each, two hits per file) and one 7 MB GBK file with a hit ten lines from the end. Warm = classifier cache already populated; cold = cache cleared before each sample, the first search of a session.",
+ "platform": "win32 10.0.26300 / NTFS",
+ "node": "v24.18.0",
+ "pi": "1.4.0 lockfile",
+ "baseline": "05675c0",
+ "candidate": "working tree after src/grep.ts and src/encoding/classify.ts changes",
+ "order": [
+  "before-a",
+  "before-b",
+  "after-e",
+  "after-f"
+ ],
+ "repeats": 7,
+ "hits": {
+  "before": {
+   "a": {
+    "platform": "win32",
+    "node": "v24.18.0",
+    "files": 60,
+    "linesPerFile": 4000,
+    "bigLines": 120000,
+    "runs": [
+     {
+      "label": "many-files literal context=0 (verification path, warm classifier)",
+      "first": 250.5,
+      "median": 248.91,
+      "samples": [
+       250.5,
+       241.96,
+       248.91,
+       239.21,
+       253.86,
+       242.57,
+       257
+      ]
+     },
+     {
+      "label": "many-files literal context=3",
+      "first": 261.11,
+      "median": 262.32,
+      "samples": [
+       261.11,
+       254.84,
+       263.85,
+       262.32,
+       255.86,
+       263.33,
+       254.47
+      ]
+     },
+     {
+      "label": "many-files regex context=0 (GB18030 family trust, warm classifier)",
+      "first": 195.42,
+      "median": 190.07,
+      "samples": [
+       195.42,
+       202.06,
+       181.24,
+       191.73,
+       184.83,
+       189.03,
+       190.07
+      ]
+     },
+     {
+      "label": "many-files regex context=3",
+      "first": 199.25,
+      "median": 197.04,
+      "samples": [
+       199.25,
+       195.15,
+       193.82,
+       190.56,
+       197.04,
+       205.25,
+       205.9
+      ]
+     },
+     {
+      "label": "one deep hit in 120k-line GBK file context=5 (cold classifier)",
+      "first": 145.06,
+      "median": 150.81,
+      "samples": [
+       145.06,
+       150.81,
+       135.48,
+       140.5,
+       159.33,
+       152.92,
+       148.56
+      ]
+     },
+     {
+      "label": "many-files literal context=0, cold classifier",
+      "first": 1135.43,
+      "median": 971.83,
+      "samples": [
+       1135.43,
+       1020.09,
+       1101.01,
+       971.83,
+       957.08,
+       960.67,
+       960.7
+      ]
+     },
+     {
+      "label": "many-files regex context=3, cold classifier",
+      "first": 848.47,
+      "median": 875.76,
+      "samples": [
+       848.47,
+       885.78,
+       903.92,
+       875.1,
+       867.95,
+       875.76,
+       860.22
+      ]
+     }
+    ]
+   },
+   "b": {
+    "platform": "win32",
+    "node": "v24.18.0",
+    "files": 60,
+    "linesPerFile": 4000,
+    "bigLines": 120000,
+    "runs": [
+     {
+      "label": "many-files literal context=0 (verification path, warm classifier)",
+      "first": 249.15,
+      "median": 247.72,
+      "samples": [
+       249.15,
+       238.53,
+       245.7,
+       252.51,
+       237.2,
+       248.32,
+       247.72
+      ]
+     },
+     {
+      "label": "many-files literal context=3",
+      "first": 254.39,
+      "median": 249.03,
+      "samples": [
+       254.39,
+       249.74,
+       249.03,
+       247.9,
+       244.13,
+       238.55,
+       263.91
+      ]
+     },
+     {
+      "label": "many-files regex context=0 (GB18030 family trust, warm classifier)",
+      "first": 211.3,
+      "median": 196.33,
+      "samples": [
+       211.3,
+       189.2,
+       188.41,
+       199.56,
+       195.53,
+       207.09,
+       196.33
+      ]
+     },
+     {
+      "label": "many-files regex context=3",
+      "first": 191.44,
+      "median": 195.65,
+      "samples": [
+       191.44,
+       195.65,
+       194.14,
+       201.06,
+       192.55,
+       198.46,
+       194.42
+      ]
+     },
+     {
+      "label": "one deep hit in 120k-line GBK file context=5 (cold classifier)",
+      "first": 145.71,
+      "median": 141.42,
+      "samples": [
+       145.71,
+       148.81,
+       144.99,
+       138.14,
+       135.97,
+       141.42,
+       139.85
+      ]
+     },
+     {
+      "label": "many-files literal context=0, cold classifier",
+      "first": 951.07,
+      "median": 998.65,
+      "samples": [
+       951.07,
+       998.32,
+       989.59,
+       962.03,
+       1048.09,
+       1024.76,
+       998.65
+      ]
+     },
+     {
+      "label": "many-files regex context=3, cold classifier",
+      "first": 895.83,
+      "median": 894.94,
+      "samples": [
+       895.83,
+       906.71,
+       890.33,
+       884.19,
+       881.47,
+       905.49,
+       894.94
+      ]
+     }
+    ]
+   }
+  },
+  "after": {
+   "e": {
+    "platform": "win32",
+    "node": "v24.18.0",
+    "files": 60,
+    "linesPerFile": 4000,
+    "bigLines": 120000,
+    "runs": [
+     {
+      "label": "many-files literal context=0 (verification path, warm classifier)",
+      "first": 104.54,
+      "median": 100.22,
+      "samples": [
+       104.54,
+       99.2,
+       104.9,
+       100.22,
+       98.5,
+       104.87,
+       96.96
+      ]
+     },
+     {
+      "label": "many-files literal context=3",
+      "first": 106.72,
+      "median": 106.79,
+      "samples": [
+       106.72,
+       110.81,
+       105.59,
+       121.32,
+       104.81,
+       106.79,
+       103.6
+      ]
+     },
+     {
+      "label": "many-files regex context=0 (GB18030 family trust, warm classifier)",
+      "first": 121.83,
+      "median": 123.34,
+      "samples": [
+       121.83,
+       122.36,
+       123.34,
+       126.75,
+       124.12,
+       120.67,
+       120.21
+      ]
+     },
+     {
+      "label": "many-files regex context=3",
+      "first": 121.72,
+      "median": 127.06,
+      "samples": [
+       121.72,
+       122.24,
+       127.06,
+       128.66,
+       134.95,
+       123.66,
+       119.8
+      ]
+     },
+     {
+      "label": "one deep hit in 120k-line GBK file context=5 (cold classifier)",
+      "first": 91.11,
+      "median": 96.23,
+      "samples": [
+       91.11,
+       96.13,
+       94.26,
+       95.19,
+       96.23,
+       97.22,
+       96.56
+      ]
+     },
+     {
+      "label": "many-files literal context=0, cold classifier",
+      "first": 267.9,
+      "median": 265.17,
+      "samples": [
+       267.9,
+       266.61,
+       266.65,
+       258.8,
+       265.17,
+       264.77,
+       264.15
+      ]
+     },
+     {
+      "label": "many-files regex context=3, cold classifier",
+      "first": 269.81,
+      "median": 272.28,
+      "samples": [
+       269.81,
+       274.92,
+       271.26,
+       265.92,
+       272.28,
+       275.39,
+       268.55
+      ]
+     }
+    ]
+   },
+   "f": {
+    "platform": "win32",
+    "node": "v24.18.0",
+    "files": 60,
+    "linesPerFile": 4000,
+    "bigLines": 120000,
+    "runs": [
+     {
+      "label": "many-files literal context=0 (verification path, warm classifier)",
+      "first": 103.15,
+      "median": 107.42,
+      "samples": [
+       103.15,
+       103.9,
+       107.42,
+       109.93,
+       105.64,
+       111.54,
+       99.6
+      ]
+     },
+     {
+      "label": "many-files literal context=3",
+      "first": 109.93,
+      "median": 111.7,
+      "samples": [
+       109.93,
+       109.8,
+       106.71,
+       112.46,
+       111.7,
+       109.78,
+       113.33
+      ]
+     },
+     {
+      "label": "many-files regex context=0 (GB18030 family trust, warm classifier)",
+      "first": 125.36,
+      "median": 120.52,
+      "samples": [
+       125.36,
+       118.82,
+       125.6,
+       120.27,
+       119.98,
+       120.52,
+       121.93
+      ]
+     },
+     {
+      "label": "many-files regex context=3",
+      "first": 126.98,
+      "median": 123.34,
+      "samples": [
+       126.98,
+       133.91,
+       121.28,
+       123.34,
+       122.74,
+       123.14,
+       124
+      ]
+     },
+     {
+      "label": "one deep hit in 120k-line GBK file context=5 (cold classifier)",
+      "first": 91.92,
+      "median": 103.42,
+      "samples": [
+       91.92,
+       96.25,
+       103.42,
+       109.26,
+       105.37,
+       99.87,
+       102.29
+      ]
+     },
+     {
+      "label": "many-files literal context=0, cold classifier",
+      "first": 269.34,
+      "median": 276.11,
+      "samples": [
+       269.34,
+       255.29,
+       276.11,
+       270.74,
+       271.61,
+       276.42,
+       287.73
+      ]
+     },
+     {
+      "label": "many-files regex context=3, cold classifier",
+      "first": 277.25,
+      "median": 271.79,
+      "samples": [
+       277.25,
+       274.81,
+       272.92,
+       269.82,
+       267.04,
+       264.23,
+       271.79
+      ]
+     }
+    ]
+   }
+  }
+ },
+ "dense": {
+  "description": "test/host-integration dense grep probe: three files with 96 hits each, six (limit,context) groups, six sweeps each; sample 0 is the first sweep",
+  "before": [
+   {
+    "sample": 0,
+    "limit": 1,
+    "context": 1,
+    "totalMs": 45.028,
+    "childMs": 24.828,
+    "callbackMs": 2.446,
+    "afterCloseMs": 1.206,
+    "fileReads": 2,
+    "readMs": 1.141,
+    "bytes": 67,
+    "retained": 67
+   },
+   {
+    "sample": 0,
+    "limit": 95,
+    "context": 0,
+    "totalMs": 30.723,
+    "childMs": 25.169,
+    "callbackMs": 4.073,
+    "afterCloseMs": 1.477,
+    "fileReads": 1,
+    "readMs": 0.562,
+    "bytes": 3400,
+    "retained": 3400
+   },
+   {
+    "sample": 0,
+    "limit": 96,
+    "context": 1,
+    "totalMs": 30.658,
+    "childMs": 25.755,
+    "callbackMs": 3.954,
+    "afterCloseMs": 1.437,
+    "fileReads": 1,
+    "readMs": 0.959,
+    "bytes": 10240,
+    "retained": 10240
+   },
+   {
+    "sample": 0,
+    "limit": 97,
+    "context": 2,
+    "totalMs": 28.784,
+    "childMs": 24.235,
+    "callbackMs": 3.351,
+    "afterCloseMs": 1.125,
+    "fileReads": 1,
+    "readMs": 0.557,
+    "bytes": 16974,
+    "retained": 16974
+   },
+   {
+    "sample": 0,
+    "limit": 289,
+    "context": 0,
+    "totalMs": 47.181,
+    "childMs": 38.414,
+    "callbackMs": 13.865,
+    "afterCloseMs": 3.336,
+    "fileReads": 7,
+    "readMs": 4.076,
+    "bytes": 10118,
+    "retained": 10118
+   },
+   {
+    "sample": 0,
+    "limit": 289,
+    "context": 64,
+    "totalMs": 51.447,
+    "childMs": 33.932,
+    "callbackMs": 9.921,
+    "afterCloseMs": 13.284,
+    "fileReads": 5,
+    "readMs": 3.543,
+    "bytes": 867795,
+    "retained": 51171
+   },
+   {
+    "sample": 1,
+    "limit": 1,
+    "context": 1,
+    "totalMs": 32.928,
+    "childMs": 22.499,
+    "callbackMs": 0.28,
+    "afterCloseMs": 1.279,
+    "fileReads": 1,
+    "readMs": 1.021,
+    "bytes": 67,
+    "retained": 67
+   },
+   {
+    "sample": 1,
+    "limit": 95,
+    "context": 0,
+    "totalMs": 27.942,
+    "childMs": 23.375,
+    "callbackMs": 2.544,
+    "afterCloseMs": 0.752,
+    "fileReads": 1,
+    "readMs": 0.504,
+    "bytes": 3400,
+    "retained": 3400
+   },
+   {
+    "sample": 1,
+    "limit": 96,
+    "context": 1,
+    "totalMs": 26.789,
+    "childMs": 22.364,
+    "callbackMs": 2.592,
+    "afterCloseMs": 0.888,
+    "fileReads": 1,
+    "readMs": 0.571,
+    "bytes": 10240,
+    "retained": 10240
+   },
+   {
+    "sample": 1,
+    "limit": 97,
+    "context": 2,
+    "totalMs": 26.982,
+    "childMs": 22.45,
+    "callbackMs": 2.691,
+    "afterCloseMs": 1.259,
+    "fileReads": 1,
+    "readMs": 0.891,
+    "bytes": 16974,
+    "retained": 16974
+   },
+   {
+    "sample": 1,
+    "limit": 289,
+    "context": 0,
+    "totalMs": 40.037,
+    "childMs": 34.23,
+    "callbackMs": 9.394,
+    "afterCloseMs": 2.64,
+    "fileReads": 5,
+    "readMs": 2.821,
+    "bytes": 10118,
+    "retained": 10118
+   },
+   {
+    "sample": 1,
+    "limit": 289,
+    "context": 64,
+    "totalMs": 48.331,
+    "childMs": 33.832,
+    "callbackMs": 8.719,
+    "afterCloseMs": 11.516,
+    "fileReads": 5,
+    "readMs": 3.315,
+    "bytes": 867795,
+    "retained": 51171
+   },
+   {
+    "sample": 2,
+    "limit": 1,
+    "context": 1,
+    "totalMs": 28.994,
+    "childMs": 23.765,
+    "callbackMs": 0.309,
+    "afterCloseMs": 0.844,
+    "fileReads": 1,
+    "readMs": 0.686,
+    "bytes": 67,
+    "retained": 67
+   },
+   {
+    "sample": 2,
+    "limit": 95,
+    "context": 0,
+    "totalMs": 28.392,
+    "childMs": 23.867,
+    "callbackMs": 2.743,
+    "afterCloseMs": 0.777,
+    "fileReads": 1,
+    "readMs": 0.532,
+    "bytes": 3400,
+    "retained": 3400
+   },
+   {
+    "sample": 2,
+    "limit": 96,
+    "context": 1,
+    "totalMs": 28.25,
+    "childMs": 23.933,
+    "callbackMs": 2.8,
+    "afterCloseMs": 1.1,
+    "fileReads": 1,
+    "readMs": 0.777,
+    "bytes": 10240,
+    "retained": 10240
+   },
+   {
+    "sample": 2,
+    "limit": 97,
+    "context": 2,
+    "totalMs": 29.364,
+    "childMs": 24.68,
+    "callbackMs": 3.333,
+    "afterCloseMs": 0.971,
+    "fileReads": 1,
+    "readMs": 0.585,
+    "bytes": 16974,
+    "retained": 16974
+   },
+   {
+    "sample": 2,
+    "limit": 289,
+    "context": 0,
+    "totalMs": 39.837,
+    "childMs": 32.798,
+    "callbackMs": 9.989,
+    "afterCloseMs": 3.454,
+    "fileReads": 5,
+    "readMs": 3.294,
+    "bytes": 10118,
+    "retained": 10118
+   },
+   {
+    "sample": 2,
+    "limit": 289,
+    "context": 64,
+    "totalMs": 48.534,
+    "childMs": 33.014,
+    "callbackMs": 8.024,
+    "afterCloseMs": 9.556,
+    "fileReads": 5,
+    "readMs": 2.845,
+    "bytes": 867795,
+    "retained": 51171
+   },
+   {
+    "sample": 3,
+    "limit": 1,
+    "context": 1,
+    "totalMs": 26.291,
+    "childMs": 22.016,
+    "callbackMs": 0.321,
+    "afterCloseMs": 0.631,
+    "fileReads": 1,
+    "readMs": 0.502,
+    "bytes": 67,
+    "retained": 67
+   },
+   {
+    "sample": 3,
+    "limit": 95,
+    "context": 0,
+    "totalMs": 26.467,
+    "childMs": 22.639,
+    "callbackMs": 2.281,
+    "afterCloseMs": 0.859,
+    "fileReads": 1,
+    "readMs": 0.594,
+    "bytes": 3400,
+    "retained": 3400
+   },
+   {
+    "sample": 3,
+    "limit": 96,
+    "context": 1,
+    "totalMs": 28.518,
+    "childMs": 23.537,
+    "callbackMs": 2.565,
+    "afterCloseMs": 1.442,
+    "fileReads": 1,
+    "readMs": 0.932,
+    "bytes": 10240,
+    "retained": 10240
+   },
+   {
+    "sample": 3,
+    "limit": 97,
+    "context": 2,
+    "totalMs": 26.357,
+    "childMs": 22.037,
+    "callbackMs": 2.329,
+    "afterCloseMs": 0.983,
+    "fileReads": 1,
+    "readMs": 0.589,
+    "bytes": 16974,
+    "retained": 16974
+   },
+   {
+    "sample": 3,
+    "limit": 289,
+    "context": 0,
+    "totalMs": 40.018,
+    "childMs": 33.694,
+    "callbackMs": 9.551,
+    "afterCloseMs": 3.483,
+    "fileReads": 5,
+    "readMs": 2.801,
+    "bytes": 10118,
+    "retained": 10118
+   },
+   {
+    "sample": 3,
+    "limit": 289,
+    "context": 64,
+    "totalMs": 47.102,
+    "childMs": 32.342,
+    "callbackMs": 8.445,
+    "afterCloseMs": 11.315,
+    "fileReads": 5,
+    "readMs": 2.495,
+    "bytes": 867795,
+    "retained": 51171
+   },
+   {
+    "sample": 4,
+    "limit": 1,
+    "context": 1,
+    "totalMs": 29.89,
+    "childMs": 22.63,
+    "callbackMs": 0.26,
+    "afterCloseMs": 0.747,
+    "fileReads": 1,
+    "readMs": 0.589,
+    "bytes": 67,
+    "retained": 67
+   },
+   {
+    "sample": 4,
+    "limit": 95,
+    "context": 0,
+    "totalMs": 26.978,
+    "childMs": 22.87,
+    "callbackMs": 2.846,
+    "afterCloseMs": 0.9,
+    "fileReads": 1,
+    "readMs": 0.625,
+    "bytes": 3400,
+    "retained": 3400
+   },
+   {
+    "sample": 4,
+    "limit": 96,
+    "context": 1,
+    "totalMs": 28.557,
+    "childMs": 23.683,
+    "callbackMs": 2.31,
+    "afterCloseMs": 0.888,
+    "fileReads": 1,
+    "readMs": 0.579,
+    "bytes": 10240,
+    "retained": 10240
+   },
+   {
+    "sample": 4,
+    "limit": 97,
+    "context": 2,
+    "totalMs": 27.732,
+    "childMs": 22.651,
+    "callbackMs": 2.192,
+    "afterCloseMs": 0.881,
+    "fileReads": 1,
+    "readMs": 0.548,
+    "bytes": 16974,
+    "retained": 16974
+   },
+   {
+    "sample": 4,
+    "limit": 289,
+    "context": 0,
+    "totalMs": 38.801,
+    "childMs": 31.762,
+    "callbackMs": 7.834,
+    "afterCloseMs": 3.611,
+    "fileReads": 5,
+    "readMs": 3.579,
+    "bytes": 10118,
+    "retained": 10118
+   },
+   {
+    "sample": 4,
+    "limit": 289,
+    "context": 64,
+    "totalMs": 49.588,
+    "childMs": 35.933,
+    "callbackMs": 8.413,
+    "afterCloseMs": 9.704,
+    "fileReads": 5,
+    "readMs": 3.68,
+    "bytes": 867795,
+    "retained": 51171
+   },
+   {
+    "sample": 5,
+    "limit": 1,
+    "context": 1,
+    "totalMs": 27.904,
+    "childMs": 23.177,
+    "callbackMs": 0.472,
+    "afterCloseMs": 0.875,
+    "fileReads": 1,
+    "readMs": 0.701,
+    "bytes": 67,
+    "retained": 67
+   },
+   {
+    "sample": 5,
+    "limit": 95,
+    "context": 0,
+    "totalMs": 30.468,
+    "childMs": 25.793,
+    "callbackMs": 2.432,
+    "afterCloseMs": 0.901,
+    "fileReads": 1,
+    "readMs": 0.658,
+    "bytes": 3400,
+    "retained": 3400
+   },
+   {
+    "sample": 5,
+    "limit": 96,
+    "context": 1,
+    "totalMs": 30.993,
+    "childMs": 25.948,
+    "callbackMs": 2.455,
+    "afterCloseMs": 1.238,
+    "fileReads": 1,
+    "readMs": 0.825,
+    "bytes": 10240,
+    "retained": 10240
+   },
+   {
+    "sample": 5,
+    "limit": 97,
+    "context": 2,
+    "totalMs": 28.649,
+    "childMs": 23.669,
+    "callbackMs": 2.302,
+    "afterCloseMs": 1.005,
+    "fileReads": 1,
+    "readMs": 0.678,
+    "bytes": 16974,
+    "retained": 16974
+   },
+   {
+    "sample": 5,
+    "limit": 289,
+    "context": 0,
+    "totalMs": 42.207,
+    "childMs": 35.493,
+    "callbackMs": 9.615,
+    "afterCloseMs": 3.3,
+    "fileReads": 5,
+    "readMs": 3.459,
+    "bytes": 10118,
+    "retained": 10118
+   },
+   {
+    "sample": 5,
+    "limit": 289,
+    "context": 64,
+    "totalMs": 51.764,
+    "childMs": 35.356,
+    "callbackMs": 9.188,
+    "afterCloseMs": 9.674,
+    "fileReads": 5,
+    "readMs": 3.642,
+    "bytes": 867795,
+    "retained": 51171
+   }
+  ],
+  "after": [
+   {
+    "sample": 0,
+    "limit": 1,
+    "context": 1,
+    "totalMs": 43.337,
+    "childMs": 23.521,
+    "callbackMs": 2.406,
+    "afterCloseMs": 1.141,
+    "fileReads": 2,
+    "readMs": 1.038,
+    "bytes": 67,
+    "retained": 67
+   },
+   {
+    "sample": 0,
+    "limit": 95,
+    "context": 0,
+    "totalMs": 30.499,
+    "childMs": 25.467,
+    "callbackMs": 4.157,
+    "afterCloseMs": 1.455,
+    "fileReads": 1,
+    "readMs": 0.543,
+    "bytes": 3400,
+    "retained": 3400
+   },
+   {
+    "sample": 0,
+    "limit": 96,
+    "context": 1,
+    "totalMs": 28.915,
+    "childMs": 24.204,
+    "callbackMs": 3.713,
+    "afterCloseMs": 1.376,
+    "fileReads": 1,
+    "readMs": 0.918,
+    "bytes": 10240,
+    "retained": 10240
+   },
+   {
+    "sample": 0,
+    "limit": 97,
+    "context": 2,
+    "totalMs": 27.686,
+    "childMs": 23.453,
+    "callbackMs": 3.26,
+    "afterCloseMs": 1.342,
+    "fileReads": 1,
+    "readMs": 0.723,
+    "bytes": 16974,
+    "retained": 16974
+   },
+   {
+    "sample": 0,
+    "limit": 289,
+    "context": 0,
+    "totalMs": 46.487,
+    "childMs": 38.104,
+    "callbackMs": 13.806,
+    "afterCloseMs": 2.941,
+    "fileReads": 7,
+    "readMs": 3.9,
+    "bytes": 10118,
+    "retained": 10118
+   },
+   {
+    "sample": 0,
+    "limit": 289,
+    "context": 64,
+    "totalMs": 54.379,
+    "childMs": 35.156,
+    "callbackMs": 10.409,
+    "afterCloseMs": 12.791,
+    "fileReads": 5,
+    "readMs": 2.853,
+    "bytes": 867795,
+    "retained": 51171
+   },
+   {
+    "sample": 1,
+    "limit": 1,
+    "context": 1,
+    "totalMs": 29.88,
+    "childMs": 21.748,
+    "callbackMs": 0.241,
+    "afterCloseMs": 0.941,
+    "fileReads": 1,
+    "readMs": 0.642,
+    "bytes": 67,
+    "retained": 67
+   },
+   {
+    "sample": 1,
+    "limit": 95,
+    "context": 0,
+    "totalMs": 26.87,
+    "childMs": 22.415,
+    "callbackMs": 2.611,
+    "afterCloseMs": 1.138,
+    "fileReads": 1,
+    "readMs": 0.876,
+    "bytes": 3400,
+    "retained": 3400
+   },
+   {
+    "sample": 1,
+    "limit": 96,
+    "context": 1,
+    "totalMs": 25.885,
+    "childMs": 21.777,
+    "callbackMs": 2.586,
+    "afterCloseMs": 0.866,
+    "fileReads": 1,
+    "readMs": 0.533,
+    "bytes": 10240,
+    "retained": 10240
+   },
+   {
+    "sample": 1,
+    "limit": 97,
+    "context": 2,
+    "totalMs": 25.471,
+    "childMs": 21.671,
+    "callbackMs": 2.798,
+    "afterCloseMs": 0.938,
+    "fileReads": 1,
+    "readMs": 0.562,
+    "bytes": 16974,
+    "retained": 16974
+   },
+   {
+    "sample": 1,
+    "limit": 289,
+    "context": 0,
+    "totalMs": 39.981,
+    "childMs": 33.307,
+    "callbackMs": 9.714,
+    "afterCloseMs": 2.529,
+    "fileReads": 5,
+    "readMs": 2.927,
+    "bytes": 10118,
+    "retained": 10118
+   },
+   {
+    "sample": 1,
+    "limit": 289,
+    "context": 64,
+    "totalMs": 49.701,
+    "childMs": 33.263,
+    "callbackMs": 9.409,
+    "afterCloseMs": 13.156,
+    "fileReads": 5,
+    "readMs": 3.648,
+    "bytes": 867795,
+    "retained": 51171
+   },
+   {
+    "sample": 2,
+    "limit": 1,
+    "context": 1,
+    "totalMs": 24.912,
+    "childMs": 20.795,
+    "callbackMs": 0.262,
+    "afterCloseMs": 0.691,
+    "fileReads": 1,
+    "readMs": 0.543,
+    "bytes": 67,
+    "retained": 67
+   },
+   {
+    "sample": 2,
+    "limit": 95,
+    "context": 0,
+    "totalMs": 25.504,
+    "childMs": 21.731,
+    "callbackMs": 2.479,
+    "afterCloseMs": 0.703,
+    "fileReads": 1,
+    "readMs": 0.49,
+    "bytes": 3400,
+    "retained": 3400
+   },
+   {
+    "sample": 2,
+    "limit": 96,
+    "context": 1,
+    "totalMs": 28.307,
+    "childMs": 23.825,
+    "callbackMs": 3.11,
+    "afterCloseMs": 1.25,
+    "fileReads": 1,
+    "readMs": 0.964,
+    "bytes": 10240,
+    "retained": 10240
+   },
+   {
+    "sample": 2,
+    "limit": 97,
+    "context": 2,
+    "totalMs": 26.499,
+    "childMs": 22.091,
+    "callbackMs": 2.595,
+    "afterCloseMs": 0.904,
+    "fileReads": 1,
+    "readMs": 0.543,
+    "bytes": 16974,
+    "retained": 16974
+   },
+   {
+    "sample": 2,
+    "limit": 289,
+    "context": 0,
+    "totalMs": 38.47,
+    "childMs": 33.266,
+    "callbackMs": 8.621,
+    "afterCloseMs": 2.325,
+    "fileReads": 5,
+    "readMs": 2.275,
+    "bytes": 10118,
+    "retained": 10118
+   },
+   {
+    "sample": 2,
+    "limit": 289,
+    "context": 64,
+    "totalMs": 48.593,
+    "childMs": 33.223,
+    "callbackMs": 8.829,
+    "afterCloseMs": 11.566,
+    "fileReads": 5,
+    "readMs": 3.2,
+    "bytes": 867795,
+    "retained": 51171
+   },
+   {
+    "sample": 3,
+    "limit": 1,
+    "context": 1,
+    "totalMs": 25.102,
+    "childMs": 21.409,
+    "callbackMs": 0.21,
+    "afterCloseMs": 0.651,
+    "fileReads": 1,
+    "readMs": 0.518,
+    "bytes": 67,
+    "retained": 67
+   },
+   {
+    "sample": 3,
+    "limit": 95,
+    "context": 0,
+    "totalMs": 25.591,
+    "childMs": 21.991,
+    "callbackMs": 2.647,
+    "afterCloseMs": 0.74,
+    "fileReads": 1,
+    "readMs": 0.52,
+    "bytes": 3400,
+    "retained": 3400
+   },
+   {
+    "sample": 3,
+    "limit": 96,
+    "context": 1,
+    "totalMs": 25.023,
+    "childMs": 20.696,
+    "callbackMs": 2.491,
+    "afterCloseMs": 0.816,
+    "fileReads": 1,
+    "readMs": 0.502,
+    "bytes": 10240,
+    "retained": 10240
+   },
+   {
+    "sample": 3,
+    "limit": 97,
+    "context": 2,
+    "totalMs": 25.913,
+    "childMs": 21.697,
+    "callbackMs": 2.544,
+    "afterCloseMs": 1.152,
+    "fileReads": 1,
+    "readMs": 0.598,
+    "bytes": 16974,
+    "retained": 16974
+   },
+   {
+    "sample": 3,
+    "limit": 289,
+    "context": 0,
+    "totalMs": 41.244,
+    "childMs": 34.446,
+    "callbackMs": 9.316,
+    "afterCloseMs": 3.322,
+    "fileReads": 5,
+    "readMs": 3.5,
+    "bytes": 10118,
+    "retained": 10118
+   },
+   {
+    "sample": 3,
+    "limit": 289,
+    "context": 64,
+    "totalMs": 46.416,
+    "childMs": 32.886,
+    "callbackMs": 8.116,
+    "afterCloseMs": 9.744,
+    "fileReads": 5,
+    "readMs": 2.949,
+    "bytes": 867795,
+    "retained": 51171
+   },
+   {
+    "sample": 4,
+    "limit": 1,
+    "context": 1,
+    "totalMs": 25.925,
+    "childMs": 22.016,
+    "callbackMs": 0.22,
+    "afterCloseMs": 0.698,
+    "fileReads": 1,
+    "readMs": 0.556,
+    "bytes": 67,
+    "retained": 67
+   },
+   {
+    "sample": 4,
+    "limit": 95,
+    "context": 0,
+    "totalMs": 27.227,
+    "childMs": 22.793,
+    "callbackMs": 2.537,
+    "afterCloseMs": 0.953,
+    "fileReads": 1,
+    "readMs": 0.616,
+    "bytes": 3400,
+    "retained": 3400
+   },
+   {
+    "sample": 4,
+    "limit": 96,
+    "context": 1,
+    "totalMs": 27.74,
+    "childMs": 23.157,
+    "callbackMs": 2.435,
+    "afterCloseMs": 1.231,
+    "fileReads": 1,
+    "readMs": 0.938,
+    "bytes": 10240,
+    "retained": 10240
+   },
+   {
+    "sample": 4,
+    "limit": 97,
+    "context": 2,
+    "totalMs": 25.635,
+    "childMs": 21.876,
+    "callbackMs": 2.279,
+    "afterCloseMs": 0.836,
+    "fileReads": 1,
+    "readMs": 0.523,
+    "bytes": 16974,
+    "retained": 16974
+   },
+   {
+    "sample": 4,
+    "limit": 289,
+    "context": 0,
+    "totalMs": 37.976,
+    "childMs": 32.152,
+    "callbackMs": 8.832,
+    "afterCloseMs": 3.043,
+    "fileReads": 5,
+    "readMs": 2.655,
+    "bytes": 10118,
+    "retained": 10118
+   },
+   {
+    "sample": 4,
+    "limit": 289,
+    "context": 64,
+    "totalMs": 52.216,
+    "childMs": 37.01,
+    "callbackMs": 9.067,
+    "afterCloseMs": 11.615,
+    "fileReads": 5,
+    "readMs": 3.548,
+    "bytes": 867795,
+    "retained": 51171
+   },
+   {
+    "sample": 5,
+    "limit": 1,
+    "context": 1,
+    "totalMs": 30.687,
+    "childMs": 22.767,
+    "callbackMs": 0.406,
+    "afterCloseMs": 0.761,
+    "fileReads": 1,
+    "readMs": 0.63,
+    "bytes": 67,
+    "retained": 67
+   },
+   {
+    "sample": 5,
+    "limit": 95,
+    "context": 0,
+    "totalMs": 29.089,
+    "childMs": 24.656,
+    "callbackMs": 2.324,
+    "afterCloseMs": 1.102,
+    "fileReads": 1,
+    "readMs": 0.739,
+    "bytes": 3400,
+    "retained": 3400
+   },
+   {
+    "sample": 5,
+    "limit": 96,
+    "context": 1,
+    "totalMs": 29.456,
+    "childMs": 23.983,
+    "callbackMs": 2.353,
+    "afterCloseMs": 1.035,
+    "fileReads": 1,
+    "readMs": 0.727,
+    "bytes": 10240,
+    "retained": 10240
+   },
+   {
+    "sample": 5,
+    "limit": 97,
+    "context": 2,
+    "totalMs": 29.506,
+    "childMs": 24.786,
+    "callbackMs": 2.407,
+    "afterCloseMs": 1.359,
+    "fileReads": 1,
+    "readMs": 0.718,
+    "bytes": 16974,
+    "retained": 16974
+   },
+   {
+    "sample": 5,
+    "limit": 289,
+    "context": 0,
+    "totalMs": 40.306,
+    "childMs": 33.745,
+    "callbackMs": 8.896,
+    "afterCloseMs": 2.344,
+    "fileReads": 5,
+    "readMs": 2.866,
+    "bytes": 10118,
+    "retained": 10118
+   },
+   {
+    "sample": 5,
+    "limit": 289,
+    "context": 64,
+    "totalMs": 50.43,
+    "childMs": 35.208,
+    "callbackMs": 9.423,
+    "afterCloseMs": 11.439,
+    "fileReads": 5,
+    "readMs": 4.67,
+    "bytes": 867795,
+    "retained": 51171
+   }
+  ]
+ },
+ "method": "The same test file (test/perf/grep-hits.test.ts) ran against a git archive of the baseline in a temporary directory with its own npm ci, and against the working tree. Two independent vitest processes per side. Medians exclude the first sample."
+}

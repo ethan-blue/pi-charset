@@ -22,6 +22,21 @@ The repository file `test/perf/results/windows-edit-acceptance.json` preserves a
 
 For the baseline runs, extract `git archive bed85e5` to a scratch directory, use the same installed lockfile dependencies as the candidate, and copy only `test/perf/edit-engine.bench.test.ts` into the baseline. The harness imports each checkout's own registered tool.
 
+### Search per-hit access
+
+A search used to decode every file with a hit in full and to classify it with the exhaustive candidate list that only `/charset-init` needs. On Windows 11 with Node 24.18.0, the first search over 60 GBK files of 236 KB took 985 ms, of which ripgrep accounted for 51 ms and classification for about 750 ms (seven candidate round-trips per file). Two changes: hit files are now classified with `exhaustive: false`, which stops at the first lossless candidate, and lines come from a per-file reader that decodes only the requested line range for files over 64 KB, switching to one whole-file decode after 64 requests so dense context output does not regress. `runRgPass` also carries only the partial last line of each chunk instead of re-slicing the accumulated buffer. The unused `buildEncodingGroups` and `globDirPrefix` helpers were removed.
+
+| Workload (median ms) | Before `05675c0` | After | Speed-up |
+| --- | ---: | ---: | ---: |
+| 60 files, literal, context 0, cold classifier | 985 | 271 | 3.6× |
+| 60 files, regex, context 3, cold classifier | 885 | 272 | 3.3× |
+| 60 files, literal, context 0, warm classifier | 249 | 104 | 2.4× |
+| 60 files, regex, context 0, warm classifier | 193 | 122 | 1.6× |
+| 7 MB file, one deep hit, context 5 | 146 | 100 | 1.5× |
+| Dense probe: 3 files × 96 hits, limit 289, context 64 | 48.5 | 49.7 | — |
+
+The remaining cold cost is one decode-and-encode round-trip per hit file, which is the price of the exact round-trip guarantee that `read` and `edit` rely on. Output is byte-identical: the dense, Chinese-path, bare-CR and UTF-16 BOM regressions are unchanged. Raw samples: `test/perf/results/windows-grep-hits.json`; reproduce with `CHARSET_HITS_TIMINGS=<json path>` and `npx --no-install vitest run test/perf/grep-hits.test.ts`.
+
 ## Dense grep handoff · 2026-12-02
 
 The registered grep test generates three Chinese-named C files, 96 adjacent matching lines each, CRLF with no final newline, in UTF-8, GBK and GB18030. Six (limit, context) pairs cover (1,1), (95,0), (96,1), (97,2), (289,0), (289,64). It compares the complete tool response and truncation metadata against independently rendered blocks, including overlapping context, paths, order and line numbers. The existing byte-split regression remains in the suite.

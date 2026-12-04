@@ -80,5 +80,6 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | `test/perf/io-latency.test.ts` | 300 次 8.7KB GBK 读写循环与 1MB 文件读写延迟 |
 | `test/perf/grep-scale.test.ts` | 2000 个 GBK/UTF-8 混合文件搜索与 `AbortSignal` 取消延迟 |
 | `test/perf/grep-mismatched-pass.test.ts`、`test/perf/search-tree.test.ts` | 错误编码趟正则命中拒绝并保持 GBK 上下文与行号、子进程收尾、按需计时探针 |
+| `test/perf/grep-hits.test.ts` | 逐命中文件访问：多 GBK 文件分散命中与大文件深处单命中，冷热分类器；`CHARSET_HITS_TIMINGS` 按需计时 |
 | `test/perf/edit-engine.bench.test.ts`、`test/perf/edit-engine-phases.bench.test.ts` | 按需启用的 36 场景编辑基准与分阶段计时（`CHARSET_BENCH_OUT`、`CHARSET_PHASES_OUT`）；原始样本在 `test/perf/results/` |
 | `test/eval/` | 原生与 pi-charset 成对模型任务对照的脚本、冻结任务集、语料来源与原始记录；用 Node 运行，不属于 vitest |
