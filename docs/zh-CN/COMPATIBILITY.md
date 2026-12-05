@@ -10,9 +10,9 @@
 
 | 测试环境 | 宿主版本 | 类型检查 | 全量测试 | 扩展加载器 (`discoverAndLoadExtensions`) | CLI 冒烟 (`pi --mode rpc`) |
 |---|---|---|---|---|---|
-| v0.1.5-rc.1 工作区，Windows 11 / Node 24.18.0 | `0.84.0`、`1.4.0`、`1.7.0` | PASS | 每个宿主 333 项通过、6 项跳过 | PASS | `1.4.0` 安装 tarball 后通过 |
+| v0.1.5-rc.1 工作区，Windows 11 / Node 24.18.0 | `0.84.0`、`1.4.0`、`1.7.0` | PASS | 每个宿主 353 项通过、6 项跳过 | PASS | `1.4.0` 安装 tarball 后通过 |
 | v0.1.5-rc.1 候选版，Windows 11 / Node 22.23.4 | `1.4.0` | PASS | 325 项通过、6 项跳过 | PASS | — |
-| v0.1.5-rc.1 工作区，Windows 11 / Node 24.18.0，全局安装 | `1.8.0` | PASS | 333 项通过、6 项跳过 | PASS | PASS（RPC 返回 `charset-status`、`charset-init`、`charset-scan`）；也是 720 次模型对照的宿主 |
+| v0.1.5-rc.1 工作区，Windows 11 / Node 24.18.0，全局安装 | `1.8.0` | PASS | 353 项通过、6 项跳过 | PASS | PASS（RPC 返回 `charset-status`、`charset-init`、`charset-undo`、`charset-scan`）；也是 720 次模型对照的宿主 |
 | v0.1.5-rc.1 `aa5c30b`，GitHub Actions `ubuntu-latest` / Node 22、24 | `0.84.0`、`1.4.0`、`1.7.0` | PASS | 每个 job 334 项通过、5 项跳过；POSIX 权限位与符号链接用例已执行 | PASS | — |
 | v0.1.5-rc.1 `aa5c30b`，GitHub Actions `windows-latest` / Node 22、24 | `1.4.0`、`1.7.0` | PASS | 每个 job 333 项通过、6 项跳过 | PASS | — |
 | v0.1.2 锁文件，Windows / Node 24 | `1.4.0` | PASS | 271 项通过，2 项 POSIX 测试跳过 | PASS | — |

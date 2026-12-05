@@ -46,6 +46,14 @@ Files are classified in memory in a fixed order:
 
 `edit` accepts Pi's `path + edits[{oldText,newText}]`. Preview and execution share the same matcher and encoding preparation. Every old block must be unique in the original snapshot (overlapping hits also count). CRLF/LF request spelling is accepted for uniform source files; whitespace, punctuation, and full-width characters are not rewritten. A no-op leaves the file untouched. On a stale read or preview, read again and make a fresh edit. See [Edit contract and verification](./docs/EDIT-ENGINE.md).
 
+### Cross-family disambiguation
+
+Byte-exact round-trips do not separate CJK families: most Big5, Shift_JIS and EUC-KR text also decodes and re-encodes losslessly as GBK, as different characters. When several families round-trip the same bytes, the extension decodes a sample under each and picks the family whose text is plausible (common and frequent Han characters for Chinese, kana plus common kanji for Japanese, frequent Hangul for Korean). A thin margin marks the bytes `crossFamilyAmbiguous`: `read` shows the best guess with a warning, and `write` or `edit` refuses non-ASCII content with `AMBIGUOUS_ENCODING` until the path has a declared `encoding`. ASCII-only replacements are identical in every family and stay allowed. Declare `encoding` in `.pi-charset.json` to override the decision.
+
+### Undo and git
+
+Every verified `write` and `edit` is recorded in a session journal. `/charset-undo` restores the bytes before the most recent one (`/charset-undo list` lists them, `/charset-undo <序号>` or `<路径>` picks one) and refuses when the file changed or disappeared afterwards, the way Aider's `/undo` only undoes its own commits. Set `"autoCommit": true` in `.pi-charset.json` to also commit each written file to git with a path-limited commit, so other staged work stays staged.
+
 ### 3. Line Endings & Baseline Conflict Detection
 
 - **Line-Ending Preservation**: Existing files keep their on-disk line endings (`CRLF` or `LF`, detected at the character level for UTF-16); files without newlines do not get trailing newlines appended.
@@ -129,6 +137,7 @@ Run inside a Pi session:
 
 ```text
 /charset-status
+/charset-undo          # undo the latest write of this session (list | <序号> | <路径>)
 ```
 
 ## Scope & Boundaries

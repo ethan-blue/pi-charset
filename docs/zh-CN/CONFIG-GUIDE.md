@@ -59,6 +59,7 @@ node tools/scan-encoding.mjs D:/path/to/project --init
 | `newFileLineEnding` | 未设置 | 新建文件的行尾格式，可选 `"CRLF"` 或 `"LF"`；不作用于已存在文件 |
 | `transcodeBash` | `false` | Shell 输出流转码：`false` 关闭；`true` 或 `"auto"` 自动判定并转 UTF-8；或指定具体编码名（如 `"GBK"`）。修改后需重启 Pi |
 | `bashFileDump` | `true` | 在 `transcodeBash` 开启时生效：`type`、`cat`、`head`、`tail`、`Get-Content` 读取单文件时直接采用该文件的读编码 |
+| `autoCommit` | `false` | 按需启用：通过验证的 `write` 或 `edit` 之后，仅对该文件执行 `git add` 与 `git commit`（Aider 式自动提交）。要求文件位于 git 工作树内；失败只产生提示，不影响写入结果。 |
 | `overrides` | `[]` | 按路径 glob 覆盖局部规则 |
 
 ### 不可映射字符策略选型

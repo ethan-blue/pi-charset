@@ -19,6 +19,7 @@ English | [简体中文](./zh-CN/EDIT-ENGINE.md)
 | `NOT_FOUND`, `AMBIGUOUS_MATCH`, `OVERLAPPING_EDITS`, `INVALID_INPUT` | Re-read and send a unique exact block or independent non-overlapping edits. |
 | `STALE_READ`, `STALE_PLAN` | Re-read. Review changed content/configuration before making a new call. |
 | `UNENCODABLE`, `UNSUPPORTED_FILE` | Review the source encoding or revise the replacement. Edits that would make a text file classify as binary are rejected before writing. Explicit conversion belongs to `write`. |
+| `AMBIGUOUS_ENCODING` | The bytes round-trip under more than one encoding family and the real one is undecidable. ASCII-only replacements are allowed; for anything else declare `encoding` in `.pi-charset.json`. Nothing was written. |
 | `CANCELLED` | Replacement had not started. |
 | `TEMP_WRITE_FAILED` | The temporary file could not be prepared. No replacement was attempted. Check disk space or write permissions. |
 | `VERIFY_FAILED`, `COMMIT_UNKNOWN` | Re-read the actual file. Do not repeat or roll back blindly. |

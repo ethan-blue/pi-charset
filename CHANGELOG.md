@@ -18,6 +18,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Decode only the lines a search prints or verifies and classify hit files without the exhaustive candidate list; the first search over a legacy-encoded tree is about 3.5× faster with byte-identical output. ASCII-only hit lines skip classification and file access entirely, which also surfaces them in text whose encoding cannot be determined.
 - Classify legacy bytes narrowest-first with an early stop, reuse that verdict for the read and write plans, and cache sibling inference per directory: zero-config reads of legacy files are about 4× faster, and repeated reads inside a legacy directory about 50× faster.
 
+### Added
+
+- `/charset-undo`: restore the bytes before the latest `write` or `edit` of the session (Aider-style, session-scoped, refuses when the file changed since), with `list` / `<序号>` / `<路径>` forms.
+- `autoCommit` option: after a verified write, commit only that file to git with a path-limited commit.
+
 ### Fixed
 
 - Keep UTF-16 BOM matches from ripgrep's automatic pass and preserve line numbering with bare CR.
@@ -28,6 +33,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Reject `write` to a hard-linked file instead of silently breaking the link, matching `edit`.
 - Refuse `write` over bytes that no encoding can decode in zero-config mode. The second classification under the rule's UTF-8 preference used to relabel them as decodable and overwrite them as UTF-8.
 - Report the UNKNOWN notice when reading undecidable bytes in zero-config mode, not only under a configuration.
+- Tell CJK families apart by the decoded text. Big5, Shift_JIS, EUC-JP and EUC-KR files used to be read as GBK (and new text written as GBK into them) because they also round-trip as GBK; bytes with no script evidence are now marked `crossFamilyAmbiguous` and refuse non-ASCII writes with `AMBIGUOUS_ENCODING` until an encoding is declared.
 
 ### Removed
 

@@ -53,6 +53,14 @@
 - **新建文件行尾**：支持通过 `newFileLineEnding: "CRLF" | "LF"` 指定新建文件的行尾格式。
 - **读取基线冲突检测**：读取文件时记录 SHA-1 指纹；写入前若磁盘内容被外部修改或删除，报冲突并拒绝覆盖。
 
+### 跨编码家族消歧
+
+字节级无损往返并不能区分 CJK 家族：大多数 Big5、Shift_JIS 和 EUC-KR 文本同样能按 GBK 无损解码再编码，只是变成另外的字。当多个家族对同一批字节都能往返时，扩展会对每种家族解码一段样本，选择文本最合理的家族（中文看常用与高频汉字，日文看假名与常用汉字，韩文看高频谚文）。差距过小时标记为 `crossFamilyAmbiguous`：`read` 按最佳猜测显示并给出警告，`write` 与 `edit` 拒绝含非 ASCII 的内容并返回 `AMBIGUOUS_ENCODING`，直到该路径声明了 `encoding`。纯 ASCII 替换在任何家族下都相同，始终允许。在 `.pi-charset.json` 中声明 `encoding` 可覆盖判定。
+
+### 撤销与 git
+
+每次通过验证的 `write` 和 `edit` 都会记入会话日志。`/charset-undo` 恢复最近一次写入之前的字节（`/charset-undo list` 列出记录，`/charset-undo <序号>` 或 `<路径>` 指定一条），文件在其后有改动或已被删除时拒绝撤销，与 Aider 的 `/undo` 只撤销自己的提交同一思路。在 `.pi-charset.json` 中设置 `"autoCommit": true` 可在写入后把该文件单独提交到 git（路径限定提交），用户已暂存的其他改动不受影响。
+
 ### 4. 零配置自适应与同目录邻居推断
 
 `pi-charset` 安装后无需编写 `.pi-charset.json` 即可直接工作：
@@ -129,6 +137,7 @@ node tools/scan-encoding.mjs /path/to/project --init
 
 ```text
 /charset-status
+/charset-undo          # 撤销本会话最近一次写入（list | <序号> | <路径>）
 ```
 
 ## 作用边界

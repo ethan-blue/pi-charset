@@ -11,7 +11,7 @@ import {
   isStatefulEncoding,
   normalizeEncoding,
 } from "./encoding/converter";
-import { classifyBuffer, DEFAULT_AUTO_CANDIDATES, exactRoundTrip, quickKind, type Verdict } from "./encoding/classify";
+import { classifyBuffer, decideFamily, DEFAULT_AUTO_CANDIDATES, exactRoundTrip, familyOf, preferFamily, quickKind, type Verdict } from "./encoding/classify";
 import { detectLineEndingKind } from "./encoding/line-endings";
 
 export const CONFIG_FILENAME = ".pi-charset.json";
@@ -73,6 +73,8 @@ export interface EncodingConfig {
   transcodeBash?: BashTranscodeMode;
   /** When transcodeBash is enabled, use the target file's own read encoding for single-file dump commands. */
   bashFileDump?: boolean;
+  /** Opt-in: after a verified write or edit, commit only that file to git (Aider-style auto-commit). */
+  autoCommit?: boolean;
   newFileLineEnding?: NewFileLineEnding;
   overrides?: OverrideRule[];
 }
@@ -109,6 +111,8 @@ export interface ResolvedConfig {
   newFileLineEnding: NewFileLineEnding | null;
   matchedPattern: string | null;
   warnings: string[];
+  /** Opt-in Aider-style auto-commit after verified writes; see src/journal.ts. */
+  autoCommit?: boolean;
   /** True when synthesized by zero-config adaptive inference without a .pi-charset.json file. */
   adaptive?: boolean;
 }
@@ -122,6 +126,7 @@ interface ConfigDefaults {
   autoCandidates: string[];
   transcodeBash: BashTranscodeMode;
   bashFileDump: boolean;
+  autoCommit: boolean;
 }
 
 const DEFAULTS: ConfigDefaults = {
@@ -133,6 +138,7 @@ const DEFAULTS: ConfigDefaults = {
   autoCandidates: [...DEFAULT_AUTO_CANDIDATES],
   transcodeBash: false,
   bashFileDump: true,
+  autoCommit: false,
 };
 
 const NARROW_CJK_ORDER = ["GBK", "Big5", "Shift_JIS", "EUC-KR", "EUC-JP", "GB18030"] as const;
@@ -242,8 +248,14 @@ function inferFromSiblings(dir: string, targetExt: string, excludeBase: string):
   }
   // Candidates outside NARROW_CJK_ORDER still get tested, after the narrow ones, in their default order.
   const candidates = [...NARROW_CJK_ORDER, ...DEFAULT_AUTO_CANDIDATES.filter((c) => !(NARROW_CJK_ORDER as readonly string[]).includes(c))];
+  // The decoded siblings pick the family, as they do for a single file. Without this a Big5 tree would see
+  // every file round-trip as GBK and write its new files as GBK.
+  const decision = pending.length
+    ? decideFamily(Buffer.concat(pending.map((b) => b.subarray(0, 4096))), new Set(candidates.map(familyOf)))
+    : { family: null, confident: false };
+  const ordered = decision.confident ? preferFamily(candidates, decision.family) : candidates;
   let common: string | null = null;
-  for (const enc of candidates) {
+  for (const enc of ordered) {
     if (!pending.length) break;
     const remaining: Buffer[] = [];
     for (const buf of pending) {
@@ -305,6 +317,7 @@ export function inferAdaptiveRule(absFilePath: string, rawBytes?: Buffer | null)
         protectUtf8: true,
         autoCandidates: [...DEFAULT_AUTO_CANDIDATES],
         force: false,
+        autoCommit: false,
         newFileLineEnding: null,
         matchedPattern: null,
         warnings: [],
@@ -323,6 +336,7 @@ export function inferAdaptiveRule(absFilePath: string, rawBytes?: Buffer | null)
         protectUtf8: true,
         autoCandidates: [...DEFAULT_AUTO_CANDIDATES],
         force: false,
+        autoCommit: false,
         newFileLineEnding: null,
         matchedPattern: null,
         warnings: [],
@@ -341,6 +355,7 @@ export function inferAdaptiveRule(absFilePath: string, rawBytes?: Buffer | null)
         protectUtf8: true,
         autoCandidates: [...DEFAULT_AUTO_CANDIDATES],
         force: false,
+        autoCommit: false,
         newFileLineEnding: null,
         matchedPattern: null,
         warnings: [],
@@ -362,6 +377,7 @@ export function inferAdaptiveRule(absFilePath: string, rawBytes?: Buffer | null)
     protectUtf8: true,
     autoCandidates: [...DEFAULT_AUTO_CANDIDATES],
     force: false,
+    autoCommit: false,
     newFileLineEnding: sib.eol,
     matchedPattern: null,
     warnings: [],
@@ -538,6 +554,10 @@ function validateConfig(parsed: Record<string, unknown>, where: string): { confi
     } else merged.autoCandidates = kept;
   }
   merged.transcodeBash = normalizeBashMode(parsed.transcodeBash, where, warnings);
+  if (parsed.autoCommit !== undefined && typeof parsed.autoCommit !== "boolean") {
+    warnings.push(`${where}: autoCommit 只接受 true/false，收到 ${JSON.stringify(parsed.autoCommit)}，按 false 处理`);
+  }
+  merged.autoCommit = parsed.autoCommit === true;
   merged.newFileLineEnding = normalizeNewFileLineEnding(parsed.newFileLineEnding, where, warnings);
   if (parsed.bashFileDump === undefined) merged.bashFileDump = DEFAULTS.bashFileDump;
   else if (typeof parsed.bashFileDump !== "boolean") {
@@ -708,6 +728,7 @@ export function resolveFileRule(absFilePath: string, found: FoundConfig): Resolv
     force,
     matchedPattern: rule?.pattern ?? null,
     newFileLineEnding: rule?.newFileLineEnding ?? config.newFileLineEnding ?? null,
+    autoCommit: config.autoCommit === true,
     warnings,
   };
 }

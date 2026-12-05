@@ -74,6 +74,13 @@ export async function resolveReadPlan(absFilePath: string, preloadedRaw?: Buffer
     }
   }
 
+  if (verdict.crossFamilyAmbiguous) {
+    warnings.push(
+      `字节同时可按 ${verdict.candidates.join("、")} 无损往返，无法确定真实编码；当前按 ${verdict.encoding} 显示，` +
+      `非 ASCII 内容的写入将被拒绝。请在 ${CONFIG_FILENAME} 中为该路径声明 "encoding"。`,
+    );
+  }
+
   let note: string | null = null;
   // Emit a separate diagnostic for bytes whose writes will be rejected by Gate 3.
   if (verdict.kind === "unknown") {
@@ -239,6 +246,23 @@ export async function resolveWritePlan(
         `拒绝写入 ${absFilePath}：字节判定为 UNKNOWN（非合法 UTF-8，且无法通过候选编码 ` +
         `${(rule.autoCandidates || []).join("/")} 无损回环）。请确认文件编码后在 ` +
         `"${CONFIG_FILENAME}" 中添加 {"pattern":"<glob>","encoding":"<编码>","force":true}。`,
+      warnings,
+      transcoding: false,
+    };
+  }
+
+  // Bytes that round-trip under more than one encoding family cannot be told apart; new non-ASCII
+  // content would be encoded in a possibly wrong codec and silently mix encodings inside the file.
+  if (verdict.crossFamilyAmbiguous && rule.adaptive && /[^\x00-\x7f]/.test(content)) {
+    return {
+      encoding: null,
+      rule,
+      kind: "unknown",
+      verdict,
+      addBom: "",
+      reject:
+        `拒写 ${absFilePath}：字节同时可按多个编码家族无损往返（${verdict.candidates.join("、")}），无法确定真实编码；` +
+        `写入含非 ASCII 的内容可能造成混合编码。纯 ASCII 内容可以安全写入；其他内容请在 ${CONFIG_FILENAME} 中为该路径声明 "encoding"。`,
       warnings,
       transcoding: false,
     };

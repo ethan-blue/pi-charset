@@ -22,6 +22,7 @@ import { makeTranscodingShellOperations, _resetOsEncodingCache } from "./shell";
 import { systemNoteFor } from "./sysnote";
 import { clearEncodingNotes, drainEncodingNotes, drainShellNotes, pushEncodingNote, notesToSuffix } from "./notify";
 import { runCharsetInit, runCharsetScan, PRESET_TEMPLATES } from "./scaffold";
+import { journalEntries, undoWrite, UNDO_USAGE } from "./journal";
 import { PLUGIN_VERSION } from "./version";
 
 // Pi 0.84 has the Bash API but does not export a separate PowerShell tool.
@@ -87,8 +88,12 @@ export default function (pi: ExtensionAPI) {
         ? `配置: ${cfgFile}`
         : `配置: 零配置自适应模式（未放置 ${CONFIG_FILENAME}，按文件字节与同目录上下文自动读写）`,
       "接管: read / write / edit（精确匹配与共享预览）/ grep（多编码搜索）",
-      `命令: /charset-status | /charset-scan [--damaged] | /charset-init [--dry-run] [${PRESET_TEMPLATES.join("|")}]`,
+      `命令: /charset-status | /charset-undo [list|<序号>|<路径>] | /charset-scan [--damaged] | /charset-init [--dry-run] [${PRESET_TEMPLATES.join("|")}]`,
     ];
+    const journal = journalEntries();
+    if (journal.length) {
+      lines.push(`可撤销写入（本会话）: ${journal.length} 条，最近 ${journal.slice(0, 3).map((e) => `#${e.id} ${e.op} ${path.relative(cwd, e.absPath) || e.absPath}`).join("；")}`);
+    }
     if (found?.warnings?.length) lines.push(`配置警告: ${found.warnings.join("；")}`);
     lines.push("说明: 若其它扩展注册了同名文件工具，以 Pi 的扩展加载顺序为准（后注册者生效）。");
     const text = lines.join("\n");
@@ -106,6 +111,32 @@ export default function (pi: ExtensionAPI) {
       const res = await runCharsetInit(cwd, args);
       if (res.wroteFile) resetAllCaches();
       ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
+    },
+  });
+
+  pi.registerCommand("charset-undo", {
+    description: "撤销本会话中本扩展最近一次 write/edit（恢复写入前字节；文件其后有改动则拒绝）",
+    handler: async (args: string, ctx: any) => {
+      const target = args.trim();
+      if (target === "list") {
+        const journal = journalEntries();
+        const text = journal.length
+          ? journal.map((e) => `#${e.id}  ${new Date(e.time).toLocaleTimeString()}  ${e.op.padEnd(5)}  ${path.relative(cwd, e.absPath) || e.absPath}  (${e.before ? e.before.length + "B" : "新建"} → ${e.after.length}B)`).join("\n")
+          : "本会话还没有可撤销的写入。";
+        ctx.ui?.notify?.(text, "info");
+        return;
+      }
+      if (/^--?h(elp)?$/.test(target)) { ctx.ui?.notify?.(UNDO_USAGE, "info"); return; }
+      const byId = /^#?(\d+)$/.exec(target);
+      const resolved = byId ? journalEntries().find((e) => e.id === Number(byId[1])) : undefined;
+      if (byId && !resolved) { ctx.ui?.notify?.(`没有序号为 ${byId[1]} 的写入记录。\n${UNDO_USAGE}`, "warning"); return; }
+      const result = await undoWrite(byId ? resolved!.absPath : target || undefined, cwd, scope);
+      if (result.ok) {
+        const e = result.entry;
+        ctx.ui?.notify?.(`已撤销 #${e.id}（${e.op}）：${result.action === "removed" ? "已删除本扩展新建的文件" : `已恢复写入前的 ${e.before!.length} 字节`} ${path.relative(cwd, e.absPath) || e.absPath}`, "info");
+      } else {
+        ctx.ui?.notify?.(`${result.reason}\n${UNDO_USAGE}`, "warning");
+      }
     },
   });
 

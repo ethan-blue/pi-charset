@@ -19,6 +19,8 @@ The audit found one pattern behind most of the waste: **the classifier always co
 
 That pattern also hid two real bugs. Classifying the same bytes a second time "under the inferred rule" turned an `unknown` verdict into `config/undecidable`, so the UNKNOWN notice never fired in zero-config mode and `write` was allowed to overwrite undecodable bytes as UTF-8. The fix was to reuse the first verdict instead of recomputing under a preference — the bug disappeared with the waste.
 
+A third finding mattered more than any cost: **a byte-exact round-trip does not identify an encoding family.** Most Big5, Shift_JIS and EUC-KR text also decodes and re-encodes losslessly as GBK, as different characters, so the fixed candidate order read those files as GBK mojibake and would have written new text into them as GBK — a mixed-encoding file with every gate silent. The fix decides the family from the decoded text (common and frequent Han characters, kana plus common kanji, frequent Hangul) and refuses non-ASCII writes when the evidence is thin. It is a heuristic, and the design now says so instead of presenting a fixed order as determinism.
+
 Two more costs had never been measured: the sibling scan ran on every read of an ASCII file and every new-file write (90 ms each time in a legacy directory), and a pure-ASCII hit line in `grep` triggered classification and a file read although ASCII is identical in every supported encoding.
 
 | Change | Effect (Windows 11, Node 24.18.0) |
@@ -41,7 +43,11 @@ Ranked by expected value, not by ease.
 9. **One invalidation model.** Four caches (classifier, config directory, sibling inference, grep line source) use three different evidences: mtime and size, a config generation counter, and a stat signature. A single "evidence" abstraction with one test suite would make staleness reasoning uniform.
 10. **Property tests for the classifier and the stream transcoder.** The edit planner has them; the classifier deserves random valid GBK, Big5 and UTF-8 streams checked against an independent decode, and the chunk splitter deserves random split points.
 
-## 4. What I would not change
+## 4. Borrowing from Aider
+
+Aider's reliability model, read from its source at `5dc9490`, is lean in the right way: an edit applies only when its search block matches exactly, every applied change is committed to git, and `/undo` undoes only commits Aider itself made in the session, after checking that the files are not dirty since, that they existed before, and that nothing was pushed. The extension now mirrors that contract without owning the user's git: a session journal records the bytes before every verified write, `/charset-undo` restores them only while the file is unchanged since (so newer work is never clobbered), and the optional `autoCommit` stages and commits only the file the extension wrote, exactly as Aider does with `git commit -- <files>`. What was not borrowed: committing by default (the host owns its own git workflow) and the lint-and-revert loop (out of scope for an encoding extension).
+
+## 5. What I would not change
 
 - **Raw byte splicing, more edit modes, multi-file transactions.** The plan's own stop condition — do not expand the abstraction layer once the measured goal is met — still holds, and the measurements still do not call for them.
 - **The exact-match contract.** The model evaluation showed the strict contract costs nothing on UTF-8 files (3–5% fewer tokens than the native fuzzy matcher) and saves 65% overall. Loosening it would give the savings back.

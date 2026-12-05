@@ -55,9 +55,11 @@ describe("classifyBuffer 样本分类", () => {
   });
 
   it("配置 sourceEncoding 决定多候选歧义时的首选编码", () => {
+    // Big5 bytes also round-trip as GB18030; the decoded sample, not the candidate order, picks Big5.
     const noCfg = classifyBuffer(buf("big5.txt"), null);
     const big5 = classifyBuffer(buf("big5.txt"), { sourceEncoding: "Big5" });
-    expect(noCfg.encoding).not.toBe("Big5");
+    expect(noCfg.encoding).toBe("Big5");
+    expect(noCfg.family).toBe("Big5");
     expect(big5.encoding).toBe("Big5");
     expect(big5.kind).toBe("cjk");
     expect(big5.hasFffd).toBe(false);

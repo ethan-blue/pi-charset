@@ -36,5 +36,8 @@ Follow these rules whenever working in a repository with non-UTF-8 files (`GBK`,
 - **Gate 3 (`UNKNOWN`, `BINARY`, or Lossy Re-Encoding)**:
   - Never set `"force": true` merely to silence a Gate 3 error.
   - Inspect the file via `node ../../tools/scan-encoding.mjs <path> --damaged` and confirm the intended encoding with the user.
+- **`AMBIGUOUS_ENCODING` (several encoding families round-trip the bytes)**:
+  - Keep replacements ASCII when possible; otherwise ask the user which encoding the file really is and add an `encoding` override for that path. Never guess a family on the user's behalf.
+- **Undo**: every verified `write`/`edit` is journaled for the session. If a change turns out wrong, `/charset-undo` restores the previous bytes (it refuses if the file changed since).
 - **Mixed Line Endings (`CRLF` + `LF`)**:
   - `read` succeeds, while `edit` and `write` refuse to normalize the whole file silently. Ask the user before normalizing line endings across the file.

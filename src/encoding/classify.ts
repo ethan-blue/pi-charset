@@ -7,10 +7,12 @@ import iconv from "iconv-lite";
 import { normalizePathKey } from "../path-key";
 import {
   AUTO_CJK_CANDIDATES,
+  decodeToUtf8,
   isSingleByteEncoding,
   isStatefulEncoding,
   normalizeEncoding,
 } from "./converter";
+import { COMMON_HAN, COMMON_HANGUL, JP_KANJI, TOP_HAN } from "./common-scripts";
 
 export type Kind =
   | "utf8"
@@ -32,6 +34,91 @@ export interface Verdict {
   exhaustive: boolean;
   bom: boolean;
   configReason?: "force" | "undecidable";
+  /** Encoding family chosen by the plausibility of the decoded sample when several families round-trip. */
+  family?: string | null;
+  /** True when the families could not be told apart; non-ASCII writes then need a declared encoding. */
+  crossFamilyAmbiguous?: boolean;
+}
+
+// Byte-exact round-trips do not separate CJK families: most Big5, Shift_JIS and EUC-KR text also decodes
+// and re-encodes losslessly as GBK, as different characters. The decoded sample decides which family is
+// real: genuine text is full of common characters, mojibake is not. Kana and Hangul settle Japanese and
+// Korean. A thin margin marks the bytes ambiguous instead of guessing.
+const FAMILY_REPRESENTATIVES: ReadonlyArray<readonly [string, string]> = [
+  ["GB", "GB18030"], ["Big5", "Big5"], ["Shift_JIS", "Shift_JIS"], ["EUC-KR", "EUC-KR"], ["EUC-JP", "EUC-JP"],
+];
+const FAMILY_OF: Readonly<Record<string, string>> = {
+  GB18030: "GB", GBK: "GB", GB2312: "GB", CP936: "GB", "WINDOWS-936": "GB", CSGBK: "GB",
+  BIG5: "Big5", "BIG5-HKSCS": "Big5", "SHIFT_JIS": "Shift_JIS", "SJIS": "Shift_JIS", "MS932": "Shift_JIS", "CP932": "Shift_JIS", WINDOWS_31J: "Shift_JIS",
+  "EUC-KR": "EUC-KR", "EUC-JP": "EUC-JP",
+};
+const SCRIPT_SAMPLE_BYTES = 8192;
+const CONFIDENT_SCORE = 0.25;
+const CONFIDENT_MARGIN = 0.15;
+
+export const familyOf = (encoding: string): string => FAMILY_OF[encoding.toUpperCase()] ?? encoding;
+
+function scriptProfile(text: string) {
+  let han = 0, common = 0, top = 0, jpKanji = 0, kana = 0, hangul = 0, commonHangul = 0, fffd = 0, other = 0;
+  for (const ch of text) {
+    const c = ch.codePointAt(0)!;
+    if (c < 0x80) continue;
+    if (c >= 0x3040 && c <= 0x30ff) kana++;
+    else if (c >= 0xac00 && c <= 0xd7a3) {
+      hangul++;
+      if (COMMON_HANGUL.has(ch)) commonHangul++;
+    } else if ((c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) || (c >= 0x20000 && c <= 0x3134f)) {
+      han++;
+      if (COMMON_HAN.has(ch)) common++;
+      if (TOP_HAN.has(ch)) top++;
+      if (JP_KANJI.has(ch)) jpKanji++;
+    } else if (c === 0xfffd) fffd++;
+    else other++;
+  }
+  return { han, common, top, jpKanji, kana, hangul, commonHangul, fffd, other };
+}
+
+/** Score every candidate family by decoding a sample of the first non-ASCII bytes under each. */
+export function decideFamily(sample: Buffer, families: ReadonlySet<string>): { family: string | null; confident: boolean } {
+  let start = 0;
+  while (start < sample.length && sample[start] < 0x80) start++;
+  const slice = sample.subarray(start, Math.min(sample.length, start + SCRIPT_SAMPLE_BYTES));
+  const scores: [string, number][] = [];
+  for (const [family, enc] of FAMILY_REPRESENTATIVES) {
+    if (!families.has(family)) continue;
+    let text: string;
+    try { text = decodeToUtf8(slice, enc); } catch { continue; }
+    const p = scriptProfile(text);
+    const nonAscii = p.han + p.kana + p.hangul + p.fffd + p.other;
+    if (!nonAscii) { scores.push([family, 0]); continue; }
+    const kana = p.kana / nonAscii, hangul = p.hangul / nonAscii;
+    // Common hanzi are strong evidence, but GBK hanzi rows overlap the Hangul rows of EUC-KR, so script
+    // bonuses only count when the decoded script itself looks real: kana capped below a strong hanzi score,
+    // Hangul gated by its own frequency skew.
+    // Frequency carries twice the weight of commonness: GBK text read as Big5 still looks "common".
+    let score = p.common / Math.max(1, p.han) + (2 * p.top) / Math.max(1, p.han) - (2 * p.fffd) / nonAscii;
+    // Script bonuses need enough evidence: a handful of noise syllables can hit the common set by chance.
+    if ((family === "Shift_JIS" || family === "EUC-JP") && p.kana >= 4) {
+      // Kana rows are shared with GB2312, so the kanji decide: real Japanese kanji are common words.
+      score += Math.min(kana, 0.5) + p.jpKanji / Math.max(1, p.han);
+    }
+    if (family === "EUC-KR" && p.hangul >= 3) {
+      const pure = p.commonHangul / p.hangul;
+      score += hangul * ((p.hangul >= 8 && pure >= 0.2) || pure >= 0.5 ? 1.5 : 0.2);
+    }
+    scores.push([family, score]);
+  }
+  scores.sort((a, b) => b[1] - a[1]);
+  const [best, bestScore] = scores[0] ?? [null, 0];
+  const second = scores[1]?.[1] ?? 0;
+  return { family: best, confident: scores.length > 1 && bestScore >= CONFIDENT_SCORE && bestScore - second >= CONFIDENT_MARGIN };
+}
+
+/** Reorder candidates so the chosen family comes first; stable, so narrowest-first order holds inside it. */
+export function preferFamily<T extends string>(order: readonly T[], family: string | null): T[] {
+  if (!family) return [...order];
+  return order.map((c, i) => ({ c, i, rank: familyOf(c) === family ? 0 : 1 }))
+    .sort((a, b) => a.rank - b.rank || a.i - b.i).map((x) => x.c);
 }
 
 export interface ClassifyConfig {
@@ -210,9 +297,18 @@ function classifyUncached(B: Buffer, cfg: ClassifyConfig | null, opts: ClassifyO
     if (isSingleByteEncoding(pref) || isStatefulEncoding(pref)) return configVerdict(B, pref, "undecidable");
   }
   const preferred = opts.candidateOrder?.filter((c) => cands.includes(c)) ?? [];
-  const order = pref && cands.includes(pref)
+  let order: string[] = pref && cands.includes(pref)
     ? [pref, ...cands.filter((c) => c !== pref)]
     : preferred.length ? [...preferred, ...cands.filter((c) => !preferred.includes(c))] : cands;
+  // Without a declared preference, let the decoded sample choose the family before the round-trip loop.
+  let family: string | null = null;
+  let crossFamilyAmbiguous = false;
+  if (!(pref && cands.includes(pref)) && new Set(cands.map(familyOf)).size > 1) {
+    const decision = decideFamily(B, new Set(cands.map(familyOf)));
+    family = decision.family;
+    if (decision.confident) order = preferFamily(order, family);
+    else crossFamilyAmbiguous = true;
+  }
   const pass: string[] = [];
   let exhaustive = true;
   for (let i = 0; i < order.length; i++) {
@@ -243,6 +339,8 @@ function classifyUncached(B: Buffer, cfg: ClassifyConfig | null, opts: ClassifyO
     candidates: pass,
     exhaustive,
     bom: false,
+    family,
+    crossFamilyAmbiguous,
   };
 }
 

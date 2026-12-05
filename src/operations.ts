@@ -24,7 +24,7 @@ import {
   normalizeEncoding,
   unmappableChars,
 } from "./encoding/converter";
-import { classifyBuffer, containsNul, describeVerdict, invalidateClassifyCache } from "./encoding/classify";
+import { classifyBuffer, containsNul, describeVerdict, invalidateClassifyCache, type Verdict } from "./encoding/classify";
 import {
   detectLineEndingKind,
   restoreLineEndings,
@@ -34,6 +34,7 @@ import iconv from "iconv-lite";
 import { planEdits, type EditReplacement, type PlannedText } from "./edit/plan";
 import { EditError } from "./edit/diagnostics";
 import { pushEncodingNote } from "./notify";
+import { autoCommit, recordWrite } from "./journal";
 import {
   detectSupportedImageMimeType,
   detectSupportedImageMimeTypeFromFile,
@@ -60,6 +61,11 @@ const defaultReadScope = createReadScope();
 
 function recordBaseline(scope: ReadScope, key: string, hash: string): void {
   scope.baselines.set(key, hash);
+}
+
+/** Record the session's observed version for bytes that are known to be on disk (used by undo). */
+export async function rememberObserved(absPath: string, bytes: Buffer, scope: ReadScope): Promise<void> {
+  recordBaseline(scope, await baselineKey(absPath), sha1(bytes));
 }
 
 export function clearReadBaselines(scope = defaultReadScope): void {
@@ -349,6 +355,8 @@ async function writeEncodedLocked(
         `${g1.note ? `（${g1.note}）` : ""}`,
     );
   }
+  recordWrite(absPath, prevRaw, bytes, "write");
+  void autoCommit(absPath, plan.rule, "write", (note) => pushEncodingNote(absPath, note));
   if (verify && plan.rule) {
     const problem = await verifyWritten(absPath, bytes, text, g1.encoding, plan.rule, bomLen);
     if (problem) {
@@ -528,6 +536,7 @@ export interface FileSnapshot {
   readonly generation: number;
   readonly rule: ResolvedConfig;
   readonly identity: FileIdentity;
+  readonly verdict: Verdict;
 }
 
 function assertEditableFile(st: Stats, absPath: string): void {
@@ -600,7 +609,7 @@ export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<F
     throw new EditError("UNSUPPORTED_FILE", `Read encoding ${plan.encoding} conflicts with source encoding ${encoding}: ${absPath}`);
   }
   if (generation !== configGeneration()) throw new EditError("STALE_PLAN", "Encoding configuration changed during snapshot.");
-  return { absPath: resolved, key, raw, text, encoding, bomLength, version, generation, rule: plan.rule, identity };
+  return { absPath: resolved, key, raw, text, encoding, bomLength, version, generation, rule: plan.rule, verdict: plan.verdict, identity };
 }
 
 export async function prepareEdit(absPath: string, edits: readonly EditReplacement[], scope: ReadScope) {
@@ -611,6 +620,12 @@ export async function prepareEdit(absPath: string, edits: readonly EditReplaceme
 export function prepareEditOutput(snapshot: FileSnapshot, plan: PlannedText) {
   if (plan.before !== snapshot.text) throw new EditError("STALE_PLAN", "The text plan was built from a different snapshot.");
   if (!plan.changed) return { snapshot, plan, bytes: snapshot.raw };
+  // ASCII replacements are identical in every encoding family, so they stay safe on undecidable bytes;
+  // anything else could be encoded in the wrong codec and mix encodings inside the file.
+  if (snapshot.rule.adaptive && snapshot.verdict.crossFamilyAmbiguous && plan.ranges.some((r) => /[^\x00-\x7f]/.test(r.text))) {
+    throw new EditError("AMBIGUOUS_ENCODING",
+      `The bytes round-trip as ${snapshot.verdict.candidates.join(", ")} and the real encoding is undecidable; non-ASCII replacements could mix encodings. Declare "encoding" in ${CONFIG_FILENAME} for this path or keep the replacement ASCII.`);
+  }
   const body = encodeExact(plan.after, snapshot.encoding);
   if (decodeExact(body, snapshot.encoding) !== plan.after) {
     const bad = unmappableChars(plan.after, snapshot.encoding);
@@ -695,5 +710,7 @@ export async function commitPlanLocked(
   if (!written?.equals(bytes)) {
     throw new EditError("VERIFY_FAILED", "Replacement already ran, but read-back differs or failed. Disk was not rolled back; re-read.", "unknown");
   }
+  recordWrite(abs, s.raw, bytes, "edit");
+  void autoCommit(abs, s.rule, "edit", (note) => pushEncodingNote(abs, note));
   afterWrite(abs, bytes, scope, s.key, epoch);
 }

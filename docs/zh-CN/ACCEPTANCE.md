@@ -54,6 +54,10 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | A-33 | 零配置下无法判定的字节保持 `unknown`：`read` 给出 UNKNOWN 提示，`edit` 与 `write` 均拒绝 | PASS | `test/zero-config.test.ts` |
 | A-34 | 兄弟推断与穷尽候选列表得到相同的编码与行尾，按目录缓存，兄弟文件变化后重算 | PASS | `test/zero-config.test.ts` |
 | A-35 | 纯 ASCII 命中行无需读取文件即可显示，编码无法判定的文本亦然；绝不暴露二进制文件 | PASS | `test/grep.test.ts` |
+| A-36 | 按解码后的文本区分 CJK 家族：零配置下 Big5、GBK、Shift_JIS、EUC-JP、EUC-KR 文件各按自身编码读取，包括短注释与混有其他文字的文件 | PASS | `test/family.test.ts`、`test/classify.test.ts` |
+| A-37 | 没有文字证据的字节标记 `crossFamilyAmbiguous`：读取时警告，非 ASCII 的 `write`/`edit` 以 `AMBIGUOUS_ENCODING` 拒绝，ASCII 替换允许，声明的 `encoding` 优先 | PASS | `test/family.test.ts` |
+| A-38 | 每次通过验证的写入都记入日志并可用 `/charset-undo` 撤销：恢复写入前的精确字节，删除新建文件，文件其后有变化或被删除时拒绝，并同步已读版本 | PASS | `test/undo.test.ts`，命令注册见 `test/host-integration.test.ts` |
+| A-39 | 启用 `autoCommit` 时只把写入的文件提交到 git，其他已暂存改动保持暂存；提交失败只产生提示，不影响写入 | PASS | `test/undo.test.ts` |
 
 ## 2. 测试套件分布
 
@@ -85,5 +89,7 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | `test/perf/grep-mismatched-pass.test.ts`、`test/perf/search-tree.test.ts` | 错误编码趟正则命中拒绝并保持 GBK 上下文与行号、子进程收尾、按需计时探针 |
 | `test/perf/grep-hits.test.ts` | 逐命中文件访问：多 GBK 文件分散命中、ASCII 行标识符搜索与大文件深处单命中，冷热分类器；`CHARSET_HITS_TIMINGS` 按需计时
 | `test/perf/read-zero-config.test.ts` | 零配置读取路径：传统编码文件、传统编码兄弟中的 ASCII 文件、目录缓存、读取加编辑；`CHARSET_READ_TIMINGS` 按需计时 |
+| `test/family.test.ts` | 五个 CJK 家族的跨家族消歧、歧义拒绝与 ASCII 放行、声明覆盖、兄弟推断按家族、Big5 编辑往返 |
+| `test/undo.test.ts` | 会话撤销日志：写入与编辑后恢复、删除新建文件、拒绝条件、已读版本同步、路径限定自动提交及其失败提示 |
 | `test/perf/edit-engine.bench.test.ts`、`test/perf/edit-engine-phases.bench.test.ts` | 按需启用的 36 场景编辑基准与分阶段计时（`CHARSET_BENCH_OUT`、`CHARSET_PHASES_OUT`）；原始样本在 `test/perf/results/` |
 | `test/eval/` | 原生与 pi-charset 成对模型任务对照的脚本、冻结任务集、语料来源与原始记录；用 Node 运行，不属于 vitest |

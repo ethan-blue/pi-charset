@@ -86,11 +86,11 @@ describe("宿主与插件版本核对", () => {
 });
 
 describe("扩展注册与工具调用", () => {
-  it("注册 read/write/edit/grep 四工具与 /charset-status、/charset-init、/charset-scan 命令", () => {
+  it("注册 read/write/edit/grep 四工具与 /charset-status、/charset-undo、/charset-init、/charset-scan 命令", () => {
     const { piStub, tools, commands } = makeFakePi();
     register(piStub as never);
     expect([...tools.keys()].sort()).toEqual(["edit", "grep", "read", "write"]);
-    expect([...commands.keys()].sort()).toEqual(["charset-init", "charset-scan", "charset-status"]);
+    expect([...commands.keys()].sort()).toEqual(["charset-init", "charset-scan", "charset-status", "charset-undo"]);
   });
 
   it("/charset-init 支持预设模板与自动扫描脚手架，并拒绝无 --force 覆盖", async () => {

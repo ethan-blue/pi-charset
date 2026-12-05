@@ -59,6 +59,7 @@ When no `.pi-charset.json` is present up the directory tree, `pi-charset` operat
 | `newFileLineEnding` | `undefined` | Line-ending style for newly created files (`"CRLF"` or `"LF"`). Does not alter existing files. |
 | `transcodeBash` | `false` | Shell output transcoding: `false` (disabled), `true` / `"auto"`, or an explicit encoding name (e.g., `"GBK"`). Requires restarting Pi when changed. |
 | `bashFileDump` | `true` | When `transcodeBash` is enabled, single-file dump commands (`type`, `cat`, `head`, `tail`, `Get-Content`) use the file's own read encoding. |
+| `autoCommit` | `false` | Opt-in: after a verified `write` or `edit`, `git add` and `git commit` only that file (Aider-style). Needs the file inside a git work tree; failures become notes, never write failures. |
 | `overrides` | `[]` | Path-based glob override rules. |
 
 ### Choosing an Unmappable-Character Policy

@@ -54,6 +54,10 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | A-33 | In zero-config mode, undecodable bytes stay `unknown`: `read` reports the UNKNOWN notice and both `edit` and `write` refuse | PASS | `test/zero-config.test.ts` |
 | A-34 | Sibling inference gives the same encoding and line ending as the exhaustive candidate list, is cached per directory, and is recomputed when a sibling changes | PASS | `test/zero-config.test.ts` |
 | A-35 | Show a pure-ASCII hit line without reading the file, also in undecodable text; never surface binary files | PASS | `test/grep.test.ts` |
+| A-36 | Tell CJK families apart by the decoded text: Big5, GBK, Shift_JIS, EUC-JP and EUC-KR files are read in their own encoding in zero-config mode, including short comments and files with mixed scripts | PASS | `test/family.test.ts`, `test/classify.test.ts` |
+| A-37 | Mark bytes with no script evidence `crossFamilyAmbiguous`: warn on read, refuse non-ASCII `write`/`edit` with `AMBIGUOUS_ENCODING`, allow ASCII replacements, honour a declared `encoding` | PASS | `test/family.test.ts` |
+| A-38 | Journal every verified write and undo it with `/charset-undo`, restoring the exact prior bytes, removing created files, refusing when the file changed or disappeared, and keeping the observed version in step | PASS | `test/undo.test.ts`, command registration in `test/host-integration.test.ts` |
+| A-39 | With `autoCommit`, commit only the written file to git and leave other staged work staged; a failed commit becomes a note, never a write failure | PASS | `test/undo.test.ts` |
 
 ## 2. Test Suite Breakdown
 
@@ -85,5 +89,7 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | `test/perf/grep-mismatched-pass.test.ts`, `test/perf/search-tree.test.ts` | Wrong-pass regex rejection with GBK context and line numbers, child-process teardown, opt-in timing probes |
 | `test/perf/grep-hits.test.ts` | Per-hit file access: hits across many GBK files, ASCII-line identifier search and one deep hit in a large file, warm and cold classifier; opt-in timings with `CHARSET_HITS_TIMINGS`
 | `test/perf/read-zero-config.test.ts` | Zero-config read path: legacy file, ASCII file among legacy siblings, directory cache, read-plus-edit; opt-in timings with `CHARSET_READ_TIMINGS` |
+| `test/family.test.ts` | Cross-family disambiguation for all five CJK families, ambiguity refusal and ASCII allowance, declared override, sibling inference by family, Big5 edit round trip |
+| `test/undo.test.ts` | Session undo journal: restore after write and edit, remove created files, refusal guards, observed-version update, path-limited auto-commit and its failure notice |
 | `test/perf/edit-engine.bench.test.ts`, `test/perf/edit-engine-phases.bench.test.ts` | Opt-in 36-scenario edit benchmark and per-stage timings (`CHARSET_BENCH_OUT`, `CHARSET_PHASES_OUT`); raw samples under `test/perf/results/` |
 | `test/eval/` | Paired model-task harness, frozen task set, corpus provenance and raw records for the native versus pi-charset comparison; run with Node, not vitest |

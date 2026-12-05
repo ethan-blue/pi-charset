@@ -19,6 +19,7 @@
 | `NOT_FOUND`、`AMBIGUOUS_MATCH`、`OVERLAPPING_EDITS`、`INVALID_INPUT` | 重读，拿唯一的原文或拆成不交叠的替换范围。 |
 | `STALE_READ`、`STALE_PLAN` | 查看内容或配置变更后重新发起编辑。 |
 | `UNENCODABLE`、`UNSUPPORTED_FILE` | 检查编码或调整替换内容。如果编辑结果会被判为二进制，写入前即拒绝。显式转码用 `write`。 |
+| `AMBIGUOUS_ENCODING` | 字节可按多个编码家族无损往返，无法确定真实编码。纯 ASCII 替换允许；其他内容需在 `.pi-charset.json` 中声明 `encoding`。未写入任何内容。 |
 | `CANCELLED` | 尚未开始替换。 |
 | `TEMP_WRITE_FAILED` | 临时文件准备失败，未尝试替换目标。检查磁盘空间和写权限。 |
 | `VERIFY_FAILED`、`COMMIT_UNKNOWN` | 重新读取磁盘，不要盲目重试或回滚。 |
