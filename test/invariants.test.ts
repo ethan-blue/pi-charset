@@ -1,7 +1,7 @@
 // Formal invariant proofs and property-based regression suite covering every historical bug and core contract.
 import { describe, expect, it } from "vitest";
 import { isUtf8 } from "node:buffer";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import iconv from "iconv-lite";
@@ -16,6 +16,12 @@ import { resolveReadPlan, resolveWritePlan } from "../src/resolve";
 import { planEdits } from "../src/edit/plan";
 import { buildWindowedEditDiff } from "../src/edit/tool";
 import { searchFiles } from "../src/grep";
+import { detectShellEncodingHazard } from "../src/shell-guard";
+import { buildFileOutline } from "../src/read-view";
+import { formatUpdatedHashlines, indexLines, lineHash, planHashlineEdits, type HashlineOp } from "../src/edit/hashline";
+import { clearJournal, undoWrite } from "../src/journal";
+import { createReadScope, makeWriteOperations } from "../src/operations";
+import { executeApplyPatch } from "../src/edit/apply-patch";
 
 function makePrng(seed = 0x5eed1234) {
   let s = seed >>> 0;
@@ -517,6 +523,181 @@ describe("I9-I11: line endings, untouched byte preservation, and grep aliasing /
       expect(res?.text).not.toContain("..notes.c:2:");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("I12-I16: Property tests for every newly fixed bug (stream ASCII/UTF-16/binary, shellGuard evasions, batch undo, outline fuzz, chained Hashline)", () => {
+  it("I12: stream-transcode never corrupts late GBK/UTF-16 after arbitrary ASCII prefixes (including single-chunk >sampleBytes) and never transcodes binary", () => {
+    const rnd = makePrng(0x1212ab);
+    for (let trial = 0; trial < 80; trial++) {
+      const asciiLen = rnd() % 400; // spans 0..400B, regularly exceeding sampleBytes=32..64
+      const asciiPrefix = "A".repeat(asciiLen);
+      const sampleBytes = 32 + (rnd() % 48);
+
+      // 1. ASCII prefix + GBK payload in BOTH single-chunk and random multi-chunk splits
+      const gbkTail = `错误行_${trial}：未声明标识符与状态机溢出\r\n`;
+      const fullGbk = Buffer.concat([Buffer.from(asciiPrefix, "ascii"), iconv.encode(gbkTail, "GBK")]);
+      const trSingle = createOutputTranscoder({ candidates: ["GB18030", "GBK"], priorityEncoding: "GBK", fallbackEncoding: "GBK", sampleBytes });
+      const outSingle = Buffer.concat([trSingle.push(fullGbk), trSingle.finish()]).toString("utf8");
+      expect(outSingle, `trial ${trial} single-chunk`).toBe(asciiPrefix + gbkTail);
+
+      const trSplit = createOutputTranscoder({ candidates: ["GB18030", "GBK"], priorityEncoding: "GBK", fallbackEncoding: "GBK", sampleBytes });
+      const pieces: Buffer[] = [];
+      for (let pos = 0; pos < fullGbk.length; ) {
+        const step = 1 + (rnd() % 53);
+        pieces.push(trSplit.push(fullGbk.subarray(pos, pos + step)));
+        pos += step;
+      }
+      pieces.push(trSplit.finish());
+      expect(Buffer.concat(pieces).toString("utf8"), `trial ${trial} multi-chunk`).toBe(asciiPrefix + gbkTail);
+
+      // 2. Binary prefix with NUL followed by GBK-looking bytes must NEVER be transcoded
+      const bin = Buffer.concat([
+        Buffer.from(asciiPrefix.slice(0, 40), "ascii"),
+        Buffer.from([0x00, 0x01]),
+        iconv.encode("看起来像中文的二进制段", "GBK"),
+      ]);
+      const trBin = createOutputTranscoder({ candidates: ["GB18030", "GBK"], priorityEncoding: "GBK", fallbackEncoding: "GBK", sampleBytes });
+      const binOut = Buffer.concat([trBin.push(bin), trBin.finish()]);
+      expect(binOut.equals(bin), `trial ${trial} binary`).toBe(true);
+      expect(trBin.stats().mode).toBe("binary-passthrough");
+    }
+
+    // 3. UTF-16LE and UTF-16BE BOM streams decode as UTF-16 under random splits (never GB18030)
+    for (const [enc, bom] of [["utf16le", Buffer.from([0xff, 0xfe])], ["utf16be", Buffer.from([0xfe, 0xff])]] as const) {
+      const msg = "构建日志：UTF-16 输出验证正常\r\n";
+      const raw = Buffer.concat([bom, iconv.encode(msg, enc)]);
+      const tr = createOutputTranscoder({ candidates: ["GB18030", "GBK"], priorityEncoding: "GBK", fallbackEncoding: "GB18030", sampleBytes: 16 });
+      const out = Buffer.concat([tr.push(raw.subarray(0, 5)), tr.push(raw.subarray(5)), tr.finish()]).toString("utf8");
+      expect(out).toBe(msg);
+      expect(tr.stats().encoding).toBe(enc.toUpperCase().replace("UTF16", "UTF-16"));
+    }
+  });
+
+  it("I13: shellGuard catches all inline/heredoc/no-space/tee/quoted-semicolon bypass permutations with zero false positives on safe commands", () => {
+    const evasions = [
+      `python3 -c"open('src/a.c','w').write('x')"`,
+      `python -c 'import pathlib; pathlib.Path("src/a.c").write_text("x")'`,
+      "python3 << 'EOF'\nwith open('src/a.c', 'w') as f:\n    f.write('corrupt')\nEOF",
+      `node -e"require('fs').writeFileSync('src/a.c','x')"`,
+      "node << EOF\nrequire('fs').writeFileSync('src/a.c', 'corrupt')\nEOF",
+      `echo "int a = 1; int b = 2;" > src/a.c`,
+      `echo "int a = 1;" | tee src/a.c`,
+      `cat foo.txt | tee -a src/a.c`,
+      `bash -c "sed -i 's/1/2/' src/a.c"`,
+      `powershell -Command "Set-Content src/a.c 'hi'"`,
+      `iconv -f gbk -t utf-8 src/a.c > src/b.c`,
+    ];
+    for (const cmd of evasions) {
+      expect(detectShellEncodingHazard(cmd), cmd).not.toBeNull();
+    }
+
+    const safe = [
+      "npm run verify",
+      "npx vitest run test/undo.test.ts > run.log 2>&1",
+      "git diff > patch.diff",
+      `python -c "import sys; print(sys.version)"`,
+      `node -e "console.log(1 + 2)"`,
+      "echo done > /dev/null",
+      "echo done | tee build.log",
+      "python scripts/check.py --strict",
+    ];
+    for (const cmd of safe) {
+      expect(detectShellEncodingHazard(cmd), cmd).toBeNull();
+    }
+  });
+
+  it("I14: random sequences of single edits and multi-file apply_patch batches unwind newest-first to exact initial bytes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "inv-undo-"));
+    try {
+      clearConfigCache();
+      clearJournal();
+      const scope = createReadScope();
+      const w = makeWriteOperations(undefined, scope);
+      const files = ["a.c", "b.c", "c.c"].map((n) => join(dir, n));
+      const orig = files.map((_, i) => iconv.encode(`int v${i} = 0; // 初始\r\n`, "GBK"));
+      files.forEach((f, i) => writeFileSync(f, orig[i]));
+      writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+
+      // 1. Two sequential writes to a.c -> undoWrite("a.c") unwinds v2 -> v1 -> v0 newest-first
+      await w.writeFile(files[0], "int v0 = 1; // 一次\r\n");
+      await w.writeFile(files[0], "int v0 = 2; // 二次\r\n");
+
+      // 2. Multi-file apply_patch touching b.c and c.c
+      const patch = [
+        "*** Begin Patch",
+        "*** Update File: b.c",
+        "@@",
+        "-int v1 = 0; // 初始",
+        "+int v1 = 10; // 批改",
+        "*** Update File: c.c",
+        "@@",
+        "-int v2 = 0; // 初始",
+        "+int v2 = 20; // 批改",
+        "*** End Patch",
+      ].join("\n");
+      await executeApplyPatch(dir, patch, scope);
+
+      // Unwind entire batch in ONE undoWrite(undefined), then unwind a.c twice by path!
+      expect((await undoWrite(undefined, dir, scope)).ok).toBe(true);
+      expect(readFileSync(files[1]).equals(orig[1])).toBe(true);
+      expect(readFileSync(files[2]).equals(orig[2])).toBe(true);
+
+      expect((await undoWrite(files[0], dir, scope)).ok).toBe(true);
+      expect(readFileSync(files[0]).equals(iconv.encode("int v0 = 1; // 一次\r\n", "GBK"))).toBe(true);
+      expect((await undoWrite(files[0], dir, scope)).ok).toBe(true);
+      expect(readFileSync(files[0]).equals(orig[0])).toBe(true);
+    } finally {
+      clearJournal();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("I15: read(outline) rejects fake declarations inside every multi-line string/comment/macro form and recovers the real symbol immediately after", () => {
+    const cases: [string, string, string, string][] = [
+      ["a.ts", "const s = `\nexport function FAKE_TS() {}\n/* unclosed\n`;\nexport function REAL_TS() {}", "FAKE_TS", "REAL_TS"],
+      ["a.ts", "class C {\n  m() {\n    return ok ?\n      foo(a) : bar({ x: 1 });\n  }\n  realMethod(): number {\n    return 1;\n  }\n}", "foo(a)", "realMethod"],
+      ["a.go", "package main\nvar s = `\nfunc FAKE_GO() {}\n/* unclosed\n`\nfunc REAL_GO() {}", "FAKE_GO", "REAL_GO"],
+      ["a.rs", "const S: &str = r#\"\npub fn FAKE_RS() {}\n/* unclosed\n\"#;\npub fn REAL_RS() {}", "FAKE_RS", "REAL_RS"],
+      ["a.cpp", "const char* s = R\"DELIM(\nint FAKE_CPP() {\n/* unclosed\n)DELIM\";\nint REAL_CPP() { return 0; }", "FAKE_CPP", "REAL_CPP"],
+      ["a.c", "#define WRAP(x) \\\n  int FAKE_MACRO(int y) { \\\n    return y;\nint REAL_C() { return 0; }", "FAKE_MACRO", "REAL_C"],
+      ["A.cs", "public class S {\n  const string Q = @\"\n    public class FAKE_CS \"\"q\"\" {\n    /* unclosed\n  \";\n  public void REAL_CS() {}\n}", "FAKE_CS", "REAL_CS"],
+      ["a.py", "def holder():\n    '''\n    def FAKE_PY():\n        pass\n    '''\n\ndef REAL_PY():\n    pass", "FAKE_PY", "REAL_PY"],
+      ["a.md", "# REAL_TOP\n```bash\n# FAKE_MD\n```\n## REAL_MD", "FAKE_MD", "REAL_MD"],
+    ];
+    for (const [file, src, fake, real] of cases) {
+      const out = buildFileOutline(src, file).text;
+      expect(out, `${file} must hide ${fake}`).not.toContain(fake);
+      expect(out, `${file} must find ${real}`).toContain(real);
+    }
+  });
+
+  it("I16: 40 random chained Hashline edits using formatUpdatedHashlines succeed without re-reading across LF and CRLF", () => {
+    const rnd = makePrng(0x1616ef);
+    for (let trial = 0; trial < 40; trial++) {
+      const eol = trial % 2 === 0 ? "\n" : "\r\n";
+      const lines = Array.from({ length: 12 }, (_, i) => `row_${i}_${rnd() % 999}`);
+      const before = lines.join(eol) + eol;
+
+      // Step 1: mutate 2 disjoint lines (1 insert_after + 1 replace)
+      const ops1: HashlineOp[] = [
+        { op: "insert_after", anchor: `2:${lineHash(lines[1])}`, content: `insA_${trial}\ninsB_${trial}` },
+        { op: "replace", start: `8:${lineHash(lines[7])}`, content: `rep_${trial}` },
+      ];
+      const p1 = planHashlineEdits(before, ops1);
+      const upd = formatUpdatedHashlines(p1, 20, 4000);
+      expect(upd.lineDelta).toBe(2);
+
+      // Step 2: pick an emitted anchor directly from upd.lines (zero re-read!) and apply a 2nd Hashline edit!
+      const picked = upd.lines[upd.lines.length - 1];
+      const m = /^(\d+:[0-9a-f]{2})\|/.exec(picked);
+      expect(m, `trial ${trial}`).not.toBeNull();
+      const p2 = planHashlineEdits(p1.after, [{ op: "replace", start: m![1], content: `chained_${trial}` }]);
+      expect(p2.changed).toBe(true);
+      expect(p2.after).toContain(`chained_${trial}`);
+      // Verify exact line count after chained replacement
+      expect(indexLines(p2.after).length).toBe(lines.length + 2);
     }
   });
 });

@@ -595,8 +595,10 @@ function matchCLine(
 function isJsMethodTail(tail: string, isHeader: boolean): boolean {
   if (tail.startsWith("{")) return true;
   if (isHeader && tail.startsWith(";")) return true;
-  // TypeScript return type annotation before `{` (or `;` in `.d.ts`), excluding binary/logical calls like `&& fn({ ... })`.
-  if (tail.startsWith(":")) return tail.includes("{") || (isHeader && tail.includes(";"));
+  // TypeScript return type annotation before `{` (or `;` in `.d.ts`), excluding ternary calls like `foo(a) : bar({ ... })`.
+  if (tail.startsWith(":") && !/^:\s*[A-Za-z_$]\w*\s*\(/.test(tail)) {
+    return tail.includes("{") || (isHeader && tail.includes(";"));
+  }
   return false;
 }
 

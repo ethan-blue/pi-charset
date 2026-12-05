@@ -29,20 +29,21 @@ const RE_PERL_INPLACE = /(?:^|[|;&\n\s"'])perl(?:\.exe)?\s+(?:[^|;&\n]*\s)?-[a-z
 const RE_AWK_INPLACE = /(?:^|[|;&\n\s"'])g?awk(?:\.exe)?\s+[^|;&\n]*-i\s+inplace\b/;
 const RE_RUBY_INPLACE = /(?:^|[|;&\n\s"'])ruby(?:\.exe)?\s+(?:[^|;&\n]*\s)?-[a-zA-Z]*i(?:\S*)?(?:\s|$)/;
 
-// Inline python one-liner writing files or running chardet/encoding conversion.
-const RE_PYTHON_CMD = /(?:^|[|;&\n\s"'])(?:python3?|py)(?:\.exe)?(?:\s+-\d(?:\.\d+)?)?\s+[^|;&\n]*-c\s+/i;
+// Inline python one-liner (-c "..." / -c"...") or heredoc (python << EOF) writing files or running chardet/encoding conversion.
+const RE_PYTHON_CMD = /(?:^|[|;&\n\s"'])(?:python3?|py)(?:\.exe)?(?:\s+-\d(?:\.\d+)?)?\s+(?:[^|;&\n]*?-c(?:\s+|["'])|[^|;&\n]*<<-?\s*['"]?\w)/i;
 const RE_PYTHON_WRITE_OR_TRANSCODE = /\b(?:open\s*\([^)]*(?:mode\s*=\s*)?['"](?:[wax+]|r\+)|codecs\.open\s*\(|write_text\s*\(|write_bytes\s*\(|chardet\b|charset_normalizer\b|iconv\b)|\.write\s*\(/i;
 
-// Inline node/bun/deno one-liner writing files.
-const RE_NODE_CMD = /(?:^|[|;&\n\s"'])(?:node|bun|deno)(?:\.exe)?\s+[^|;&\n]*(?:-e|--eval)\s+/i;
+// Inline node/bun/deno one-liner (-e / --eval) or heredoc (node << EOF) writing files.
+const RE_NODE_CMD = /(?:^|[|;&\n\s"'])(?:node|bun|deno)(?:\.exe)?\s+(?:[^|;&\n]*?(?:-e|--eval)(?:\s+|["'])|[^|;&\n]*<<-?\s*['"]?\w)/i;
 const RE_NODE_WRITE = /\b(?:writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream|Bun\.write|Deno\.writeTextFile|Deno\.writeFile)\s*\(/;
 
 // PowerShell file-write cmdlets / .NET static write APIs.
 const RE_PS_WRITE = /(?:^|[|;&\n\s"'])(?:Set-Content|Add-Content|Out-File)\b|\[(?:System\.)?IO\.File\]::WriteAll(?:Text|Lines|Bytes)\b/i;
 
-// Heredoc or echo/printf/tee writing to a file path (preserving quoted strings that contain `;` such as C code).
+// Heredoc, echo/printf/cat redirection, or `tee [-a] <file>` writing to a file path (preserving quoted `;`).
 const RE_HEREDOC_REDIRECT = /<<-?\s*['"]?\w+['"]?[^\n]*?>>?\s*(?:"([^"]+)"|'([^']+)'|([^\s|;&>]+))/;
-const RE_SIMPLE_WRITE_REDIRECT = /(?:^|[|;&\n]\s*)(?:cat|echo|printf|type|tee)\b(?:[^|;&\n"']|"[^"\n]*"|'[^'\n]*')*?(?:>>?\s*|tee\s+(?:-a\s+)?)(?:"([^"]+)"|'([^']+)'|([^\s|;&>]+))/i;
+const RE_SIMPLE_WRITE_REDIRECT = /(?:^|[|;&\n]\s*)(?:cat|echo|printf|type)\b(?:[^|;&\n"']|"[^"\n]*"|'[^'\n]*')*?>>?\s*(?:"([^"]+)"|'([^']+)'|([^\s|;&>]+))/i;
+const RE_TEE_WRITE = /(?:^|[|;&\n]\s*)tee(?:\.exe)?\s+(?:-[a-zA-Z]+\s+)*(?:"([^"]+)"|'([^']+)'|([^\s|;&>-][^\s|;&>]*))/i;
 
 function extractQuotedOrBarePaths(cmd: string): string[] {
   const out: string[] = [];
@@ -122,13 +123,13 @@ export function detectShellEncodingHazard(command: string): HazardMatch | null {
     }
   }
 
-  const redir = RE_SIMPLE_WRITE_REDIRECT.exec(cmd);
+  const redir = RE_SIMPLE_WRITE_REDIRECT.exec(cmd) ?? RE_TEE_WRITE.exec(cmd);
   if (redir) {
     const dest = (redir[1] ?? redir[2] ?? redir[3] ?? "").trim();
     if (dest && !SKIP_REDIRECT_TARGETS.test(dest) && !BUILD_OR_LOG_EXT.test(dest) && SOURCE_OR_TEXT_EXT.test(dest)) {
       return {
         rule: "shell-redirect-write",
-        detail: `Shell redirection writes source/text file "${dest}" directly without encoding/BOM/EOL preservation`,
+        detail: `Shell redirection/tee writes source/text file "${dest}" directly without encoding/BOM/EOL preservation`,
         targets: [dest],
       };
     }

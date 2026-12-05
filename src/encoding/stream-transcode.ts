@@ -2,7 +2,7 @@
 // 1. Buffer output up to sampleBytes (or stream end) and classify the sample via classifyBuffer.
 // 2. Pass valid UTF-8, ASCII, BINARY, and unforced UNKNOWN through unchanged.
 // 3. Decode non-UTF-8 text with an iconv stateful decoder to handle multi-byte sequences split across chunks.
-import { isUtf8 } from "node:buffer";
+import { isAscii, isUtf8 } from "node:buffer";
 import iconv from "iconv-lite";
 import { classifyBuffer, type Verdict } from "./classify";
 
@@ -42,6 +42,7 @@ export function createOutputTranscoder(opts: OutputTranscoderOptions): OutputTra
   let pending: Buffer[] = [];
   let pendingLen = 0;
   let decided = false;
+  let preDecisionBytes = 0;
   let decoder: ReturnType<typeof iconv.getDecoder> | null = null;
   const stats: TranscodeStats = {
     mode: "passthrough",
@@ -52,6 +53,17 @@ export function createOutputTranscoder(opts: OutputTranscoderOptions): OutputTra
     verdict: null,
     basis: null,
   };
+
+  function firstNonAsciiIndex(buf: Buffer): number {
+    for (let i = 0; i < buf.length; i++) if (buf[i] > 0x7f) return i;
+    return -1;
+  }
+
+  function hasBinaryNulPrefix(buf: Buffer): boolean {
+    const remaining = 8192 - preDecisionBytes;
+    if (remaining <= 0) return false;
+    return buf.subarray(0, Math.min(buf.length, remaining)).includes(0);
+  }
 
   function decide(all: Buffer, isEof: boolean): boolean {
     if (all.length === 0) {
@@ -78,7 +90,11 @@ export function createOutputTranscoder(opts: OutputTranscoderOptions): OutputTra
       emitRaw("passthrough", "输出为合法 UTF-8（尾部含截断多字节前缀）");
       return true;
     }
-    let v = classifyBuffer(sample, cfg);
+    // Only byte 0 of the stream can carry a BOM; if an ASCII prefix was already streamed out,
+    // prepend a single ASCII space to the classification probe so mid-stream FF FE / EF BB BF bytes are never misread as BOMs.
+    const probeClassify = (buf: Buffer) =>
+      classifyBuffer(preDecisionBytes > 0 ? Buffer.concat([Buffer.from([0x20]), buf]) : buf, cfg);
+    let v = probeClassify(sample);
     // A mid-stream cut at sampleBytes can slice a 2..4 byte CJK character in half, turning a valid CJK stream
     // into "unknown". Extend up to 3 bytes to land on a character boundary, or wait for more chunks before EOF.
     if (v.kind === "unknown" && !isEof) {
@@ -89,7 +105,7 @@ export function createOutputTranscoder(opts: OutputTranscoderOptions): OutputTra
           emitRaw("passthrough", "输出为合法 UTF-8（尾部含截断多字节前缀）");
           return true;
         }
-        const wv = classifyBuffer(wider, cfg);
+        const wv = probeClassify(wider);
         if (wv.kind !== "unknown") {
           sample = wider;
           v = wv;
@@ -103,7 +119,7 @@ export function createOutputTranscoder(opts: OutputTranscoderOptions): OutputTra
     // Pure ASCII is a common subset of UTF-8 and every legacy CJK encoding: before EOF, stream ASCII
     // chunks through immediately without locking the stream into passthrough, so non-ASCII GBK errors
     // arriving after 64 KB of English build logs still classify and transcode accurately.
-    if (v.kind === "ascii" && !isEof) {
+    if (v.kind === "ascii" && !isEof && isAscii(all)) {
       stats.outBytes += all.length;
       outBufs.push(all);
       return true;
@@ -173,14 +189,46 @@ export function createOutputTranscoder(opts: OutputTranscoderOptions): OutputTra
       stats.inBytes += chunk.length;
       outBufs = [];
       if (!decided) {
+        if (pendingLen === 0 && chunk.length > 0) {
+          // Fast C++ SIMD path: stream pure-ASCII chunks with zero buffering while checking the first 8192 bytes for NUL.
+          if (isAscii(chunk)) {
+            if (hasBinaryNulPrefix(chunk)) {
+              decided = true;
+              stats.mode = "binary-passthrough";
+              stats.basis = "输出判定为 binary，不转码";
+              stats.outBytes += chunk.length;
+              return chunk;
+            }
+            preDecisionBytes += chunk.length;
+            stats.outBytes += chunk.length;
+            return chunk;
+          }
+          // Chunk mixes an ASCII prefix with non-ASCII bytes: flush the pure-ASCII prefix first so the
+          // sampleBytes classification window always starts right at the first non-ASCII byte (never missing late GBK).
+          const idx = firstNonAsciiIndex(chunk);
+          if (idx > 0) {
+            const asciiPrefix = chunk.subarray(0, idx);
+            if (hasBinaryNulPrefix(asciiPrefix)) {
+              decided = true;
+              stats.mode = "binary-passthrough";
+              stats.basis = "输出判定为 binary，不转码";
+              stats.outBytes += chunk.length;
+              return chunk;
+            }
+            preDecisionBytes += idx;
+            stats.outBytes += idx;
+            outBufs.push(asciiPrefix);
+            chunk = chunk.subarray(idx);
+          }
+        }
         pending.push(chunk);
         pendingLen += chunk.length;
-        if (pendingLen < sampleBytes) return Buffer.alloc(0);
+        if (pendingLen < sampleBytes) return outBufs.length ? Buffer.concat(outBufs) : Buffer.alloc(0);
         const all = Buffer.concat(pending, pendingLen);
         if (!decide(all, false)) {
           pending = [all];
           pendingLen = all.length;
-          return Buffer.alloc(0);
+          return outBufs.length ? Buffer.concat(outBufs) : Buffer.alloc(0);
         }
         pending = [];
         pendingLen = 0;
