@@ -5,6 +5,11 @@ English | [简体中文](./zh-CN/EDIT-ENGINE.md)
 ## Contract
 
 - Each call edits one existing writable regular file. Links, invalid source bytes, a conflicting read encoding, bare CR, and mixed line endings are rejected. If multiple legacy codecs round-trip, the configured preference and candidate order determine the verdict.
+- `edit` supports four encoding-safe modes against the same immutable snapshot and shared preview (provide exactly one per call):
+  - **Search/Replace (`edits`)**: literal unique `oldText -> newText` blocks (default Pi contract).
+  - **Hashline (`hashlines`)**: content-addressed line edits (`replace` / `delete` / `insert_after` / `insert_before`) anchored by `<line>:<2-hex>` tags from `read(hashlines=true)`, `read(outline=true)`, or `grep(hashlines=true)` (or `"hashlines": true` in `.pi-charset.json`). Accepts `:`/`#`/`L` anchor dialects, safely strips echoed prefixes, returns updated post-edit anchors + line delta so chained edits need zero re-reads, and detects repeated identical no-op edits (`NOOP_LOOP`). Any shifted or altered line fails with `HASH_MISMATCH` reporting deduplicated ±2 context lines and ±25 shift hints so recovery takes one turn.
+  - **Apply Patch (`patch`)**: single-file unified diff (`@@ -a,b +c,d @@`), Codex hunk (`@@ [header]` / `*** End of File`), or Aider `<<<<<<< SEARCH / ======= / >>>>>>> REPLACE` blocks (rejects `*** Move to:` explicitly). Multi-file Codex (`*** Begin Patch`, including `*** Hashline File:`), Aider multi-file `SEARCH/REPLACE`, and `diff --git` patches use the dedicated `apply_patch` tool with all-or-nothing pre-flight validation, deadlock-free sorted path locks, TUI diff rendering, atomic batch `autoCommit`, and batch-level `/charset-undo` (reverting an entire multi-file patch in one command while refusing if any file changed since).
+  - **Whole File (`wholeFile`)**: full replacement preserving original encoding, BOM, uniform line endings, and `unchanged` no-op detection.
 - Match `oldText` literally against one original snapshot, using the source's uniform line endings. An empty search, a repeated match (including overlapping occurrences), or overlapping replacements reject the entire batch. An empty replacement deletes the match. Replacements cannot refer to text inserted earlier in the batch.
 - There is no fuzzy, indentation, quote, NFKC, or full-width/half-width rewrite. Suggestions are bounded actual source excerpts, never implicit replacements.
 - The original BOM and encoding are preserved; unaffected text is not changed. For uniform LF/CRLF files, replacement line endings adopt that style. Changes to trailing newlines must be explicit. If the file has no newlines, a replacement may introduce one uniform style. Byte-identical changes return `unchanged` without updating mtime.
@@ -17,6 +22,7 @@ English | [简体中文](./zh-CN/EDIT-ENGINE.md)
 | Code | What to do |
 | --- | --- |
 | `NOT_FOUND`, `AMBIGUOUS_MATCH`, `OVERLAPPING_EDITS`, `INVALID_INPUT` | Re-read and send a unique exact block or independent non-overlapping edits. |
+| `HASH_MISMATCH` | One or more Hashline `<line>:<2-hex>` anchors no longer match the file. Use the actual current `<line>:<hash>\|...` lines reported in the error to retry. |
 | `STALE_READ`, `STALE_PLAN` | Re-read. Review changed content/configuration before making a new call. |
 | `UNENCODABLE`, `UNSUPPORTED_FILE` | Review the source encoding or revise the replacement. Edits that would make a text file classify as binary are rejected before writing. Explicit conversion belongs to `write`. |
 | `AMBIGUOUS_ENCODING` | The bytes round-trip under more than one encoding family and the real one is undecidable. ASCII-only replacements are allowed; for anything else declare `encoding` in `.pi-charset.json`. Nothing was written. |

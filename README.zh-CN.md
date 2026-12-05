@@ -42,9 +42,9 @@
 - **闸门 2（写前往返与写后回读校验）**：落盘前在内存验证 `decode(encode(text)) === text`；落盘后回读磁盘文件核对字节与解码文本。若写后核对不一致，报错并保留磁盘现状，不执行旧备份回滚。
 - **闸门 3（未知编码与有损写入拦截）**：拦截 `BINARY` 与 `UNKNOWN` 文件写入；含非 ASCII 的 UTF-8 文件默认保持 UTF-8 写回（`protectUtf8: true`）；磁盘原字节无法在目标编码下逐字节无损回环时拒绝写入。
 
-### 精确编辑
+### 精确编辑、低 Token 视图与多文件 `apply_patch`
 
-`edit` 沿用 Pi 的 `path + edits[{oldText,newText}]`。预览和执行共用匹配与编码准备；每项原文须在同一快照内唯一出现，重叠命中也计入。对行尾统一的文件兼容请求中的 CRLF/LF 写法，不会顺带修改缩进、标点或全角字符。原样替换不写盘；读取或预览过期时，重新读取并发起新编辑。详见[编辑契约与验收](./docs/zh-CN/EDIT-ENGINE.md)。
+`edit` 在同一不可变快照、共享预览与三道写入门禁之上支持四种编码安全编辑模式：**Search/Replace**（`edits[{oldText,newText}]`）、**Hashline**（`hashlines`，配合 `read(hashlines=true)`、`read(outline=true)` 或 `grep(hashlines=true)` 返回的 `<行号>:<2位十六进制>` 锚点，修改后自动回传新锚点与行偏移，连续编辑免重读）、**Apply Patch**（`patch`，支持标准 unified diff、Codex 块及 Aider `<<<<<<< SEARCH / ======= / >>>>>>> REPLACE` 块）与 **Whole File**（`wholeFile`）。跨多文件工具 `apply_patch` 兼容 Codex（`*** Begin Patch`，支持 `Update`/`Hashline`/`Add`/`Delete`/`Move`）、Aider 多文件 `SEARCH/REPLACE` 与 `diff --git`，先完成全有或全无预检与有序多路径加锁后再原子落盘。`read` 支持 `outline=true`（结构化符号大纲 + 哈希锚点）与 `ranges=[[起,止],...]`（单次多片段精准读取），`grep` 支持 `filesOnly=true` 文件级发现与基于字符集可编码性的搜索趟数学剪枝；全部 5 个工具的每轮 Schema 开销严格低于 Pi 原生 4 工具。全链路绝不静默模糊改写缩进、标点或全角字符，原样替换不写盘。详见[编辑契约与验收](./docs/zh-CN/EDIT-ENGINE.md)。
 
 ### 3. 行尾与读取基线校验
 
@@ -59,7 +59,7 @@
 
 ### 撤销与 git
 
-每次通过验证的 `write` 和 `edit` 都会记入会话日志。`/charset-undo` 恢复最近一次写入之前的字节（`/charset-undo list` 列出记录，`/charset-undo <序号>` 或 `<路径>` 指定一条），文件在其后有改动或已被删除时拒绝撤销，与 Aider 的 `/undo` 只撤销自己的提交同一思路。在 `.pi-charset.json` 中设置 `"autoCommit": true` 可在写入后把该文件单独提交到 git（路径限定提交），用户已暂存的其他改动不受影响。
+每次通过验证的 `write`、`edit` 与 `apply_patch` 都会记入有界（32 MiB）会话日志。多文件 `apply_patch` 的全部文件操作共享同一批次号：不带参数的 `/charset-undo` 会先对整批文件做全有或全无预检，再原子撤销整批改动（涵盖 `Update`、`Add`、`Delete` 与 `Move`，先恢复重命名源文件再移除目标文件），单文件写入则撤销最近一条。支持 `/charset-undo list` 查看记录、`/charset-undo b<批次号>` 撤销指定批次、`/charset-undo #<序号>` 精确撤销单条、`/charset-undo <路径>` 撤销单个文件；若目标文件其后被外部修改、删除或存在更新的会话写入，直接拒绝且不改动磁盘，与 Aider 的 `/undo` 护栏一致。在 `.pi-charset.json` 中设置 `"autoCommit": true` 可在写入后把本次改动文件（或多文件 `apply_patch` 整体）以路径限定提交到 git，用户已暂存的其他改动不受影响。
 
 ### 4. 零配置自适应与同目录邻居推断
 

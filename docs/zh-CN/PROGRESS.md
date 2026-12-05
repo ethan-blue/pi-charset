@@ -1,5 +1,32 @@
 # 实施进度与基准记录
 
+## 第一性原理优化、精简与形式化不变量轮次 · 2026-12-05
+
+围绕四个目标——大幅提速降内存、删除冗余重复代码、把历史修过的每个缺陷变成属性测试、找出所有隐式不变量并形式化证明或反例修复：
+
+- **零分配 DBCS 往返 DFA 与可编码位图（`src/encoding/fast-codec.ts`）**：直接从 `iconv-lite` 的 `DBCSCodec` 映射表编译状态机与 BMP 位图（遇到多码点组合序列如 Big5-HKSCS 或非 GB18030 的罕见 4 字节项如 GBK `U+E7C7` 时自动回退 `iconv-lite`）。在全部 7 个 CJK 编码上穷举校验全部 231,168 个 1 字节与高引导 2 字节序列，以及全部 655,360 个 BMP 码点（`test/invariants.test.ts`）。同时将模块导入时 12,000 次 `COMMON_HAN` 解码改为惰性 2 次整块解码（`src/encoding/common-scripts.ts`），行尾扫描改用 SIMD `indexOf`，消除 `loadSnapshot`、`prepareEditOutput`、`encodeForWrite` 与 `verifyWritten` 中的重复整文件编解码。
+- **O(改动窗口) 编辑差异引擎（`src/edit/tool.ts`）**：大于 16 KiB 的文件通过 `buildWindowedEditDiff` 做一次零拷贝 `indexOf("\n")` 扫描（O(1) 环形缓冲内存）定位 `plan.ranges` 所在窗口，仅在改动窗口上调用 `generateDiffString` 与 `generateUnifiedPatch`。在 200 组随机单/多点编辑计划上与全文件 diff/patch 逐字节一致（`test/invariants.test.ts`）。
+- **免重读 + 去 ConHost 开销的 Windows `grep`（`src/grep.ts`）**：`context=0` 且搜索趟编码家族与文件一致时直接复用 ripgrep 已解码行文本；补充 `--no-config`；对齐 Pi 原生 `grep` 移除 `windowsHide: true`（Windows 上 `CREATE_NO_WINDOW` 会为每次 `rg` 启动额外增加约 15 ms ConHost 开销）；修复 `stop` 信号监听器泄漏。
+- **发现并修复的反例**：
+  1. `incompleteUtf8Tail`（`src/encoding/stream-transcode.ts`）此前接受非法 UTF-8 引导字节 `0xC0`、`0xC1`、`0xF5..0xFF` 及非法次字节（`0xE0 0x80`、`0xED 0xA0`），会把在 `0xC0`（如“来/老/类”）处截断的 GBK 流误判为合法 UTF-8；另外在 `sampleBytes` 边界切开多字节 CJK 字符也会把合法 CJK 流判成 `unknown`。两处均已修复并对照 RFC 3629 穷举证明。
+  2. `inferFromSiblings`（`src/config.ts`）此前拼接兄弟文件前 4 KB 原始字节，超过 4 KB ASCII 文件头会丢失非 ASCII 样本且跨文件拼接可能错位；改为逐文件从首个非 ASCII 字节切片累计评分（`decideFamilyFromBuffers`）。
+  3. 删除 `src/resolve.ts` 中的死函数 `bomBytes`，并收敛 `src/config.ts`、`src/resolve.ts`、`src/operations.ts`、`src/encoding/classify.ts` 与 `src/encoding/mime.ts` 中的重复配置解析、自适应规则构造、拒写模板与二进制头解析代码。
+
+| 实测工作负载（Windows 11，Node 24.18.0，Pi 1.4.0） | 改动前 | 改动后 | 提速 / 结果 |
+| --- | ---: | ---: | --- |
+| 10 MiB UTF-8 编辑总耗时 / `diff` 阶段（5 处编辑） | 415 / ~357 ms | **67.6 / 6.7 ms** | **总耗时 6.1× / `diff` 约 53×** |
+| 10 MiB GBK 编辑总耗时 / `encode` / `diff`（ICU 解码 + 原始字节拼接） | 879 / ~100 / 409 ms | **132.8 / 23.6 / 9.9 ms** | **总耗时 6.6× / `diff` 约 41×** |
+| 10 MiB GB18030 编辑总耗时 / `encode`（每行含 4 字节辅助平面字，原始字节拼接） | 808 / ~123 ms | **184.2 / 32.4 ms** | **总耗时 4.4× / `encode` 3.8×** |
+| 1 MiB UTF-8 / GBK / GB18030 / UTF-16LE 编辑总耗时（5 处编辑） | 45–96 ms | **13.1 / 18.5 / 23.1 / 13.9 ms** | **3.5–5.0× 提速**（`encode`：**0.2–1.7 ms**，`diff`：**0.6–0.8 ms**） |
+| 1 MiB GBK `read` / 带校验 `write`（`io-latency`） | 25 / 100 ms | **9–12 / 29–42 ms** | **约 2.5× / 3× 提速** |
+| 零配置读取：408 KB GBK / 16 个 GBK 兄弟中的 ASCII（冷态） | 8.0 / 28.0 ms | **5.7 / 13.7 ms** | **1.4× / 2.0× 提速** |
+| 7 MB GBK 文件深处单命中，上下文 5（冷分类器） | 100 ms | **48.5 ms** | **2.1× 提速** |
+| `grep` UTF-8 树：ASCII 字面量 / 中文 + 上下文 1 | 37.9 / 33.6 ms | **17.0 / 17.0 ms** | **追平原生 Pi grep（16.7 / 16.7 ms）** |
+| `grep` GBK 树：中文字面量 / 中文 + 上下文 1 | 34.2 / 35.1 ms | **19.7 / 19.2 ms** | **比原生快 3.2×（原生 63 / 59.8 ms 且 0 命中）** |
+
+- **商业前列四范式编辑与 OMP/Aider/Codex 增强（`src/edit/hashline.ts`、`src/edit/patch.ts`、`src/edit/apply-patch.ts`、`src/edit/tool.ts`、`src/grep.ts`）**：将 Search/Replace、Hashline（`read`/`grep` `<行号>:<2位hex>|` 锚点、`#`/`L` 方言兼容、安全回显前缀吸收、±25 行漂移提示与去重上下文的 `HASH_MISMATCH` 恢复、`NOOP_LOOP` 护栏）、Apply Patch（Codex `*** Begin Patch` / `*** Begin Patch ***`、Aider 单/多文件 `SEARCH/REPLACE` 块与 Git unified diff，含全有或全无预检与有序无死锁多路径加锁）及 Whole File 全部归一到 `PlannedText` IR。已由 `test/edit-modes.test.ts` 与 `test/invariants.test.ts`（39.3 万项 `fastEncodeDbcs`、9.8 万项 ICU `fastDecodeDbcs` 与 `spliceEditedBytes` 穷举等价证明）验证。
+- **整批原子 `/charset-undo`、统一缓存证据、异步热路径与多行 `read(outline=true)`（`src/journal.ts`、`src/encoding/file-stamp.ts`、`src/read-view.ts`、`src/config.ts`、`src/grep.ts`、`src/operations.ts`、`src/shell.ts`、`src/index.ts`）**：多文件 `apply_patch` 的全部变更归入同一 `batchId`，`/charset-undo`（或 `/charset-undo b<批次号>`）在有序多路径锁下先对整批文件做全有或全无预检再原子回滚（先恢复重命名源文件再删除目标文件、拦截外部修改与乱序撤销、32 MiB 上限下整批淘汰过期批次）。四处缓存（`classify`、`config`、`siblingInference`、`grep` `LineSource`）统一采用 `FileStamp`（`dev`/`ino`/`size`/`mtimeMs`/`ctimeMs`）证据，并经由 `invalidatePathCaches` 在 `write`/`edit`/`apply_patch`/`undo` 同步失效；兄弟推断、`rg` 探测、`read`/`/charset-status` 配置读取与 Windows `chcp` 探测均切至异步非阻塞热路径，`grep` 冷命中复用已读字节避免二次读盘。升级 `read(outline=true)` 支持多行签名有界前瞻、多行/嵌套注释与 Python 文档字符串及 Markdown 代码围栏免疫，并扩展多语言覆盖，保持 O(N) 线性耗时与精确 `<行号>:<2位hex>|` 锚点（`test/undo.test.ts`、`test/token-engine.test.ts`、`test/cache-consistency.test.ts`）。
+
 **第四次托管运行**（`277203f` 上的 [47495906387](https://github.com/ethan-blue/pi-charset/actions/runs/47495906387)，搜索趟并行；`hosted-<os>-bench-round4.json`）。2048 文件目录树上的正则 Ubuntu 39 → 16 ms，托管 Windows 266 → 123 ms；上限为 1 的查询 Ubuntu 10 → 8 ms，Windows 81 → 123 ms——被停掉的两趟现在要付出启动与收尾的代价。标识符搜索 6.7 / 47 ms，60 文件冷字面量搜索 288 / 318 ms。
 
 ## 原生工具与 pi-charset 同台对照 · 2026-12-05

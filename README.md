@@ -42,9 +42,9 @@ Files are classified in memory in a fixed order:
 - **Gate 2 (Pre-Write Round-Trip & Post-Write Read-Back)**: Verifies `decode(encode(text)) === text` in memory before touching disk, then reads back the written file to verify byte and text equality. If post-write verification fails, `pi-charset` reports the mismatch and preserves the on-disk file without rolling back to a stale backup.
 - **Gate 3 (Unknown & Lossy Conversion Guard)**: Rejects writes to `BINARY` or `UNKNOWN` files, preserves existing `UTF-8` files by default (`protectUtf8: true`), and rejects writes when existing on-disk bytes cannot losslessly round-trip in the target encoding.
 
-### Exact edit tool
+### Exact edit tool, token-efficient views & multi-file `apply_patch`
 
-`edit` accepts Pi's `path + edits[{oldText,newText}]`. Preview and execution share the same matcher and encoding preparation. Every old block must be unique in the original snapshot (overlapping hits also count). CRLF/LF request spelling is accepted for uniform source files; whitespace, punctuation, and full-width characters are not rewritten. A no-op leaves the file untouched. On a stale read or preview, read again and make a fresh edit. See [Edit contract and verification](./docs/EDIT-ENGINE.md).
+`edit` supports four encoding-safe editing modes over the same immutable snapshot, shared preview, and Gate 1/2/3 verification: **Search/Replace** (`edits[{oldText,newText}]`), **Hashline** (`hashlines` anchored by `<line>:<2-hex>` tags from `read(hashlines=true)`, `read(outline=true)`, or `grep(hashlines=true)`; returns updated post-edit anchors so follow-up edits require zero re-reads), **Apply Patch** (`patch`: unified diff, Codex hunks, or Aider `<<<<<<< SEARCH / ======= / >>>>>>> REPLACE` blocks), and **Whole File** (`wholeFile`). Multi-file patches (`apply_patch`) support Codex (`*** Begin Patch` with `Update`/`Hashline`/`Add`/`Delete`/`Move`), Aider multi-file `SEARCH/REPLACE`, and `diff --git` with all-or-nothing pre-flight validation and deadlock-free path locks before mutating any file. `read` adds `outline=true` (structural symbols with Hashline anchors) and `ranges=[[start,end],...]` (multi-slice single-pass reads), while `grep` adds `filesOnly=true` discovery and mathematical encodability pass pruning. Total tool schema overhead across all 5 tools stays strictly smaller than Pi's 4 native tools. Whitespace, punctuation, and full-width characters are never silently rewritten; no-ops leave files untouched. See [Edit contract and verification](./docs/EDIT-ENGINE.md).
 
 ### Cross-family disambiguation
 
@@ -52,7 +52,7 @@ Byte-exact round-trips do not separate CJK families: most Big5, Shift_JIS and EU
 
 ### Undo and git
 
-Every verified `write` and `edit` is recorded in a session journal. `/charset-undo` restores the bytes before the most recent one (`/charset-undo list` lists them, `/charset-undo <序号>` or `<路径>` picks one) and refuses when the file changed or disappeared afterwards, the way Aider's `/undo` only undoes its own commits. Set `"autoCommit": true` in `.pi-charset.json` to also commit each written file to git with a path-limited commit, so other staged work stays staged.
+Every verified `write`, `edit`, and `apply_patch` operation is recorded in a bounded (32 MiB) session journal. Multi-file `apply_patch` commits share one batch ID: `/charset-undo` without arguments atomically pre-validates and reverts the entire latest patch batch (including `Update`, `Add`, `Delete`, and `Move`, restoring move sources before removing destinations), or the latest single-file `write`/`edit`. Use `/charset-undo list` to inspect entries, `/charset-undo b<batch>` for a specific batch, `/charset-undo #<id>` for an exact entry, or `/charset-undo <path>` for a single file. Any external modification, deletion, or newer session write on a target file refuses the undo with zero disk mutations, mirroring Aider's `/undo` safety guards. Set `"autoCommit": true` in `.pi-charset.json` to also commit each written file (or an entire `apply_patch` atomically) to git with a path-limited commit, so other staged work stays staged.
 
 ### 3. Line Endings & Baseline Conflict Detection
 
