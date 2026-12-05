@@ -82,7 +82,9 @@ describe("session undo journal", () => {
     const reader = makeReadOperations((k, h) => scope.baselines.set(k, h));
     await reader.readFile(file);
     await edit(file, "value = 1", "value = 2", scope);
-    await undoWrite(file, dir, scope);
+    await new Promise((r) => setTimeout(r, 50));
+    const undone = await undoWrite(file, dir, scope);
+    expect(undone.ok).toBe(true);
     expect(readFileSync(file)).toEqual(original);
     await expect(edit(file, "value = 1", "value = 3", scope)).resolves.toBeDefined();
     expect(readFileSync(file)).toEqual(gbk("int value = 3; // 注释\r\n"));
@@ -121,5 +123,21 @@ describe("session undo journal", () => {
     await new Promise((r) => setTimeout(r, 800));
     expect(readFileSync(target, "utf8")).toBe("y\n");
     expect(drainEncodingNotes(target).some((n) => /autoCommit/.test(n))).toBe(true);
+  });
+});
+
+describe.skipIf(process.platform !== "win32")("undo with a different spelling of the same path", () => {
+  it("finds the journal entry through a junction alias of the real directory", async () => {
+    const real = join(dir, "real");
+    mkdirSync(real);
+    const alias = join(dir, "alias");
+    execFileSync("cmd", ["/c", "mklink", "/J", alias, real], { stdio: "ignore" });
+    const realFile = join(real, "j.c");
+    writeFileSync(realFile, "x\n");
+    await makeWriteOperations().writeFile(realFile, "y\n");
+    // The entry stores the real spelling; the lookup arrives through the junction, which only the canonical key matches.
+    const result = await undoWrite(join(alias, "j.c"), dir, createReadScope());
+    expect(result.ok).toBe(true);
+    expect(readFileSync(join(real, "j.c"), "utf8")).toBe("x\n");
   });
 });

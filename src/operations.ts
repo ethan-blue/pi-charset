@@ -63,6 +63,11 @@ function recordBaseline(scope: ReadScope, key: string, hash: string): void {
   scope.baselines.set(key, hash);
 }
 
+/** Canonical identity of a path (parent realpath plus name, case-folded on Windows); shared by the undo journal. */
+export async function canonicalKey(absPath: string): Promise<string> {
+  return baselineKey(absPath);
+}
+
 /** Record the session's observed version for bytes that are known to be on disk (used by undo). */
 export async function rememberObserved(absPath: string, bytes: Buffer, scope: ReadScope): Promise<void> {
   recordBaseline(scope, await baselineKey(absPath), sha1(bytes));
@@ -355,7 +360,7 @@ async function writeEncodedLocked(
         `${g1.note ? `（${g1.note}）` : ""}`,
     );
   }
-  recordWrite(absPath, prevRaw, bytes, "write");
+  await recordWrite(absPath, prevRaw, bytes, "write");
   void autoCommit(absPath, plan.rule, "write", (note) => pushEncodingNote(absPath, note));
   if (verify && plan.rule) {
     const problem = await verifyWritten(absPath, bytes, text, g1.encoding, plan.rule, bomLen);
@@ -710,7 +715,7 @@ export async function commitPlanLocked(
   if (!written?.equals(bytes)) {
     throw new EditError("VERIFY_FAILED", "Replacement already ran, but read-back differs or failed. Disk was not rolled back; re-read.", "unknown");
   }
-  recordWrite(abs, s.raw, bytes, "edit");
+  await recordWrite(abs, s.raw, bytes, "edit");
   void autoCommit(abs, s.rule, "edit", (note) => pushEncodingNote(abs, note));
   afterWrite(abs, bytes, scope, s.key, epoch);
 }

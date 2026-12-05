@@ -2,7 +2,7 @@
 // undoable, and only while the file is unchanged since that write. Nothing here touches git history; the
 // optional auto-commit is a separate, opt-in step that commits only the file this extension wrote.
 import { execFile } from "node:child_process";
-import { readFile, unlink } from "node:fs/promises";
+import { readFile, realpath, unlink } from "node:fs/promises";
 import * as path from "node:path";
 import type { ReadScope } from "./operations";
 import { createHash } from "node:crypto";
@@ -14,6 +14,8 @@ export interface JournalEntry {
   readonly id: number;
   readonly op: JournalOp;
   readonly absPath: string;
+  /** Canonical key, so a short (8.3) or differently cased spelling of the same file still matches. */
+  readonly key: string;
   /** Bytes before the write; null when the write created the file, so undo removes it again. */
   readonly before: Buffer | null;
   readonly after: Buffer;
@@ -27,8 +29,9 @@ let nextId = 1;
 const sha1 = (buf: Buffer) => createHash("sha1").update(buf).digest("hex");
 
 /** Record a verified write so /charset-undo can restore the previous bytes. */
-export function recordWrite(absPath: string, before: Buffer | null, after: Buffer, op: JournalOp): JournalEntry {
-  const entry: JournalEntry = { id: nextId++, op, absPath, before, after, time: Date.now() };
+export async function recordWrite(absPath: string, before: Buffer | null, after: Buffer, op: JournalOp): Promise<JournalEntry> {
+  const { canonicalKey } = await import("./operations");
+  const entry: JournalEntry = { id: nextId++, op, absPath, key: await canonicalKey(absPath), before, after, time: Date.now() };
   entries.push(entry);
   if (entries.length > MAX_ENTRIES) entries.splice(0, entries.length - MAX_ENTRIES);
   return entry;
@@ -51,11 +54,20 @@ export type UndoResult =
  * changed or disappeared after our write is left alone, because it may hold newer work.
  */
 export async function undoWrite(target: string | undefined, cwd: string, scope: ReadScope): Promise<UndoResult> {
-  const wanted = target ? path.resolve(cwd, target) : undefined;
-  const entry = wanted
-    ? entries.find((e) => path.resolve(e.absPath) === wanted)
-    : entries.at(-1);
-  if (!entry) return { ok: false, reason: wanted ? `没有找到对 ${target} 的写入记录。` : "本会话还没有可撤销的写入。" };
+  let entry: JournalEntry | undefined;
+  if (target) {
+    const resolved = path.resolve(cwd, target);
+    entry = entries.find((e) => path.resolve(e.absPath) === resolved);
+    if (!entry) {
+      // A different spelling of the same file (short name, case, junction) resolves to the same key.
+      const { canonicalKey } = await import("./operations");
+      const wanted = await canonicalKey(resolved).catch(() => null);
+      if (wanted) entry = entries.find((e) => e.key === wanted);
+    }
+  } else {
+    entry = entries.at(-1);
+  }
+  if (!entry) return { ok: false, reason: target ? `没有找到对 ${target} 的写入记录。` : "本会话还没有可撤销的写入。" };
   let current: Buffer | null;
   try {
     current = await readFile(entry.absPath);
@@ -129,8 +141,9 @@ export async function autoCommit(absPath: string, rule: ResolvedConfig | null, o
       return;
     }
     await git(dir, ["add", "--", absPath]);
-    const relative = path.relative((await git(dir, ["rev-parse", "--show-toplevel"])).trim(), absPath).replace(/\\/g, "/");
-    await git(dir, ["commit", "-q", "-m", `pi-charset: ${op} ${relative}`, "--", absPath]);
+    // realpath resolves 8.3 short names and junctions, so the relative path git reports matches the toplevel.
+    const relative = path.relative((await git(dir, ["rev-parse", "--show-toplevel"])).trim(), await realpath(absPath)).replace(/\\/g, "/");
+    await git(dir, ["commit", "-q", "-m", `pi-charset: ${op} ${relative}`, "--", relative]);
   } catch (error) {
     notify(`autoCommit 提交 ${path.basename(absPath)} 失败：${(error as Error).message}`);
   }
