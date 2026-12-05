@@ -94,7 +94,9 @@ async function profileContent(root: string, timings: Record<string, number[]>) {
         expect(output.type === "text" && output.text.split("\n")[0]).toBe(line);
         expect(result.details?.matchLimitReached).toBe(mode === "limited" ? 1 : undefined);
         expect(result.details?.skippedPasses).toEqual([]);
-        expect(result.details?.searchedWith).toEqual(mode === "literal" ? ["UTF-8"] : ["UTF-8", "BIG5", "GB18030"]);
+        // The target line is pure ASCII, so the first pass already trusts it; only the unlimited regex
+        // query keeps scanning the configured passes for further hits.
+        expect(result.details?.searchedWith).toEqual(mode === "regex" ? ["UTF-8", "BIG5", "GB18030"] : ["UTF-8"]);
       } finally {
         probe.mockRestore();
       }
@@ -107,7 +109,8 @@ async function profileContent(root: string, timings: Record<string, number[]>) {
           if (JSON.parse(row).type === "match") rawHits++;
         }
       }
-      expect(rawHits).toBe(mode === "literal" ? 1 : 3);
+      // One rg command per pass that ran; each finds the single target line.
+      expect(rawHits).toBe(mode === "regex" ? 3 : 1);
     }
   }
 }
