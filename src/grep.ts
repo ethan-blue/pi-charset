@@ -153,7 +153,13 @@ interface RawMatch {
   line: number;
   text: string | undefined;
   encoding: string;
+  /** ripgrep's line is pure ASCII, which every supported encoding represents identically. */
+  asciiLine?: boolean;
 }
+
+// Control characters below 0x20 never appear inside a multi-byte sequence of any supported encoding,
+// and neither does 0x7F, so an ASCII-only line cannot hide an aliased trail byte.
+const ASCII_LINE = /^[\x00-\x7f]*$/;
 
 function buildRgArgs(input: GrepInput, encoding: string, searchPath: string): string[] {
   const args: string[] = ["--json", "--line-number", "--color=never", "--hidden"];
@@ -325,6 +331,12 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
 
   /** Verify a match against the file's classified encoding to discard false-positive mojibake hits. */
   const trusted = (abs: string, m: RawMatch): boolean => {
+    // An ASCII-only line from ripgrep is exact in every encoding, so the file needs no classification.
+    // This also surfaces hits in text whose encoding is undecidable, as long as the matched line is ASCII.
+    if (m.text !== undefined && ASCII_LINE.test(m.text)) {
+      m.asciiLine = true;
+      return true;
+    }
     const v = verdictFor(abs);
     if (!v) return false;
     // The automatic pass uses the file's UTF-16 BOM before searching.
@@ -398,7 +410,8 @@ function formatLikeBuiltin(
   const formatPath = (f: string) => {
     if (isDir) {
       const rel = path.relative(searchPath, f);
-      if (rel && !rel.startsWith("..")) return rel.replace(/\\/g, "/");
+      // Only a path that actually escapes the search root falls back to the bare name; "..notes" does not.
+      if (rel && rel !== ".." && !rel.startsWith(".." + path.sep)) return rel.replace(/\\/g, "/");
     }
     return path.basename(f);
   };
@@ -417,7 +430,7 @@ function formatLikeBuiltin(
   for (const m of matches) {
     const rel = formatPath(m.file);
     if (contextValue === 0) {
-      const lineText = lines.text(m.file, m.line) ?? m.text ?? "";
+      const lineText = m.asciiLine ? m.text! : lines.text(m.file, m.line) ?? m.text ?? "";
       const sanitized = lineText.replace(/\r\n/g, "\n").replace(/\r/g, "").replace(/\n$/, "");
       const { text: t, wasTruncated } = truncateLine(sanitized);
       if (wasTruncated) linesTruncated = true;
@@ -426,7 +439,10 @@ function formatLikeBuiltin(
     }
     const total = lines.count(m.file);
     if (!total) {
-      appendLine(`${rel}:${m.line}: (unable to read file)`);
+      // Context needs the file's encoding; an ASCII match line is still exact on its own.
+      const own = m.asciiLine ? truncateLine(m.text!.replace(/\r\n/g, "\n").replace(/\r/g, "").replace(/\n$/, "")) : undefined;
+      appendLine(own ? `${rel}:${m.line}: ${own.text}` : `${rel}:${m.line}: (unable to read file)`);
+      if (own?.wasTruncated) linesTruncated = true;
       continue;
     }
     const start = Math.max(1, m.line - contextValue);

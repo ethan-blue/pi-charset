@@ -1,6 +1,6 @@
 // Conditional system prompt injection: injects ENCODING_NOTE only when a configuration file applies to the current working tree.
 import { findNearestConfig, CONFIG_FILENAME } from "./config";
-import { existsSync } from "node:fs";
+import { existsSync, promises as fsp } from "node:fs";
 import * as path from "node:path";
 
 export const ENCODING_NOTE = `Encoding (a \`${CONFIG_FILENAME}\` applies here): \`read\`/\`write\`/\`edit\`/\`grep\` convert per file by deterministic byte classification — no guessing, no subprocess.
@@ -20,7 +20,8 @@ export async function configAppliesTo(cwd: string): Promise<boolean> {
     visited++;
     let entries: import("node:fs").Dirent[];
     try {
-      entries = (await import("node:fs")).readdirSync(dir, { withFileTypes: true });
+      // Async traversal: this scan runs at session start and must not block the host event loop.
+      entries = await fsp.readdir(dir, { withFileTypes: true });
     } catch {
       continue;
     }

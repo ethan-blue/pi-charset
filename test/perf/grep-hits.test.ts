@@ -30,6 +30,7 @@ const body = (lines: number, hits: number[], marker = "NEEDLE_TOKEN") => {
 
 let root: string;
 let dirMany: string;
+let dirAscii: string;
 let bigFile: string;
 const expectedHits = FILES * 2;
 
@@ -41,6 +42,16 @@ beforeAll(() => {
     const lines = LINES + (f % 7) * 50;
     const hits = [Math.floor(lines * 0.3), Math.floor(lines * 0.8)];
     writeFileSync(join(dirMany, `module_${String(f).padStart(3, "0")}.c`), iconv.encode(body(lines, hits), "GBK"));
+  }
+  // Same GBK tree, but every hit line is pure ASCII: the identifier-search case.
+  dirAscii = join(root, "ascii-hits");
+  mkdirSync(dirAscii, { recursive: true });
+  for (let f = 0; f < FILES; f++) {
+    const lines = LINES + (f % 7) * 50;
+    const hits = [Math.floor(lines * 0.3), Math.floor(lines * 0.8)];
+    const rows: string[] = [];
+    for (let i = 1; i <= lines; i++) rows.push(hits.includes(i) ? `    int NEEDLE_TOKEN_${i} = 1;` : `    value_${i} = compute_${rnd() % 97}(input, ${rnd() % 1000}); // ${comments[rnd() % comments.length]}`);
+    writeFileSync(join(dirAscii, `module_${String(f).padStart(3, "0")}.c`), iconv.encode(rows.join("\r\n") + "\r\n", "GBK"));
   }
   bigFile = join(root, "big_log.c");
   writeFileSync(bigFile, iconv.encode(body(BIG_LINES, [BIG_LINES - 10]), "GBK"));
@@ -76,6 +87,10 @@ describe.skipIf(!findRg())("per-hit file access workloads", () => {
     expect(ctxLines.length).toBe(3 * 5 + 2);
     expect(ctxLines.slice(0, 15).every((l, i) => (i % 5 === 2) === /^module_\d{3}\.c:\d+: /.test(l))).toBe(true);
     expect(ctxLines.at(-1)).toMatch(/^\[3 matches limit reached/);
+    const asciiHits = await searchFiles(dirAscii, { pattern: "NEEDLE_TOKEN", literal: true, limit: 1000 });
+    expect(asciiHits!.text.split("\n").length).toBe(expectedHits);
+    expect(asciiHits!.text).toContain(`int NEEDLE_TOKEN_${Math.floor(LINES * 0.3)} = 1;`);
+    expect(asciiHits!.text).not.toContain("\uFFFD");
     const deep = await searchFiles(bigFile, { pattern: "NEEDLE_TOKEN", literal: true, context: 5 });
     expect(deep!.text.split("\n").length).toBe(11);
     expect(deep!.text).toMatch(new RegExp(`^big_log\\.c:${BIG_LINES - 10}: +/\\* 命中处理 NEEDLE_TOKEN \\*/ if`, "m"));
@@ -90,6 +105,8 @@ describe.skipIf(!findRg())("per-hit file access workloads", () => {
           await timeIt(`one deep hit in ${(BIG_LINES / 1000).toFixed(0)}k-line GBK file context=5 (cold classifier)`, () => searchFiles(bigFile, { pattern: "NEEDLE_TOKEN", literal: true, context: 5 }), true),
           await timeIt("many-files literal context=0, cold classifier", () => searchFiles(dirMany, { pattern: "NEEDLE_TOKEN", literal: true }), true),
           await timeIt("many-files regex context=3, cold classifier", () => searchFiles(dirMany, { pattern: "\\p{Han}+ NEEDLE_TOKEN", context: 3 }), true),
+          await timeIt("identifier search, ASCII hit lines in 60 GBK files, cold classifier", () => searchFiles(dirAscii, { pattern: "NEEDLE_TOKEN", literal: true }), true),
+          await timeIt("identifier search, ASCII hit lines, context=3, cold classifier", () => searchFiles(dirAscii, { pattern: "NEEDLE_TOKEN", literal: true, context: 3 }), true),
         ],
       };
       writeFileSync(out!, JSON.stringify(timings, null, 1));

@@ -2,7 +2,7 @@
 // Order: empty -> BOM (utf8 / utf32->binary / utf16le / utf16be) -> NUL=binary -> force
 //        -> pure ASCII (SIMD) -> strict full-buffer UTF-8 (SIMD) -> CJK round-trip candidates -> config fallback -> unknown
 import { isAscii, isUtf8 } from "node:buffer";
-import { readFileSync, statSync, promises as fsp } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import iconv from "iconv-lite";
 import { normalizePathKey } from "../path-key";
 import {
@@ -44,6 +44,8 @@ export interface ClassifyOptions {
   /** Stop after the first candidate that round-trips. `read`, `write` and `edit` keep the exhaustive
    * candidate list for `/charset-init`; read-only consumers such as `grep` only need the verdict. */
   exhaustive?: boolean;
+  /** Try these candidates first, in the given order, before the remaining automatic ones. */
+  candidateOrder?: readonly string[];
 }
 
 export const DEFAULT_AUTO_CANDIDATES: string[] = [...AUTO_CJK_CANDIDATES];
@@ -140,33 +142,58 @@ function configVerdict(b: Buffer, enc: string, reason: "force" | "undecidable"):
   };
 }
 
+// Deciding one buffer twice inside one operation (rule inference, then the read plan) is common; the
+// verdict is a pure function of the bytes and the options, so identical buffers share it. Weak keys let
+// the entries die with their buffers.
+const verdictMemo = new WeakMap<Buffer, Map<string, Verdict>>();
+
 export function classifyBuffer(B: Buffer, cfg: ClassifyConfig | null = null, opts: ClassifyOptions = {}): Verdict {
-  const exhaustiveWanted = opts.exhaustive !== false;
-  if (B.length === 0) {
-    return { kind: "utf8", encoding: "UTF-8", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
-  }
-  // Check UTF-32 BOM before UTF-16LE (FF FE) and classify UTF-32 as binary.
+  const memoKey = `${cfgKeyPart(cfg)}\u0000${opts.exhaustive === false ? 0 : 1}\u0000${opts.candidateOrder?.join(",") ?? ""}`;
+  let perBuffer = verdictMemo.get(B);
+  const hit = perBuffer?.get(memoKey);
+  if (hit) return hit;
+  const verdict = classifyUncached(B, cfg, opts);
+  (perBuffer ??= new Map()).set(memoKey, verdict);
+  verdictMemo.set(B, perBuffer);
+  return verdict;
+}
+
+/** The BOM, NUL, ASCII and strict UTF-8 checks that precede any candidate round-trip, as a verdict.
+ * null means the bytes need candidate testing. Mirrors the start of the original classification order. */
+export function quickKind(B: Buffer): Verdict | null {
+  if (B.length === 0) return { kind: "utf8", encoding: "UTF-8", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
   if (startsWith(B, [0xef, 0xbb, 0xbf])) {
-    if (!isValidUtf8Strict(B.subarray(3)))
-      return { kind: "unknown", encoding: "UNKNOWN", ambiguous: false, hasFffd: true, candidates: [], exhaustive: true, bom: true };
+    if (!isValidUtf8Strict(B.subarray(3))) return { kind: "unknown", encoding: "UNKNOWN", ambiguous: false, hasFffd: true, candidates: [], exhaustive: true, bom: true };
     return { kind: "utf8-bom", encoding: "UTF-8", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: true };
   }
-  if (startsWith(B, [0xff, 0xfe, 0x00, 0x00]) || startsWith(B, [0x00, 0x00, 0xfe, 0xff]))
-    return { kind: "binary", encoding: "BINARY", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
+  if (startsWith(B, [0xff, 0xfe, 0x00, 0x00]) || startsWith(B, [0x00, 0x00, 0xfe, 0xff])) return { kind: "binary", encoding: "BINARY", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
   if (startsWith(B, [0xff, 0xfe])) {
-    if (!isValidUtf16Body(B.subarray(2), true))
-      return { kind: "unknown", encoding: "UNKNOWN", ambiguous: false, hasFffd: true, candidates: [], exhaustive: true, bom: true };
+    if (!isValidUtf16Body(B.subarray(2), true)) return { kind: "unknown", encoding: "UNKNOWN", ambiguous: false, hasFffd: true, candidates: [], exhaustive: true, bom: true };
     return { kind: "utf16le", encoding: "UTF-16LE", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: true };
   }
   if (startsWith(B, [0xfe, 0xff])) {
-    if (!isValidUtf16Body(B.subarray(2), false))
-      return { kind: "unknown", encoding: "UNKNOWN", ambiguous: false, hasFffd: true, candidates: [], exhaustive: true, bom: true };
+    if (!isValidUtf16Body(B.subarray(2), false)) return { kind: "unknown", encoding: "UNKNOWN", ambiguous: false, hasFffd: true, candidates: [], exhaustive: true, bom: true };
     return { kind: "utf16be", encoding: "UTF-16BE", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: true };
   }
+  if (containsNul(B)) return { kind: "binary", encoding: "BINARY", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
+  if (isAllAscii(B)) return { kind: "ascii", encoding: "UTF-8", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
+  if (isValidUtf8Strict(B)) return { kind: "utf8", encoding: "UTF-8", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
+  return null;
+}
 
-  if (containsNul(B))
-    return { kind: "binary", encoding: "BINARY", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
-
+function classifyUncached(B: Buffer, cfg: ClassifyConfig | null, opts: ClassifyOptions): Verdict {
+  const exhaustiveWanted = opts.exhaustive !== false;
+  const quick = quickKind(B);
+  if (quick) {
+    // Order preserved from the original classifier: empty, BOM and NUL verdicts stand; force then wins
+    // over plain ASCII and UTF-8 text.
+    if (B.length > 0 && !quick.bom && quick.kind !== "binary" && cfg?.force && cfg.sourceEncoding) {
+      let pref: string | null = null;
+      try { pref = normalizeEncoding(cfg.sourceEncoding); } catch { pref = null; }
+      if (pref) return configVerdict(B, pref, "force");
+    }
+    return quick;
+  }
   let pref: string | null = null;
   if (cfg?.sourceEncoding) {
     try {
@@ -178,17 +205,14 @@ export function classifyBuffer(B: Buffer, cfg: ClassifyConfig | null = null, opt
 
   if (cfg?.force && pref) return configVerdict(B, pref, "force");
 
-  if (isAllAscii(B))
-    return { kind: "ascii", encoding: "UTF-8", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
-
-  if (isValidUtf8Strict(B))
-    return { kind: "utf8", encoding: "UTF-8", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
-
   const cands = normalizeCandidates(cfg?.autoCandidates);
   if (pref && !cands.includes(pref)) {
     if (isSingleByteEncoding(pref) || isStatefulEncoding(pref)) return configVerdict(B, pref, "undecidable");
   }
-  const order = pref && cands.includes(pref) ? [pref, ...cands.filter((c) => c !== pref)] : cands;
+  const preferred = opts.candidateOrder?.filter((c) => cands.includes(c)) ?? [];
+  const order = pref && cands.includes(pref)
+    ? [pref, ...cands.filter((c) => c !== pref)]
+    : preferred.length ? [...preferred, ...cands.filter((c) => !preferred.includes(c))] : cands;
   const pass: string[] = [];
   let exhaustive = true;
   for (let i = 0; i < order.length; i++) {
@@ -230,7 +254,6 @@ interface CacheEntry {
   limited: boolean;
 }
 const fileCache = new Map<string, CacheEntry>();
-const fsStat = fsp.stat;
 const CFG_SEP = "\u0000";
 
 function cfgKeyPart(cfg: ClassifyConfig | null): string {
@@ -253,21 +276,6 @@ export function classifyFileCached(absPath: string, cfg: ClassifyConfig | null, 
   if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size && (!hit.limited || !exhaustiveWanted)) return hit.verdict;
   const verdict = classifyBuffer(readFileSync(absPath), cfg, opts);
   store(key, st, verdict, !exhaustiveWanted);
-  return verdict;
-}
-
-export async function verdictForBuffer(absPath: string, buf: Buffer, cfg: ClassifyConfig | null): Promise<Verdict> {
-  const key = cacheKey(absPath, cfg);
-  let st;
-  try {
-    st = await fsStat(absPath);
-  } catch {
-    return classifyBuffer(buf, cfg);
-  }
-  const hit = fileCache.get(key);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.verdict;
-  const verdict = classifyBuffer(buf, cfg);
-  store(key, st, verdict);
   return verdict;
 }
 

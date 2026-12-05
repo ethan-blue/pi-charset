@@ -51,6 +51,9 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | A-30 | `edit` 与 `write` 均拒绝符号链接、硬链接和只读目标，原始字节不变 | PASS | `test/edit-transaction.test.ts`、`test/regressions.test.ts` |
 | A-31 | 失败诊断取自真实原文，JSON 转义后仍不超过 4 KiB | PASS | `test/edit-plan.test.ts` |
 | A-32 | 在混编码语料上用模型驱动任务对照原生 `edit` 与 pi-charset | PASS | `test/eval/` 脚本与原始记录；结果见 [`MODEL-EVAL.md`](./MODEL-EVAL.md) |
+| A-33 | 零配置下无法判定的字节保持 `unknown`：`read` 给出 UNKNOWN 提示，`edit` 与 `write` 均拒绝 | PASS | `test/zero-config.test.ts` |
+| A-34 | 兄弟推断与穷尽候选列表得到相同的编码与行尾，按目录缓存，兄弟文件变化后重算 | PASS | `test/zero-config.test.ts` |
+| A-35 | 纯 ASCII 命中行无需读取文件即可显示，编码无法判定的文本亦然；绝不暴露二进制文件 | PASS | `test/grep.test.ts` |
 
 ## 2. 测试套件分布
 
@@ -80,6 +83,7 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | `test/perf/io-latency.test.ts` | 300 次 8.7KB GBK 读写循环与 1MB 文件读写延迟 |
 | `test/perf/grep-scale.test.ts` | 2000 个 GBK/UTF-8 混合文件搜索与 `AbortSignal` 取消延迟 |
 | `test/perf/grep-mismatched-pass.test.ts`、`test/perf/search-tree.test.ts` | 错误编码趟正则命中拒绝并保持 GBK 上下文与行号、子进程收尾、按需计时探针 |
-| `test/perf/grep-hits.test.ts` | 逐命中文件访问：多 GBK 文件分散命中与大文件深处单命中，冷热分类器；`CHARSET_HITS_TIMINGS` 按需计时 |
+| `test/perf/grep-hits.test.ts` | 逐命中文件访问：多 GBK 文件分散命中、ASCII 行标识符搜索与大文件深处单命中，冷热分类器；`CHARSET_HITS_TIMINGS` 按需计时
+| `test/perf/read-zero-config.test.ts` | 零配置读取路径：传统编码文件、传统编码兄弟中的 ASCII 文件、目录缓存、读取加编辑；`CHARSET_READ_TIMINGS` 按需计时 |
 | `test/perf/edit-engine.bench.test.ts`、`test/perf/edit-engine-phases.bench.test.ts` | 按需启用的 36 场景编辑基准与分阶段计时（`CHARSET_BENCH_OUT`、`CHARSET_PHASES_OUT`）；原始样本在 `test/perf/results/` |
 | `test/eval/` | 原生与 pi-charset 成对模型任务对照的脚本、冻结任务集、语料来源与原始记录；用 Node 运行，不属于 vitest |

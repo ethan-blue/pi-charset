@@ -51,6 +51,9 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | A-30 | Reject symbolic links, hard links and read-only targets for `edit` and `write` with original bytes intact | PASS | `test/edit-transaction.test.ts`, `test/regressions.test.ts` |
 | A-31 | Return bounded diagnostics from actual source within 4 KiB, including JSON-escaped text | PASS | `test/edit-plan.test.ts` |
 | A-32 | Compare native `edit` and pi-charset on model-driven tasks over a mixed-encoding corpus | PASS | `test/eval/` harness and raw records; results in [`MODEL-EVAL.md`](MODEL-EVAL.md) |
+| A-33 | In zero-config mode, undecodable bytes stay `unknown`: `read` reports the UNKNOWN notice and both `edit` and `write` refuse | PASS | `test/zero-config.test.ts` |
+| A-34 | Sibling inference gives the same encoding and line ending as the exhaustive candidate list, is cached per directory, and is recomputed when a sibling changes | PASS | `test/zero-config.test.ts` |
+| A-35 | Show a pure-ASCII hit line without reading the file, also in undecodable text; never surface binary files | PASS | `test/grep.test.ts` |
 
 ## 2. Test Suite Breakdown
 
@@ -80,6 +83,7 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | `test/perf/io-latency.test.ts` | 300x 8.7KB GBK read/write loop and 1MB file read/write latency |
 | `test/perf/grep-scale.test.ts` | 2,000-file mixed GBK/UTF-8 search and `AbortSignal` cancellation latency |
 | `test/perf/grep-mismatched-pass.test.ts`, `test/perf/search-tree.test.ts` | Wrong-pass regex rejection with GBK context and line numbers, child-process teardown, opt-in timing probes |
-| `test/perf/grep-hits.test.ts` | Per-hit file access: hits across many GBK files and one deep hit in a large file, warm and cold classifier; opt-in timings with `CHARSET_HITS_TIMINGS` |
+| `test/perf/grep-hits.test.ts` | Per-hit file access: hits across many GBK files, ASCII-line identifier search and one deep hit in a large file, warm and cold classifier; opt-in timings with `CHARSET_HITS_TIMINGS`
+| `test/perf/read-zero-config.test.ts` | Zero-config read path: legacy file, ASCII file among legacy siblings, directory cache, read-plus-edit; opt-in timings with `CHARSET_READ_TIMINGS` |
 | `test/perf/edit-engine.bench.test.ts`, `test/perf/edit-engine-phases.bench.test.ts` | Opt-in 36-scenario edit benchmark and per-stage timings (`CHARSET_BENCH_OUT`, `CHARSET_PHASES_OUT`); raw samples under `test/perf/results/` |
 | `test/eval/` | Paired model-task harness, frozen task set, corpus provenance and raw records for the native versus pi-charset comparison; run with Node, not vitest |

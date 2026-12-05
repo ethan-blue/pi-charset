@@ -1,5 +1,27 @@
 # 实施进度与基准记录
 
+## 审计与优化轮次 · 2026-12-05
+
+在 `d2da356` 之后对源码的一次完整梳理，由五个问题驱动：提升性能、删除无用代码、找出边界条件、重新审视设计、打磨。设计层面的结论见 [DESIGN-REVIEW.md](./DESIGN-REVIEW.md)；本节记录改了什么以及测量结果。
+
+**时间花在哪里。** 分类器为每个消费者都计算穷尽的七候选列表，却只有 `/charset-init` 读取它；同一批字节还会按推断出的规则再分类一次。为 ASCII 文件和新文件推断编码的兄弟扫描在每次此类读写时都无缓存地执行。`grep` 里纯 ASCII 的命中行会被分类并读取文件，而 ASCII 在所有受支持编码里都相同。
+
+| 改动 | 之前 | 之后 |
+| --- | ---: | ---: |
+| 零配置读取 GBK 文件（408 KB），冷缓存 | 36 ms | 8 ms |
+| 在有 16 个 GBK 兄弟的目录里读 ASCII 文件，冷缓存 | 89 ms | 28 ms |
+| 同一文件再读一次，目录缓存命中 | 每次 93 ms | 1.9 ms |
+| 读取并编辑一次 GBK 文件，冷缓存 | 125 ms | 36 ms |
+| 60 个 GBK 文件中的标识符搜索，ASCII 命中行，冷分类器 | 293 ms | 44 ms（ripgrep 自身的扫描） |
+
+机制：`classifyBuffer` 新增 `candidateOrder` 与 WeakMap 判定记忆；`inferAdaptiveRule` 按最窄优先、首个通过即停分类，并记录判定供读写计划复用；`inferFromSiblings` 跨所有传统编码兄弟逐个候选测试、最窄优先，得到与穷尽列表相同的公共编码，并按目录缓存在所选兄弟的大小与 mtime 签名之后。`grep` 对 ripgrep 给出的纯 ASCII 行直接信任，不碰文件。原始样本：`test/perf/results/windows-read-zero-config.json` 与 `windows-grep-hits.json` 的 `round2` 块；设置 `CHARSET_READ_TIMINGS` / `CHARSET_HITS_TIMINGS` 复现。
+
+**审计发现的 bug。** 零配置下按规则的 UTF-8 偏好二次分类会把无法判定的字节标成 `config/undecidable`，于是 (a) 读取时 UNKNOWN 提示从不出现，(b) `write` 会用 UTF-8 覆盖这些字节，而闸门 3 承诺的是拒绝。复用第一次判定同时修掉两者；`test/zero-config.test.ts` 现在覆盖提示、编辑拒绝与写入拒绝。另修复：`write` 的硬链接拒绝在替换前报告，不再被通用的写入失败包裹；名为 `..notes` 的文件在 grep 输出里不再丢失相对路径。
+
+**行为变更。** 纯 ASCII 行上的命中现在即使文件编码无法判定也会显示，因为该行在任何编码下都相同；此类文件中的非 ASCII 行仍然隐藏，`context` 退化为只输出命中行。二进制文件不受影响，因为 ripgrep 对它们不产生匹配。
+
+**已删除。** `verdictForBuffer`（它还缺少缓存的 limited 条目规则）、`planBomBytes`、`detectLineEnding`、`detectLineEndingFromText`、`buildEncodingGroups`、`globDirPrefix`。`sysnote.ts` 改为异步遍历，不再在会话开始时阻塞宿主循环。
+
 ## 候选版验收 · 2026-12-03
 
 基线为 `bed85e5`（v0.1.4）。实现从本地提交 `202fc73`（v0.1.5-rc.1）开始，本轮验收修复已提交为 `8f9e98e`。

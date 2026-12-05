@@ -1,0 +1,265 @@
+{
+ "description": "Zero-config read path before and after narrowest-first classification, verdict reuse between the adaptive rule and the read/write plans, and the per-directory sibling inference cache. Windows 11, Node 24.18.0, Pi 1.4.0 lockfile. Warm directory cache = the same ASCII file read again while its siblings are unchanged, the common case in a session.",
+ "baseline": "d2da356",
+ "candidate": "working tree after this round",
+ "order": [
+  "before-a",
+  "before-b",
+  "after-c",
+  "after-d"
+ ],
+ "repeats": 7,
+ "before": {
+  "a": {
+   "platform": "win32",
+   "node": "v24.18.0",
+   "siblings": 16,
+   "lines": 1200,
+   "bigLines": 5600,
+   "legacyBytes": 417301,
+   "runs": [
+    {
+     "label": "read legacy GBK file (408 KB), cold caches",
+     "first": 44.6,
+     "median": 36.17,
+     "samples": [
+      36.17,
+      35.8,
+      35.59,
+      34.91,
+      43.04,
+      37.04
+     ]
+    },
+    {
+     "label": "read ASCII file with 16 GBK siblings, cold caches",
+     "first": 102.07,
+     "median": 88.19,
+     "samples": [
+      102.92,
+      87.88,
+      90.92,
+      86.82,
+      88.19,
+      87.45
+     ]
+    },
+    {
+     "label": "read ASCII file again, warm directory cache",
+     "first": 90.04,
+     "median": 93.37,
+     "samples": [
+      93.37,
+      89.53,
+      86.19,
+      92.77,
+      104.09,
+      118.97
+     ]
+    },
+    {
+     "label": "read + one edit on the legacy file, cold caches",
+     "first": 161.41,
+     "median": 137.22,
+     "samples": [
+      154.19,
+      129.05,
+      136.67,
+      128.48,
+      152.84,
+      137.22
+     ]
+    }
+   ]
+  },
+  "b": {
+   "platform": "win32",
+   "node": "v24.18.0",
+   "siblings": 16,
+   "lines": 1200,
+   "bigLines": 5600,
+   "legacyBytes": 417301,
+   "runs": [
+    {
+     "label": "read legacy GBK file (408 KB), cold caches",
+     "first": 46.01,
+     "median": 35.44,
+     "samples": [
+      35.55,
+      35.11,
+      34.46,
+      35.44,
+      42.23,
+      34.61
+     ]
+    },
+    {
+     "label": "read ASCII file with 16 GBK siblings, cold caches",
+     "first": 102.48,
+     "median": 89.71,
+     "samples": [
+      105.91,
+      88.42,
+      89.33,
+      88.26,
+      90.18,
+      89.71
+     ]
+    },
+    {
+     "label": "read ASCII file again, warm directory cache",
+     "first": 95.15,
+     "median": 112.2,
+     "samples": [
+      102.71,
+      109.91,
+      106.56,
+      112.2,
+      122.32,
+      115.81
+     ]
+    },
+    {
+     "label": "read + one edit on the legacy file, cold caches",
+     "first": 135.22,
+     "median": 113.82,
+     "samples": [
+      123.47,
+      113.65,
+      136.04,
+      104.81,
+      113.82,
+      109.25
+     ]
+    }
+   ]
+  }
+ },
+ "after": {
+  "c": {
+   "platform": "win32",
+   "node": "v24.18.0",
+   "siblings": 16,
+   "lines": 1200,
+   "bigLines": 5600,
+   "legacyBytes": 417301,
+   "runs": [
+    {
+     "label": "read legacy GBK file (408 KB), cold caches",
+     "first": 8.13,
+     "median": 8.56,
+     "samples": [
+      8.11,
+      8.36,
+      9.23,
+      8.82,
+      8.56,
+      8.13
+     ]
+    },
+    {
+     "label": "read ASCII file with 16 GBK siblings, cold caches",
+     "first": 27.12,
+     "median": 28.06,
+     "samples": [
+      28.06,
+      28.75,
+      25.05,
+      34.59,
+      23.14,
+      25.57
+     ]
+    },
+    {
+     "label": "read ASCII file again, warm directory cache",
+     "first": 2.51,
+     "median": 1.89,
+     "samples": [
+      2.62,
+      1.55,
+      1.44,
+      1.64,
+      2.26,
+      1.89
+     ]
+    },
+    {
+     "label": "read + one edit on the legacy file, cold caches",
+     "first": 54.18,
+     "median": 40.11,
+     "samples": [
+      47.28,
+      40.11,
+      41.96,
+      35.23,
+      32.91,
+      36.69
+     ]
+    }
+   ]
+  },
+  "d": {
+   "platform": "win32",
+   "node": "v24.18.0",
+   "siblings": 16,
+   "lines": 1200,
+   "bigLines": 5600,
+   "legacyBytes": 417301,
+   "runs": [
+    {
+     "label": "read legacy GBK file (408 KB), cold caches",
+     "first": 8.02,
+     "median": 7.89,
+     "samples": [
+      7.82,
+      7.87,
+      7.39,
+      8.31,
+      7.89,
+      8.13
+     ]
+    },
+    {
+     "label": "read ASCII file with 16 GBK siblings, cold caches",
+     "first": 28.72,
+     "median": 27.03,
+     "samples": [
+      25.21,
+      27.57,
+      27.03,
+      31.98,
+      25.43,
+      21.54
+     ]
+    },
+    {
+     "label": "read ASCII file again, warm directory cache",
+     "first": 2.03,
+     "median": 1.79,
+     "samples": [
+      1.53,
+      1.79,
+      1.73,
+      1.54,
+      1.8,
+      2.07
+     ]
+    },
+    {
+     "label": "read + one edit on the legacy file, cold caches",
+     "first": 37.13,
+     "median": 31.25,
+     "samples": [
+      30.91,
+      38.15,
+      30.51,
+      30.57,
+      36.07,
+      31.25
+     ]
+    }
+   ]
+  }
+ },
+ "method": "test/perf/read-zero-config.test.ts run against a git archive of the baseline in a temporary directory with its own npm ci, and against the working tree; two independent vitest processes per side; medians exclude the first sample."
+}

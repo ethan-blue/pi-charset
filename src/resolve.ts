@@ -1,7 +1,7 @@
 // Read and write encoding plan resolution (supports both explicit .pi-charset.json and zero-config adaptive inference).
 import { readFile } from "node:fs/promises";
 import * as path from "node:path";
-import { findNearestConfig, inferAdaptiveRule, resolveFileRule, CONFIG_FILENAME, type ResolvedConfig } from "./config";
+import { adaptiveVerdictFor, findNearestConfig, inferAdaptiveRule, resolveFileRule, CONFIG_FILENAME, type ResolvedConfig } from "./config";
 import { classifyBuffer, describeVerdict, exactRoundTrip, type Kind, type Verdict } from "./encoding/classify";
 import { isGBEncoding, normalizeEncoding } from "./encoding/converter";
 
@@ -51,11 +51,15 @@ export async function resolveReadPlan(absFilePath: string, preloadedRaw?: Buffer
       warnings: [...rule.warnings],
     };
   }
-  const verdict = classifyBuffer(raw, {
-    sourceEncoding: rule.sourceEncoding,
-    autoCandidates: rule.autoCandidates,
-    force: rule.force,
-  });
+  // An adaptive rule was derived from these very bytes: its verdict already carries the inferred preference,
+  // and reusing it also keeps undecodable bytes "unknown" instead of "config/undecidable" under a UTF-8 pref.
+  const verdict = rule.adaptive && raw
+    ? (adaptiveVerdictFor(raw) ?? classifyBuffer(raw, { sourceEncoding: rule.sourceEncoding, autoCandidates: rule.autoCandidates, force: rule.force }))
+    : classifyBuffer(raw, {
+        sourceEncoding: rule.sourceEncoding,
+        autoCandidates: rule.autoCandidates,
+        force: rule.force,
+      });
   const warnings = [...rule.warnings];
 
   let readEncoding = verdict.encoding;
@@ -117,10 +121,6 @@ function bomBytes(flag: WritePlan["addBom"]): Buffer {
   return Buffer.alloc(0);
 }
 
-export function planBomBytes(flag: WritePlan["addBom"]): Buffer {
-  return bomBytes(flag);
-}
-
 export async function resolveWritePlan(
   absFilePath: string,
   content: string,
@@ -129,11 +129,15 @@ export async function resolveWritePlan(
   const raw = preloadedRaw !== undefined ? preloadedRaw : await readRawOrNull(absFilePath);
   const rule = await effectiveRuleFor(absFilePath, raw);
   const warnings = [...rule.warnings];
-  const verdict = raw === null ? null : classifyBuffer(raw, {
-    sourceEncoding: rule.sourceEncoding,
-    autoCandidates: rule.autoCandidates,
-    force: rule.force,
-  });
+  // Reusing the adaptive verdict keeps undecidable bytes "unknown" here too, so Gate 3 rejects the write
+  // instead of treating them as decodable under the rule's UTF-8 preference.
+  const verdict = raw === null ? null
+    : rule.adaptive ? (adaptiveVerdictFor(raw) ?? classifyBuffer(raw, { sourceEncoding: rule.sourceEncoding, autoCandidates: rule.autoCandidates, force: rule.force }))
+    : classifyBuffer(raw, {
+        sourceEncoding: rule.sourceEncoding,
+        autoCandidates: rule.autoCandidates,
+        force: rule.force,
+      });
   const targetFromConfig = normalizeEncoding(rule.writeEncoding || rule.sourceEncoding);
 
   // New files and pure-ASCII files use the configured or sibling-inferred write target for their scope.

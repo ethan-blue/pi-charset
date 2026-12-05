@@ -58,7 +58,7 @@
 `pi-charset` 安装后无需编写 `.pi-charset.json` 即可直接工作：
 - **已存在文件**：读取时按文件自身字节判定出的编码（`GBK`、`GB18030`、`Big5`、`UTF-16`、`UTF-8`）解码；写入时自动保持原文件编码、原有行尾（`CRLF` 或 `LF`）与 BOM。
 - **新建文件与纯 ASCII 文件加中文**：未放置 `.pi-charset.json` 时，自动扫描同目录下的相邻源码文件（优先匹配同语言后缀族，如 `.c`/`.h`），继承该目录的主流编码与行尾格式（同目录为 UTF-8 或空目录时默认 `UTF-8`）。
-- **多编码搜索（`grep`）**：ripgrep 首趟搜索 UTF-8，并通过 BOM 自动识别 UTF-16。正则或非 ASCII 字面量搜索在零配置下追加 GB18030 搜索趟，有 `.pi-charset.json` 时按配置候选编码分趟。命中经文件字节判定复核后按 `file:line` 去重。
+- **多编码搜索（`grep`）**：ripgrep 首趟搜索 UTF-8，并通过 BOM 自动识别 UTF-16。正则或非 ASCII 字面量搜索在零配置下追加 GB18030 搜索趟，有 `.pi-charset.json` 时按配置候选编码分趟。命中经文件字节判定复核后按 `file:line` 去重。纯 ASCII 行上的命中在任何编码下都相同，因此无需读取文件即可显示——编码无法判定的文本也不例外。
 
 ## 快速开始
 
@@ -166,4 +166,4 @@ npm run verify          # 依次运行 typecheck + test + check:release
 
 [MIT](./LICENSE) © 2026 ethan-blue
 
-[编辑引擎原方案](docs/zh-CN/EDITING-PLAN.md) · [实施进度与基准](docs/zh-CN/PROGRESS.md) · [模型任务对照](docs/zh-CN/MODEL-EVAL.md)
+[编辑引擎原方案](docs/zh-CN/EDITING-PLAN.md) · [实施进度与基准](docs/zh-CN/PROGRESS.md) · [模型任务对照](docs/zh-CN/MODEL-EVAL.md) · [设计复审](docs/zh-CN/DESIGN-REVIEW.md)

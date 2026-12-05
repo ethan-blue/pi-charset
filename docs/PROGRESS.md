@@ -1,5 +1,27 @@
 # Implementation and benchmark record
 
+## Audit and optimization round · 2026-12-05
+
+A full pass over the source after `d2da356`, driven by five questions: raise performance, remove unused code, find edge cases, re-examine the design, polish. The design-level conclusions are in [DESIGN-REVIEW.md](DESIGN-REVIEW.md); this section records what changed and what the measurements say.
+
+**Where the time was going.** The classifier computed the exhaustive seven-candidate list for every consumer, although only `/charset-init` reads it, and the same bytes were classified a second time under the inferred rule. The sibling scan that infers the encoding for ASCII and new files ran uncached on every such read or write. A pure-ASCII hit line in `grep` was classified and read although ASCII is identical in every supported encoding.
+
+| Change | Before | After |
+| --- | ---: | ---: |
+| Read legacy GBK file (408 KB), zero-config, cold caches | 36 ms | 8 ms |
+| Read ASCII file in a directory with 16 GBK siblings, cold caches | 89 ms | 28 ms |
+| Same read again, directory cache hit | 93 ms every time | 1.9 ms |
+| Read plus one edit on the legacy file, cold caches | 125 ms | 36 ms |
+| Identifier search, ASCII hit lines in 60 GBK files, cold classifier | 293 ms | 44 ms (ripgrep's own scan) |
+
+Mechanism: `classifyBuffer` gained `candidateOrder` and a WeakMap verdict memo; `inferAdaptiveRule` classifies narrowest-first with an early stop and records its verdict for the read and write plans to reuse; `inferFromSiblings` tests one candidate at a time across all legacy siblings, narrowest first, which yields the same common encoding as the exhaustive list, and is cached per directory behind a size-and-mtime signature of the selected siblings. `grep` trusts an ASCII-only line from ripgrep without touching the file. Raw samples: `test/perf/results/windows-read-zero-config.json` and the `round2` block of `windows-grep-hits.json`; reproduce with `CHARSET_READ_TIMINGS` / `CHARSET_HITS_TIMINGS`.
+
+**Bugs the audit found.** In zero-config mode the second classification under the rule's UTF-8 preference relabelled undecodable bytes as `config/undecidable`, so (a) the UNKNOWN notice never appeared on read and (b) `write` overwrote them as UTF-8 although Gate 3 promises a refusal. Reusing the first verdict fixes both; `test/zero-config.test.ts` now covers the notice, the edit refusal and the write refusal. Also fixed: the hard-link refusal on `write` is reported before the replacement instead of wrapped in a generic write failure, and a file named `..notes` no longer loses its relative path in grep output.
+
+**Behaviour change.** A hit on a pure-ASCII line is now shown even when the file's encoding cannot be determined, because the line is exact regardless; non-ASCII lines in such files stay hidden and `context` falls back to the match line alone. Binary files are unaffected because ripgrep emits no matches for them.
+
+**Removed.** `verdictForBuffer` (also lacked the cache's limited-entry rule), `planBomBytes`, `detectLineEnding`, `detectLineEndingFromText`, `buildEncodingGroups`, `globDirPrefix`. `sysnote.ts` now traverses asynchronously instead of blocking the host loop at session start.
+
 ## Candidate acceptance · 2026-12-03
 
 The baseline is `bed85e5` (v0.1.4). The implementation starts at local commit `202fc73` (v0.1.5-rc.1), and the acceptance fixes are committed as `8f9e98e`.

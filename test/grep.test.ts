@@ -36,6 +36,27 @@ describe("searchFiles 多编码搜索", () => {
     ].join("\n"));
   });
 
+  it("shows ASCII-only hit lines without classifying the file, including undecodable text", async () => {
+    // One lead byte followed by an impossible trail byte: no candidate encoding round-trips, so the file is undecidable.
+    writeFileSync(join(root, "damaged.c"), Buffer.concat([
+      Buffer.from("#define NEEDLE 224\r\n/* "), Buffer.from([0x81, 0x20]), Buffer.from(" */\r\nint x = 0; // 中文 NEEDLE\r\n"),
+    ]));
+    const hit = await searchFiles(root, { pattern: "NEEDLE", literal: true });
+    expect(hit?.text).toBe("damaged.c:1: #define NEEDLE 224");
+    const withContext = await searchFiles(root, { pattern: "NEEDLE", literal: true, context: 2 });
+    // Context needs the encoding; the exact ASCII match line is still reported on its own.
+    expect(withContext?.text.split("\n")[0]).toBe("damaged.c:1: #define NEEDLE 224");
+    expect(withContext?.text).not.toContain("damaged.c-2-");
+    // The line with non-ASCII bytes cannot be verified against a known encoding and stays hidden.
+    expect(withContext?.text).not.toMatch(/damaged\.c:3:/);
+  });
+
+  it("never surfaces binary files through the ASCII fast path", async () => {
+    writeFileSync(join(root, "bin.c"), Buffer.concat([Buffer.from("int NEEDLE = 1;\r\nchar buf[2] = \""), Buffer.from([0, 0]), Buffer.from("\";\r\n")]));
+    const result = await searchFiles(root, { pattern: "NEEDLE", literal: true });
+    expect(result?.text).toBe("No matches found");
+  });
+
   it("uses ripgrep's LF-delimited line numbers when a line contains bare CR", async () => {
     writeFileSync(join(root, "text.txt"), "prefix\rNEEDLE\r\nlast");
     const result = await searchFiles(root, { pattern: "NEEDLE", literal: true, context: 1 });

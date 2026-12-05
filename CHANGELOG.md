@@ -15,7 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Use one exact edit plan for preview and execution in all encodings. Repeated or overlapping matches are rejected; fuzzy normalization is no longer applied. A no-op does not overwrite the file.
 - Bind edits to a per-session observed version and immutable snapshot, preserving encoding, BOM, line endings, and untouched bytes. Reject stale previews, unsupported links, and unencodable replacements before writing.
 - Return bounded source hints and distinguish pre-replacement errors from uncertain or failed post-replacement verification.
-- Decode only the lines a search prints or verifies and classify hit files without the exhaustive candidate list; the first search over a legacy-encoded tree is about 3.5× faster with byte-identical output.
+- Decode only the lines a search prints or verifies and classify hit files without the exhaustive candidate list; the first search over a legacy-encoded tree is about 3.5× faster with byte-identical output. ASCII-only hit lines skip classification and file access entirely, which also surfaces them in text whose encoding cannot be determined.
+- Classify legacy bytes narrowest-first with an early stop, reuse that verdict for the read and write plans, and cache sibling inference per directory: zero-config reads of legacy files are about 4× faster, and repeated reads inside a legacy directory about 50× faster.
 
 ### Fixed
 
@@ -25,6 +26,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Check relative links against the packaged files and include both contribution guides.
 - Keep prereleases on the npm `next` channel and mark them as prereleases on GitHub.
 - Reject `write` to a hard-linked file instead of silently breaking the link, matching `edit`.
+- Refuse `write` over bytes that no encoding can decode in zero-config mode. The second classification under the rule's UTF-8 preference used to relabel them as decodable and overwrite them as UTF-8.
+- Report the UNKNOWN notice when reading undecidable bytes in zero-config mode, not only under a configuration.
+
+### Removed
+
+- Unused helpers: `verdictForBuffer`, `planBomBytes`, `detectLineEnding`, `detectLineEndingFromText`, `buildEncodingGroups` and `globDirPrefix`.
 
 ## [0.1.4] - 2026-10-28
 

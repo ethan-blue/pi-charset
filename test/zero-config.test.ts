@@ -102,3 +102,38 @@ describe("零配置自适应模式：同目录邻居推断（新建文件与纯 
     expect(readFileSync(newFile).equals(Buffer.from("/* 新文件 UTF-8 */\n", "utf-8"))).toBe(true);
   });
 });
+
+describe("零配置自适应模式：判定复用与目录推断缓存", () => {
+  it("读取无法判定的字节时给出 UNKNOWN 提示，且 edit 与 write 均被拒绝", async () => {
+    const d = tmp("adaptive-unknown-");
+    const bad = put(d, "bad.c", Buffer.concat([Buffer.from("int a = 1;\r\n/* "), Buffer.from([0x81, 0x20]), Buffer.from(" */\r\n")]));
+    const notes: string[] = [];
+    const r = makeReadOperations(() => {}, (n) => notes.push(n));
+    await r.readFile(bad);
+    // The adaptive verdict is reused by the read plan, so the bytes stay "unknown" instead of "config/undecidable".
+    expect(notes.some((n) => /UNKNOWN/.test(n))).toBe(true);
+    await expect(edit(d, bad, "int a = 1;", "int a = 2;")).rejects.toThrow("UNSUPPORTED_FILE");
+    await expect(makeWriteOperations().writeFile(bad, "int a = 2;\r\n")).rejects.toThrow(/UNKNOWN|判定/);
+    expect(readFileSync(bad).subarray(0, 2)).toEqual(Buffer.from("in"));
+  });
+
+  it("同目录推断按目录缓存，并在兄弟文件变化后重新计算", async () => {
+    const d = tmp("adaptive-sibling-cache-");
+    const sibling = put(d, "legacy.c", gbk("int a = 1; // 中文\r\n"));
+    const ascii = put(d, "ascii.c", "int b = 2;\r\n");
+    const w = makeWriteOperations();
+    await w.writeFile(ascii, "int b = 2; // 中文\r\n");
+    expect(readFileSync(ascii)).toEqual(gbk("int b = 2; // 中文\r\n"));
+    // Same directory, same siblings: the new file inherits GBK + CRLF from the cached inference.
+    const fresh = path.join(d, "ascii2.c");
+    await w.writeFile(fresh, "int c = 3; // 中文\n");
+    expect(readFileSync(fresh)).toEqual(gbk("int c = 3; // 中文\r\n"));
+    // Leave only the sibling, now UTF-8 with a different size: the signature changes and so does the rule.
+    rmSync(ascii); rmSync(fresh);
+    writeFileSync(sibling, Buffer.from("int a = 1; // 中文 UTF-8 content\r\n", "utf8"));
+    const after = path.join(d, "ascii3.c");
+    await w.writeFile(after, "int d = 4; // 中文\n");
+    // UTF-8 trees inherit no line ending, so a new file keeps the content's own endings.
+    expect(readFileSync(after)).toEqual(Buffer.from("int d = 4; // 中文\n", "utf8"));
+  });
+});

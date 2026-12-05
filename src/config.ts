@@ -11,7 +11,7 @@ import {
   isStatefulEncoding,
   normalizeEncoding,
 } from "./encoding/converter";
-import { classifyBuffer, DEFAULT_AUTO_CANDIDATES } from "./encoding/classify";
+import { classifyBuffer, DEFAULT_AUTO_CANDIDATES, exactRoundTrip, quickKind, type Verdict } from "./encoding/classify";
 import { detectLineEndingKind } from "./encoding/line-endings";
 
 export const CONFIG_FILENAME = ".pi-charset.json";
@@ -150,6 +150,7 @@ export function configGeneration(): number {
 
 export function clearConfigCache(): void {
   dirCache.clear();
+  siblingInference.clear();
   _configGen++;
 }
 
@@ -167,9 +168,16 @@ function sameExtGroup(extA: string, extB: string): boolean {
   return cFamily.has(extA) && cFamily.has(extB);
 }
 
+// Inference over a directory repeats for every read of an ASCII file and every new-file write, so it is
+// cached per (directory, extension group, target name) and revalidated against the selected siblings'
+// size and mtime, the same evidence the classifier cache already trusts.
+const siblingInference = new Map<string, { signature: string; encoding: string; eol: NewFileLineEnding | null }>();
+
 /**
  * Scan up to 16 sibling text files in the same directory to infer the dominant encoding and line-ending style
  * when creating a new file or adding non-ASCII characters to a pure-ASCII file without a configuration file.
+ * Legacy-encoded siblings are tested one candidate at a time across all of them, narrowest first, which
+ * yields the same common encoding as collecting every sibling's full candidate list.
  */
 function inferFromSiblings(dir: string, targetExt: string, excludeBase: string): { encoding: string; eol: NewFileLineEnding | null } {
   let entries: import("node:fs").Dirent[];
@@ -187,46 +195,81 @@ function inferFromSiblings(dir: string, targetExt: string, excludeBase: string):
     })
     .slice(0, 16);
 
+  type Selected = { name: string; abs: string; mtimeMs: number; size: number };
+  const selected: Selected[] = [];
+  for (const f of files) {
+    const abs = path.join(dir, f.name);
+    try {
+      const st = statSync(abs);
+      if (st.size === 0 || st.size > 256 * 1024) continue;
+      selected.push({ name: f.name, abs, mtimeMs: st.mtimeMs, size: st.size });
+    } catch {
+      /* unreadable sibling: ignore */
+    }
+  }
+  const signature = selected.map((s) => `${s.name}:${s.size}:${s.mtimeMs}`).join("|");
+  const cacheKey = `${normalizePathKey(dir)}\u0000${targetExt}\u0000${excludeBase}`;
+  const cached = siblingInference.get(cacheKey);
+  if (cached && cached.signature === signature) return { encoding: cached.encoding, eol: cached.eol };
+
   let cjkCount = 0;
   let utf8Count = 0;
   let crlfCount = 0;
   let lfCount = 0;
-  const cjkCandidateSets: string[][] = [];
-
-  for (const f of files) {
-    const p = path.join(dir, f.name);
-    let st: { size: number };
-    try {
-      st = statSync(p);
-    } catch {
-      continue;
-    }
-    if (st.size === 0 || st.size > 256 * 1024) continue;
+  let pending: Buffer[] = [];
+  let legacyTotal = 0;
+  for (const s of selected) {
     let buf: Buffer;
     try {
-      buf = readFileSync(p);
+      buf = readFileSync(s.abs);
     } catch {
       continue;
     }
-    const v = classifyBuffer(buf, null);
-    if (v.kind === "binary" || v.kind === "unknown") continue;
+    const quick = quickKind(buf);
+    if (quick) {
+      if (quick.kind === "binary" || quick.kind === "unknown") continue;
+      const eol = detectLineEndingKind(buf);
+      if (eol === "CRLF") crlfCount++;
+      else if (eol === "LF") lfCount++;
+      if (quick.kind === "utf8" || quick.kind === "utf8-bom") utf8Count++;
+      continue;
+    }
     const eol = detectLineEndingKind(buf);
     if (eol === "CRLF") crlfCount++;
     else if (eol === "LF") lfCount++;
-    if (v.kind === "cjk") {
-      cjkCount++;
-      cjkCandidateSets.push(v.candidates.length ? v.candidates : [v.encoding]);
-    } else if (v.kind === "utf8" || v.kind === "utf8-bom") {
-      utf8Count++;
-    }
+    pending.push(buf);
+    legacyTotal++;
   }
+  // Candidates outside NARROW_CJK_ORDER still get tested, after the narrow ones, in their default order.
+  const candidates = [...NARROW_CJK_ORDER, ...DEFAULT_AUTO_CANDIDATES.filter((c) => !(NARROW_CJK_ORDER as readonly string[]).includes(c))];
+  let common: string | null = null;
+  for (const enc of candidates) {
+    if (!pending.length) break;
+    const remaining: Buffer[] = [];
+    for (const buf of pending) {
+      if (exactRoundTrip(buf, enc)) common = enc;
+      else remaining.push(buf);
+    }
+    pending = remaining;
+  }
+  // Legacy siblings still pending after every candidate are undecodable and ignored, as before.
+  cjkCount = legacyTotal - pending.length;
 
   const dominantEol: NewFileLineEnding | null = crlfCount > lfCount ? "CRLF" : lfCount > crlfCount ? "LF" : null;
-  if (cjkCount > 0 && cjkCount >= utf8Count) {
-    const common = NARROW_CJK_ORDER.find((enc) => cjkCandidateSets.every((set) => set.includes(enc))) ?? "GB18030";
-    return { encoding: common, eol: dominantEol };
-  }
-  return { encoding: "UTF-8", eol: null };
+  // Line endings are inherited only from legacy-encoded siblings; UTF-8 trees keep the host default.
+  const result = cjkCount > 0 && cjkCount >= utf8Count
+    ? { encoding: common ?? "GB18030", eol: dominantEol }
+    : { encoding: "UTF-8", eol: null };
+  if (siblingInference.size > 2000) siblingInference.clear();
+  siblingInference.set(cacheKey, { signature, encoding: result.encoding, eol: result.eol });
+  return result;
+}
+
+// The verdict behind an adaptive rule, keyed by the very buffer it classified, so the read plan that
+// immediately follows can reuse it instead of classifying the same bytes again under the inferred rule.
+const adaptiveVerdicts = new WeakMap<Buffer, Verdict>();
+export function adaptiveVerdictFor(raw: Buffer): Verdict | undefined {
+  return adaptiveVerdicts.get(raw);
 }
 
 /**
@@ -245,9 +288,12 @@ export function inferAdaptiveRule(absFilePath: string, rawBytes?: Buffer | null)
     }
   }
   if (raw && raw.length > 0) {
-    const v = classifyBuffer(raw, null);
+    // Narrowest-first with an early stop: the verdict's encoding is the narrowest candidate that
+    // round-trips, which is what pickNarrowestCandidate would select from the exhaustive list.
+    const v = classifyBuffer(raw, null, { exhaustive: false, candidateOrder: NARROW_CJK_ORDER });
+    adaptiveVerdicts.set(raw, v);
     if (v.kind === "cjk") {
-      const enc = pickNarrowestCandidate(v.candidates, v.encoding);
+      const enc = v.encoding;
       return {
         configDir: dir,
         sourceEncoding: enc,

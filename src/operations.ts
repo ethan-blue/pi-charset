@@ -103,6 +103,13 @@ function isNotFound(e: unknown): boolean {
   return (e as { code?: string })?.code === "ENOENT";
 }
 
+/** Replacing a hard-linked path with a fresh inode would silently leave the other names on stale content. */
+function hardLinkError(absPath: string, nlink: number): Error {
+  return new Error(
+    `拒写 ${absPath}：该文件有 ${nlink} 个硬链接。替换会断开与其他路径名的关联，已拒绝写入。请直接修改原文件或先解除硬链接。`,
+  );
+}
+
 /** Read the target file once prior to writing (returns null if the file does not exist yet). Rejects symlinks. */
 async function readExistingOrNull(absPath: string): Promise<Buffer | null> {
   try {
@@ -112,6 +119,7 @@ async function readExistingOrNull(absPath: string): Promise<Buffer | null> {
         `拒写 ${absPath}：该路径为符号链接（symlink）。为防止替换符号链接本身或引发安全竞态，已拒绝写入。请直接对目标文件进行修改。`,
       );
     }
+    if (lst.isFile() && lst.nlink > 1) throw hardLinkError(absPath, lst.nlink);
     if (!lst.isFile()) return null;
     return await readFile(absPath);
   } catch (e) {
@@ -423,13 +431,8 @@ export async function atomicReplace(
         `拒写 ${absPath}：该路径为符号链接（symlink）。为防止替换符号链接本身或引发安全竞态，已拒绝写入。请直接对目标文件进行修改。`,
       );
     }
-    if (lst.isFile() && lst.nlink > 1) {
-      // Replacing a hard-linked path with a fresh inode would silently leave the other
-      // names on the old content. Refuse instead, as the edit path already does.
-      throw new Error(
-        `拒写 ${absPath}：该文件有 ${lst.nlink} 个硬链接。替换会断开与其他路径名的关联，已拒绝写入。请直接修改原文件或先解除硬链接。`,
-      );
-    }
+    // The write path reports this before the replacement; the check stays here for any other caller.
+    if (lst.isFile() && lst.nlink > 1) throw hardLinkError(absPath, lst.nlink);
     if (lst.isFile()) {
       // POSIX rename checks directory permissions, not the destination's write
       // bit. Respect the existing file's access policy before replacing it.
