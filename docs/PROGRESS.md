@@ -1,5 +1,7 @@
 # Implementation and benchmark record
 
+**Fourth hosted run** ([47495906387](https://github.com/ethan-blue/pi-charset/actions/runs/47495906387) at `277203f`, concurrent passes; `hosted-<os>-bench-round4.json`). Regex over the 2,048-file tree 39 → 16 ms on Ubuntu and 266 → 123 ms on hosted Windows; the limit-one query 10 → 8 ms on Ubuntu and 81 → 123 ms on Windows, where the two stopped passes now cost their spawn and teardown. Identifier search 6.7 / 47 ms, cold 60-file literal search 288 / 318 ms.
+
 ## Native tools versus pi-charset, side by side · 2026-12-05
 
 `test/perf/grep-native-vs-charset.test.ts` runs Pi's native `grep` and the encoding-aware `grep` on two identical 200-file trees, one UTF-8 and one GBK, with the same four queries; `test/perf/results/windows-native-vs-charset.json` holds every row. Making the encoding passes concurrent is the change measured here: they are independent ripgrep scans, so a query now waits for the slowest pass instead of the sum, and the first pass to fill the limit stops the others.

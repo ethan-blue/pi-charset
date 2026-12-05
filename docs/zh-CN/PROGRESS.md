@@ -1,5 +1,7 @@
 # 实施进度与基准记录
 
+**第四次托管运行**（`277203f` 上的 [47495906387](https://github.com/ethan-blue/pi-charset/actions/runs/47495906387)，搜索趟并行；`hosted-<os>-bench-round4.json`）。2048 文件目录树上的正则 Ubuntu 39 → 16 ms，托管 Windows 266 → 123 ms；上限为 1 的查询 Ubuntu 10 → 8 ms，Windows 81 → 123 ms——被停掉的两趟现在要付出启动与收尾的代价。标识符搜索 6.7 / 47 ms，60 文件冷字面量搜索 288 / 318 ms。
+
 ## 原生工具与 pi-charset 同台对照 · 2026-12-05
 
 `test/perf/grep-native-vs-charset.test.ts` 在两棵相同的 200 文件树（一棵 UTF-8，一棵 GBK）上用同样的四个查询运行 Pi 原生 `grep` 与编码感知 `grep`；`test/perf/results/windows-native-vs-charset.json` 保存全部记录。这里测量的改动是编码趟并行：它们是相互独立的 ripgrep 扫描，查询现在等最慢的一趟而不是总和，第一个凑满上限的趟会停掉其他趟。
