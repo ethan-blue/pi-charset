@@ -89,6 +89,7 @@ The matrix below maps expected behavior to test suites; it is not a live CI repo
 | `test/perf/grep-mismatched-pass.test.ts`, `test/perf/search-tree.test.ts` | Wrong-pass regex rejection with GBK context and line numbers, child-process teardown, opt-in timing probes |
 | `test/perf/grep-hits.test.ts` | Per-hit file access: hits across many GBK files, ASCII-line identifier search and one deep hit in a large file, warm and cold classifier; opt-in timings with `CHARSET_HITS_TIMINGS`
 | `test/perf/read-zero-config.test.ts` | Zero-config read path: legacy file, ASCII file among legacy siblings, directory cache, read-plus-edit; opt-in timings with `CHARSET_READ_TIMINGS` |
+| `test/perf/grep-native-vs-charset.test.ts` | Opt-in side-by-side of the native and encoding-aware grep on identical UTF-8 and GBK trees (`CHARSET_NATIVE_VS`): latency, hit counts, U+FFFD and Chinese shown; asserts only the extension's results |
 | `test/family.test.ts` | Cross-family disambiguation for all five CJK families, ambiguity refusal and ASCII allowance, declared override, sibling inference by family, Big5 edit round trip |
 | `test/undo.test.ts` | Session undo journal: restore after write and edit, remove created files, refusal guards, observed-version update, path-limited auto-commit and its failure notice |
 | `test/perf/edit-engine.bench.test.ts`, `test/perf/edit-engine-phases.bench.test.ts` | Opt-in 36-scenario edit benchmark and per-stage timings (`CHARSET_BENCH_OUT`, `CHARSET_PHASES_OUT`); raw samples under `test/perf/results/` |

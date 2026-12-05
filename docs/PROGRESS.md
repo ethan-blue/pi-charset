@@ -1,5 +1,22 @@
 # Implementation and benchmark record
 
+## Native tools versus pi-charset, side by side · 2026-12-05
+
+`test/perf/grep-native-vs-charset.test.ts` runs Pi's native `grep` and the encoding-aware `grep` on two identical 200-file trees, one UTF-8 and one GBK, with the same four queries; `test/perf/results/windows-native-vs-charset.json` holds every row. Making the encoding passes concurrent is the change measured here: they are independent ripgrep scans, so a query now waits for the slowest pass instead of the sum, and the first pass to fill the limit stops the others.
+
+| Query, warm median ms | Tree | Native | Charset, sequential passes | Charset, concurrent passes | Native result | Charset result |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| ASCII identifier, literal, limit 20 | UTF-8 | 17.6 | 38.2 | 37.9 | 20 hits | 20 hits |
+| Chinese literal, limit 20 | UTF-8 | 15.8 | 31.4 | 31.4 | 20 hits | 20 hits |
+| Han-class regex, limit 20 | UTF-8 | 58.5 | 148.8 | 92.7 | 0 hits | 0 hits |
+| Chinese literal, context 1, limit 5 | UTF-8 | 16.7 | 33.6 | 33.6 | 5 blocks | 5 blocks |
+| ASCII identifier, literal, limit 20 | GBK | 26.7 | 53.0 | 48.8 | 20 hits, **120 U+FFFD** | 20 hits, no U+FFFD |
+| Chinese literal, limit 20 | GBK | 62.0 | 108.9 | 34.2 | **No matches found** | 20 hits |
+| Han-class regex, limit 20 | GBK | 63.5 | 153.1 | 97.5 | 0 hits | 0 hits |
+| Chinese literal, context 1, limit 5 | GBK | 59.2 | 105.9 | 35.1 | **No matches found** | 5 blocks |
+
+On a UTF-8 tree both tools return the same lines and the extension costs 15–35 ms more per query for classification and line access, which is below what a person notices. On a GBK tree the native tool is unusable for Chinese, and for ASCII identifiers it returns every Chinese comment as U+FFFD; the extension is correct and, with concurrent passes, faster than the native tool's failed query. The remaining UTF-8-tree gap is the Han-class regex, where the extension always pays for a GB18030 pass that a pure UTF-8 tree never needs: 93 ms against 58 ms on 200 files.
+
 ## Reliability round · 2026-12-05
 
 Prompted by one standard — a single wrong write is unacceptable — and by Aider's way of making edits safe through git rather than through more machinery ([DESIGN-REVIEW.md](DESIGN-REVIEW.md), section 4).
@@ -233,7 +250,7 @@ The large-tree benchmark above now captures argv from each actual registered gre
 | Regex | 466.91 / 467.47 | 151+144+150 / 151+149+155 | 144+139+139 / 139+141+144 | 0.79 / 0.83 |
 | Regex, limit one | 407.16 / 397.53 | 147+146+99 / 149+149+98 | 141+142+136 / 141+141+139 | 2.05 / 2.39 |
 
-ASCII literals used one UTF-8 pass. Configured regex ran UTF-8, BIG5 and GB18030 in that order. Each pass produced one raw candidate; only the last pass matched the GBK file's classified encoding. A limit of one stopped that pass after validation. The ignored target stayed out. (Update 2026-12-05: since the ASCII-line fast path, the target line is trusted in the first pass, so the limit-one regex query runs one rg child instead of three — 71 ms against about 400 ms on the same machine.) Callback spans include stream parsing and candidate validation and overlap child lifetime. The isolated tiny-file read/decode/split medians were 0.93 / 0.91 ms; cache-hit classification was not isolated from other callback work. OS caches were uncontrolled and replay always followed the registered query.
+ASCII literals used one UTF-8 pass. Configured regex ran UTF-8, BIG5 and GB18030 in that order. Each pass produced one raw candidate; only the last pass matched the GBK file's classified encoding. A limit of one stopped that pass after validation. The ignored target stayed out. (Update 2026-12-05: since the ASCII-line fast path the target line is trusted in the first pass. With sequential passes that made the limit-one query a single rg child at 71 ms; since passes now run concurrently all three start, the first fill stops the other two, and the query takes about 117 ms on the same machine. The default-limit regex over the same tree dropped from 463 to 271 ms.) Callback spans include stream parsing and candidate validation and overlap child lifetime. The isolated tiny-file read/decode/split medians were 0.93 / 0.91 ms; cache-hit classification was not isolated from other callback work. OS caches were uncontrolled and replay always followed the registered query.
 
 Most elapsed time was inside rg content scans on this tree. The measurements do not justify another change to the matcher or decoded-file cache. Reopen this investigation if a representative synthetic workload shows callback time dominates, for example with many legitimate matches requiring context. The same PowerShell command above reproduces the new measurements. Windows verification passed 316 tests with six skipped, including checks for invalid rg syntax, expired caller deadline, accepted-hit limits and child close.
 

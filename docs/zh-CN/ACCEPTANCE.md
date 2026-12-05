@@ -89,6 +89,7 @@ npm run verify          # 依次执行 typecheck + test + check:release
 | `test/perf/grep-mismatched-pass.test.ts`、`test/perf/search-tree.test.ts` | 错误编码趟正则命中拒绝并保持 GBK 上下文与行号、子进程收尾、按需计时探针 |
 | `test/perf/grep-hits.test.ts` | 逐命中文件访问：多 GBK 文件分散命中、ASCII 行标识符搜索与大文件深处单命中，冷热分类器；`CHARSET_HITS_TIMINGS` 按需计时
 | `test/perf/read-zero-config.test.ts` | 零配置读取路径：传统编码文件、传统编码兄弟中的 ASCII 文件、目录缓存、读取加编辑；`CHARSET_READ_TIMINGS` 按需计时 |
+| `test/perf/grep-native-vs-charset.test.ts` | 按需在相同的 UTF-8 与 GBK 树上同台运行原生与编码感知 grep（`CHARSET_NATIVE_VS`）：延迟、命中数、U+FFFD 与中文显示；只断言本扩展的结果 |
 | `test/family.test.ts` | 五个 CJK 家族的跨家族消歧、歧义拒绝与 ASCII 放行、声明覆盖、兄弟推断按家族、Big5 编辑往返 |
 | `test/undo.test.ts` | 会话撤销日志：写入与编辑后恢复、删除新建文件、拒绝条件、已读版本同步、路径限定自动提交及其失败提示 |
 | `test/perf/edit-engine.bench.test.ts`、`test/perf/edit-engine-phases.bench.test.ts` | 按需启用的 36 场景编辑基准与分阶段计时（`CHARSET_BENCH_OUT`、`CHARSET_PHASES_OUT`）；原始样本在 `test/perf/results/` |

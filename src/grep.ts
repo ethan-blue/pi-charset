@@ -187,12 +187,18 @@ function runRgPass(
   limit: number,
   accept: (match: RawMatch) => boolean,
   signal?: AbortSignal,
+  /** Aborting this ends the pass early but keeps the matches found so far, unlike the caller's abort. */
+  stop?: AbortSignal,
 ): Promise<{ matches: RawMatch[]; error: string | null; hitLimit: boolean }> {
   return new Promise((resolve, reject) => {
     const matches: RawMatch[] = [];
     let stderr = "";
     let hitLimit = false;
     let settled = false;
+    const stopNow = () => {
+      hitLimit = true;
+      child.kill();
+    };
     const done = (error: string | null) => {
       if (settled) return;
       settled = true;
@@ -258,6 +264,8 @@ function runRgPass(
     });
     signal?.addEventListener("abort", abort, { once: true });
     if (signal?.aborted) abort();
+    stop?.addEventListener("abort", stopNow, { once: true });
+    if (stop?.aborted) stopNow();
   });
 }
 
@@ -352,28 +360,37 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
     return line !== undefined && literalHitsLine(line);
   };
 
-  for (const enc of passes) {
-    if (signal?.aborted) break;
-    const remaining = effectiveLimit - collected.length;
-    if (remaining <= 0) break;
+  // Passes are independent ripgrep scans, so they run concurrently: a regex over a pure UTF-8 tree pays
+  // the cost of its slowest pass instead of the sum. The first pass to fill the limit stops the others.
+  const full = new AbortController();
+  let accepted = 0;
+  await Promise.all(passes.map(async (enc) => {
+    if (signal?.aborted) return;
     const passKeys = new Set<string>();
-    const { matches, error } = await runRgPass(rg, buildRgArgs(input, enc, searchPath), remaining, (match) => {
-      if (!match.file || typeof match.line !== "number") return false;
+    const { matches, error } = await runRgPass(rg, buildRgArgs(input, enc, searchPath), effectiveLimit, (match) => {
+      if (signal?.aborted || accepted >= effectiveLimit || !match.file || typeof match.line !== "number") return false;
       match.file = path.resolve(searchPath, match.file);
       match.encoding = enc;
       const key = `${match.file}:${match.line}`;
       if (seen.has(key) || passKeys.has(key) || !trusted(match.file, match)) return false;
+      // Claimed immediately: concurrent passes must not both report one line.
       passKeys.add(key);
+      seen.add(key);
+      if (++accepted >= effectiveLimit) full.abort();
       return true;
-    }, signal);
+    }, signal, full.signal);
     if (error) {
       skipped.push(`${enc}（${error.slice(0, 60)}）`);
-      continue;
+      for (const key of passKeys) seen.delete(key);
+      accepted -= passKeys.size;
+      return;
     }
     used.push(enc);
-    for (const key of passKeys) seen.add(key);
     for (const match of matches) collected.push(match);
-  }
+  }));
+  const passOrder = (a: string, b: string) => passes.indexOf(a) - passes.indexOf(b);
+  used.sort(passOrder);
+  skipped.sort(passOrder);
 
   return formatLikeBuiltin(searchPath, collected, effectiveLimit, input, used, skipped, {
     text: (abs, line) => sourceFor(abs)?.text(line),
