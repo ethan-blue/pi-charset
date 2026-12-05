@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import iconv from "iconv-lite";
@@ -477,7 +477,7 @@ describe("session undo journal", () => {
     if (partial.ok) throw new Error("unreachable");
     expect(partial.reason).toContain("已撤销 c.txt");
     expect(partial.entries).toHaveLength(1);
-    expect(partial.entries![0].entry.absPath).toBe(c);
+    expect(realpathSync(partial.entries![0].entry.absPath)).toBe(realpathSync(c));
     // c.txt was reverted and removed from journal; b.txt and a.txt remain undoable!
     expect(readFileSync(c, "utf8")).toBe("c1\n");
     expect(readFileSync(b, "utf8")).toBe("b2\n");
