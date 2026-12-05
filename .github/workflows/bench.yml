@@ -104,6 +104,7 @@ jobs:
         shell: bash
         run: |
           CHARSET_HITS_TIMINGS="$BENCH_OUT/grep-hits.json" node node_modules/vitest/vitest.mjs run test/perf/grep-hits.test.ts
+          CHARSET_READ_TIMINGS="$BENCH_OUT/read-zero-config.json" node node_modules/vitest/vitest.mjs run test/perf/read-zero-config.test.ts
           CHARSET_GREP_TIMINGS="$BENCH_OUT/grep-mismatched-pass.json" node node_modules/vitest/vitest.mjs run test/perf/grep-mismatched-pass.test.ts
           CHARSET_TREE_TIMINGS="$BENCH_OUT/search-tree.json" node node_modules/vitest/vitest.mjs run test/perf/search-tree.test.ts
           CHARSET_DENSE_TIMINGS="$BENCH_OUT/dense-search.json" node node_modules/vitest/vitest.mjs run test/host-integration.test.ts -t "checks dense grep"
