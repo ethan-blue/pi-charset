@@ -12,7 +12,9 @@ import {
   isStatefulEncoding,
   normalizeEncoding,
 } from "./converter";
-import { COMMON_HAN, COMMON_HANGUL, JP_KANJI, TOP_HAN } from "./common-scripts";
+import { getCommonHan, COMMON_HANGUL, JP_KANJI, TOP_HAN } from "./common-scripts";
+import { fastExactRoundTrip } from "./fast-codec";
+import { sameFileStamp, stampFromStat, type FileStamp } from "./file-stamp";
 
 export type Kind =
   | "utf8"
@@ -59,6 +61,7 @@ const CONFIDENT_MARGIN = 0.15;
 export const familyOf = (encoding: string): string => FAMILY_OF[encoding.toUpperCase()] ?? encoding;
 
 function scriptProfile(text: string) {
+  const commonHan = getCommonHan();
   let han = 0, common = 0, top = 0, jpKanji = 0, kana = 0, hangul = 0, commonHangul = 0, fffd = 0, other = 0;
   for (const ch of text) {
     const c = ch.codePointAt(0)!;
@@ -69,7 +72,7 @@ function scriptProfile(text: string) {
       if (COMMON_HANGUL.has(ch)) commonHangul++;
     } else if ((c >= 0x3400 && c <= 0x4dbf) || (c >= 0x4e00 && c <= 0x9fff) || (c >= 0x20000 && c <= 0x3134f)) {
       han++;
-      if (COMMON_HAN.has(ch)) common++;
+      if (commonHan.has(ch)) common++;
       if (TOP_HAN.has(ch)) top++;
       if (JP_KANJI.has(ch)) jpKanji++;
     } else if (c === 0xfffd) fffd++;
@@ -78,33 +81,51 @@ function scriptProfile(text: string) {
   return { han, common, top, jpKanji, kana, hangul, commonHangul, fffd, other };
 }
 
-/** Score every candidate family by decoding a sample of the first non-ASCII bytes under each. */
-export function decideFamily(sample: Buffer, families: ReadonlySet<string>): { family: string | null; confident: boolean } {
+function firstNonAsciiSlice(sample: Buffer, maxBytes = SCRIPT_SAMPLE_BYTES): Buffer {
   let start = 0;
   while (start < sample.length && sample[start] < 0x80) start++;
-  const slice = sample.subarray(start, Math.min(sample.length, start + SCRIPT_SAMPLE_BYTES));
+  return sample.subarray(start, Math.min(sample.length, start + maxBytes));
+}
+
+/** Score every candidate family by decoding each buffer's first non-ASCII slice without cross-buffer byte splicing. */
+export function decideFamilyFromBuffers(
+  samples: readonly Buffer[],
+  families: ReadonlySet<string>,
+  perBufferLimit = SCRIPT_SAMPLE_BYTES,
+): { family: string | null; confident: boolean } {
+  const slices = samples.map((b) => firstNonAsciiSlice(b, perBufferLimit)).filter((s) => s.length > 0);
+  if (slices.length === 0) return { family: null, confident: false };
   const scores: [string, number][] = [];
   for (const [family, enc] of FAMILY_REPRESENTATIVES) {
     if (!families.has(family)) continue;
-    let text: string;
-    try { text = decodeToUtf8(slice, enc); } catch { continue; }
-    const p = scriptProfile(text);
-    const nonAscii = p.han + p.kana + p.hangul + p.fffd + p.other;
+    let han = 0, common = 0, top = 0, jpKanji = 0, kana = 0, hangul = 0, commonHangul = 0, fffd = 0, other = 0;
+    let ok = false;
+    for (const slice of slices) {
+      let text: string;
+      try { text = decodeToUtf8(slice, enc); } catch { continue; }
+      ok = true;
+      const p = scriptProfile(text);
+      han += p.han; common += p.common; top += p.top; jpKanji += p.jpKanji;
+      kana += p.kana; hangul += p.hangul; commonHangul += p.commonHangul;
+      fffd += p.fffd; other += p.other;
+    }
+    if (!ok) continue;
+    const nonAscii = han + kana + hangul + fffd + other;
     if (!nonAscii) { scores.push([family, 0]); continue; }
-    const kana = p.kana / nonAscii, hangul = p.hangul / nonAscii;
+    const kanaRatio = kana / nonAscii, hangulRatio = hangul / nonAscii;
     // Common hanzi are strong evidence, but GBK hanzi rows overlap the Hangul rows of EUC-KR, so script
     // bonuses only count when the decoded script itself looks real: kana capped below a strong hanzi score,
     // Hangul gated by its own frequency skew.
     // Frequency carries twice the weight of commonness: GBK text read as Big5 still looks "common".
-    let score = p.common / Math.max(1, p.han) + (2 * p.top) / Math.max(1, p.han) - (2 * p.fffd) / nonAscii;
+    let score = common / Math.max(1, han) + (2 * top) / Math.max(1, han) - (2 * fffd) / nonAscii;
     // Script bonuses need enough evidence: a handful of noise syllables can hit the common set by chance.
-    if ((family === "Shift_JIS" || family === "EUC-JP") && p.kana >= 4) {
+    if ((family === "Shift_JIS" || family === "EUC-JP") && kana >= 4) {
       // Kana rows are shared with GB2312, so the kanji decide: real Japanese kanji are common words.
-      score += Math.min(kana, 0.5) + p.jpKanji / Math.max(1, p.han);
+      score += Math.min(kanaRatio, 0.5) + jpKanji / Math.max(1, han);
     }
-    if (family === "EUC-KR" && p.hangul >= 3) {
-      const pure = p.commonHangul / p.hangul;
-      score += hangul * ((p.hangul >= 8 && pure >= 0.2) || pure >= 0.5 ? 1.5 : 0.2);
+    if (family === "EUC-KR" && hangul >= 3) {
+      const pure = commonHangul / hangul;
+      score += hangulRatio * ((hangul >= 8 && pure >= 0.2) || pure >= 0.5 ? 1.5 : 0.2);
     }
     scores.push([family, score]);
   }
@@ -112,6 +133,11 @@ export function decideFamily(sample: Buffer, families: ReadonlySet<string>): { f
   const [best, bestScore] = scores[0] ?? [null, 0];
   const second = scores[1]?.[1] ?? 0;
   return { family: best, confident: scores.length > 1 && bestScore >= CONFIDENT_SCORE && bestScore - second >= CONFIDENT_MARGIN };
+}
+
+/** Score every candidate family by decoding a sample of the first non-ASCII bytes under each. */
+export function decideFamily(sample: Buffer, families: ReadonlySet<string>): { family: string | null; confident: boolean } {
+  return decideFamilyFromBuffers([sample], families, SCRIPT_SAMPLE_BYTES);
 }
 
 /** Reorder candidates so the chosen family comes first; stable, so narrowest-first order holds inside it. */
@@ -163,6 +189,8 @@ export function isValidUtf8Strict(b: Buffer): boolean {
 
 /** Check whether decoding and re-encoding under enc reproduces the exact input bytes without U+FFFD. */
 export function exactRoundTrip(b: Buffer, enc: string): boolean {
+  const fast = fastExactRoundTrip(b, enc);
+  if (fast !== null) return fast;
   try {
     const text = iconv.decode(b, enc);
     if (text.includes("\ufffd")) return false;
@@ -216,17 +244,12 @@ function isValidUtf16Body(body: Buffer, littleEndian: boolean): boolean {
   return true;
 }
 
+function makeVerdict(kind: Kind, encoding: string, extra: Partial<Verdict> = {}): Verdict {
+  return { kind, encoding, ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false, ...extra };
+}
+
 function configVerdict(b: Buffer, enc: string, reason: "force" | "undecidable"): Verdict {
-  return {
-    kind: "config",
-    encoding: enc,
-    ambiguous: false,
-    hasFffd: decodeHasFffd(b, enc),
-    candidates: [enc],
-    exhaustive: true,
-    bom: false,
-    configReason: reason,
-  };
+  return makeVerdict("config", enc, { hasFffd: decodeHasFffd(b, enc), candidates: [enc], configReason: reason });
 }
 
 // Deciding one buffer twice inside one operation (rule inference, then the read plan) is common; the
@@ -248,23 +271,26 @@ export function classifyBuffer(B: Buffer, cfg: ClassifyConfig | null = null, opt
 /** The BOM, NUL, ASCII and strict UTF-8 checks that precede any candidate round-trip, as a verdict.
  * null means the bytes need candidate testing. Mirrors the start of the original classification order. */
 export function quickKind(B: Buffer): Verdict | null {
-  if (B.length === 0) return { kind: "utf8", encoding: "UTF-8", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
+  if (B.length === 0) return makeVerdict("utf8", "UTF-8");
   if (startsWith(B, [0xef, 0xbb, 0xbf])) {
-    if (!isValidUtf8Strict(B.subarray(3))) return { kind: "unknown", encoding: "UNKNOWN", ambiguous: false, hasFffd: true, candidates: [], exhaustive: true, bom: true };
-    return { kind: "utf8-bom", encoding: "UTF-8", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: true };
+    return isValidUtf8Strict(B.subarray(3))
+      ? makeVerdict("utf8-bom", "UTF-8", { bom: true })
+      : makeVerdict("unknown", "UNKNOWN", { hasFffd: true, bom: true });
   }
-  if (startsWith(B, [0xff, 0xfe, 0x00, 0x00]) || startsWith(B, [0x00, 0x00, 0xfe, 0xff])) return { kind: "binary", encoding: "BINARY", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
+  if (startsWith(B, [0xff, 0xfe, 0x00, 0x00]) || startsWith(B, [0x00, 0x00, 0xfe, 0xff])) return makeVerdict("binary", "BINARY");
   if (startsWith(B, [0xff, 0xfe])) {
-    if (!isValidUtf16Body(B.subarray(2), true)) return { kind: "unknown", encoding: "UNKNOWN", ambiguous: false, hasFffd: true, candidates: [], exhaustive: true, bom: true };
-    return { kind: "utf16le", encoding: "UTF-16LE", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: true };
+    return isValidUtf16Body(B.subarray(2), true)
+      ? makeVerdict("utf16le", "UTF-16LE", { bom: true })
+      : makeVerdict("unknown", "UNKNOWN", { hasFffd: true, bom: true });
   }
   if (startsWith(B, [0xfe, 0xff])) {
-    if (!isValidUtf16Body(B.subarray(2), false)) return { kind: "unknown", encoding: "UNKNOWN", ambiguous: false, hasFffd: true, candidates: [], exhaustive: true, bom: true };
-    return { kind: "utf16be", encoding: "UTF-16BE", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: true };
+    return isValidUtf16Body(B.subarray(2), false)
+      ? makeVerdict("utf16be", "UTF-16BE", { bom: true })
+      : makeVerdict("unknown", "UNKNOWN", { hasFffd: true, bom: true });
   }
-  if (containsNul(B)) return { kind: "binary", encoding: "BINARY", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
-  if (isAllAscii(B)) return { kind: "ascii", encoding: "UTF-8", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
-  if (isValidUtf8Strict(B)) return { kind: "utf8", encoding: "UTF-8", ambiguous: false, hasFffd: false, candidates: [], exhaustive: true, bom: false };
+  if (containsNul(B)) return makeVerdict("binary", "BINARY");
+  if (isAllAscii(B)) return makeVerdict("ascii", "UTF-8");
+  if (isValidUtf8Strict(B)) return makeVerdict("utf8", "UTF-8");
   return null;
 }
 
@@ -345,8 +371,7 @@ function classifyUncached(B: Buffer, cfg: ClassifyConfig | null, opts: ClassifyO
 }
 
 interface CacheEntry {
-  mtimeMs: number;
-  size: number;
+  stamp: FileStamp;
   verdict: Verdict;
   /** True when the caller asked for a non-exhaustive scan; an exhaustive request must recompute. */
   limited: boolean;
@@ -359,30 +384,44 @@ function cfgKeyPart(cfg: ClassifyConfig | null): string {
   return `${cfg.sourceEncoding ?? "-"}|${(cfg.autoCandidates ?? []).join(",")}|${cfg.force ? 1 : 0}`;
 }
 
-export function classifyFileCached(absPath: string, cfg: ClassifyConfig | null, opts: ClassifyOptions = {}): Verdict {
+export interface ClassifiedFile {
+  readonly verdict: Verdict;
+  /** Non-null when classification missed the cache and read the file; callers like grep can reuse these bytes directly. */
+  readonly raw: Buffer | null;
+  readonly stamp: FileStamp | null;
+}
+
+export function classifyFileWithRaw(absPath: string, cfg: ClassifyConfig | null, opts: ClassifyOptions = {}): ClassifiedFile {
   const key = cacheKey(absPath, cfg);
   const exhaustiveWanted = opts.exhaustive !== false;
-  let st;
+  let stamp: FileStamp;
   try {
-    st = statSync(absPath);
+    stamp = stampFromStat(statSync(absPath));
   } catch {
-    return classifyBuffer(Buffer.alloc(0), cfg, opts);
+    return { verdict: classifyBuffer(Buffer.alloc(0), cfg, opts), raw: null, stamp: null };
   }
   const hit = fileCache.get(key);
   // A verdict produced for a non-exhaustive request cannot answer an exhaustive one. Early exits
   // chosen by the classifier itself (configured preference, files over the full-scan limit) are final.
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size && (!hit.limited || !exhaustiveWanted)) return hit.verdict;
-  const verdict = classifyBuffer(readFileSync(absPath), cfg, opts);
-  store(key, st, verdict, !exhaustiveWanted);
-  return verdict;
+  if (hit && sameFileStamp(hit.stamp, stamp) && (!hit.limited || !exhaustiveWanted)) {
+    return { verdict: hit.verdict, raw: null, stamp };
+  }
+  const raw = readFileSync(absPath);
+  const verdict = classifyBuffer(raw, cfg, opts);
+  store(key, stamp, verdict, !exhaustiveWanted);
+  return { verdict, raw, stamp };
+}
+
+export function classifyFileCached(absPath: string, cfg: ClassifyConfig | null, opts: ClassifyOptions = {}): Verdict {
+  return classifyFileWithRaw(absPath, cfg, opts).verdict;
 }
 
 function cacheKey(absPath: string, cfg: ClassifyConfig | null): string {
   return normalizePathKey(absPath) + CFG_SEP + cfgKeyPart(cfg);
 }
 
-function store(key: string, st: { mtimeMs: number; size: number }, verdict: Verdict, limited = false): void {
-  fileCache.set(key, { mtimeMs: st.mtimeMs, size: st.size, verdict, limited });
+function store(key: string, stamp: FileStamp, verdict: Verdict, limited = false): void {
+  fileCache.set(key, { stamp, verdict, limited });
   if (fileCache.size > 20000) {
     for (const k of [...fileCache.keys()].slice(0, 10000)) fileCache.delete(k);
   }

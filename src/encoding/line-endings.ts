@@ -5,21 +5,16 @@ export type LineEndingStyle = "CRLF" | "LF";
 /** Line-ending classification: MIXED indicates both CRLF and LF are present; NONE indicates no newline characters. */
 export type LineEndingKind = "CRLF" | "LF" | "MIXED" | "NONE";
 
-/** Detect line-ending kind from decoded text string directly. */
+/** Detect line-ending kind from decoded text string directly using SIMD-accelerated indexOf with early MIXED exit. */
 export function detectLineEndingKindFromText(text: string): LineEndingKind {
-  let crlf = 0;
-  let lf = 0;
-  for (let i = 0; i < text.length; i++) {
-    if (text[i] === "\r" && i + 1 < text.length && text[i + 1] === "\n") {
-      crlf++;
-      i++;
-    } else if (text[i] === "\n") {
-      lf++;
-    }
+  let hasCrlf = false;
+  let hasLf = false;
+  for (let p = text.indexOf("\n"); p !== -1; p = text.indexOf("\n", p + 1)) {
+    if (p > 0 && text.charCodeAt(p - 1) === 13) hasCrlf = true;
+    else hasLf = true;
+    if (hasCrlf && hasLf) return "MIXED";
   }
-  if (crlf === 0 && lf === 0) return "NONE";
-  if (crlf > 0 && lf > 0) return "MIXED";
-  return crlf > 0 ? "CRLF" : "LF";
+  return hasCrlf ? "CRLF" : hasLf ? "LF" : "NONE";
 }
 
 /**
@@ -43,19 +38,14 @@ export function detectLineEndingKind(input: Buffer | string, encoding?: string):
       return detectLineEndingKindFromText(iconv.decode(input, "UTF-16BE"));
     }
   }
-  let crlf = 0;
-  let lf = 0;
-  for (let i = 0; i < input.length; i++) {
-    if (input[i] === 0x0d && i + 1 < input.length && input[i + 1] === 0x0a) {
-      crlf++;
-      i++;
-    } else if (input[i] === 0x0a) {
-      lf++;
-    }
+  let hasCrlf = false;
+  let hasLf = false;
+  for (let p = input.indexOf(0x0a); p !== -1; p = input.indexOf(0x0a, p + 1)) {
+    if (p > 0 && input[p - 1] === 0x0d) hasCrlf = true;
+    else hasLf = true;
+    if (hasCrlf && hasLf) return "MIXED";
   }
-  if (crlf === 0 && lf === 0) return "NONE";
-  if (crlf > 0 && lf > 0) return "MIXED";
-  return crlf > 0 ? "CRLF" : "LF";
+  return hasCrlf ? "CRLF" : hasLf ? "LF" : "NONE";
 }
 
 export function restoreLineEndings(text: string, style: LineEndingStyle): string {

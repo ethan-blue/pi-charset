@@ -2,38 +2,104 @@
 // undoable, and only while the file is unchanged since that write. Nothing here touches git history; the
 // optional auto-commit is a separate, opt-in step that commits only the file this extension wrote.
 import { execFile } from "node:child_process";
-import { readFile, realpath, unlink } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, lstat, mkdir, readFile, realpath, unlink } from "node:fs/promises";
 import * as path from "node:path";
 import type { ReadScope } from "./operations";
 import { createHash } from "node:crypto";
 import type { ResolvedConfig } from "./config";
 
-export type JournalOp = "write" | "edit";
+export type JournalOp = "write" | "edit" | "add" | "delete";
 
 export interface JournalEntry {
   readonly id: number;
+  /** Shared batch identifier for multi-file apply_patch commits so one /charset-undo reverts the entire patch. */
+  readonly batchId?: number;
   readonly op: JournalOp;
   readonly absPath: string;
   /** Canonical key, so a short (8.3) or differently cased spelling of the same file still matches. */
   readonly key: string;
   /** Bytes before the write; null when the write created the file, so undo removes it again. */
   readonly before: Buffer | null;
-  readonly after: Buffer;
+  /** SHA-1 of bytes after the write; null when the operation deleted the file. */
+  readonly afterSha1: string | null;
+  /** Byte length after the write; null when deleted. Avoids pinning a second full buffer in heap. */
+  readonly afterBytes: number | null;
   readonly time: number;
 }
 
 const MAX_ENTRIES = 64;
+const MAX_JOURNAL_BYTES = 32 * 1024 * 1024;
 const entries: JournalEntry[] = [];
+let journalBytes = 0;
 let nextId = 1;
+let nextBatchId = 1;
 
 const sha1 = (buf: Buffer) => createHash("sha1").update(buf).digest("hex");
 
-/** Record a verified write so /charset-undo can restore the previous bytes. */
-export async function recordWrite(absPath: string, before: Buffer | null, after: Buffer, op: JournalOp): Promise<JournalEntry> {
+/** Allocate a unique batch ID grouping all file mutations of one multi-file apply_patch execution. */
+export function allocateBatchId(): number {
+  return nextBatchId++;
+}
+
+function removeEntryAt(idx: number): void {
+  const removed = entries.splice(idx, 1)[0];
+  if (removed?.before) journalBytes -= removed.before.length;
+}
+
+function evictOldest(): void {
+  const oldest = entries[0];
+  if (!oldest) return;
+  // Evict an older multi-file batch as one atomic unit whenever newer entries/batches exist,
+  // so an older batch is never silently left half-undoable.
+  if (oldest.batchId !== undefined) {
+    const bid = oldest.batchId;
+    if (entries.some((e) => e.batchId !== bid)) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].batchId === bid) removeEntryAt(i);
+      }
+      return;
+    }
+    // Single oversized batch exceeds the cap on its own: evict the oldest entry and strip batchId
+    // from the remaining entries so they stay individually undoable without claiming whole-batch atomicity.
+    removeEntryAt(0);
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].batchId === bid) {
+        const { batchId: _dropped, ...rest } = entries[i];
+        entries[i] = rest;
+      }
+    }
+    return;
+  }
+  removeEntryAt(0);
+}
+
+/** Record a verified write/edit/add/delete so /charset-undo can restore the previous state. */
+export async function recordWrite(
+  absPath: string,
+  before: Buffer | null,
+  after: Buffer | null,
+  op: JournalOp,
+  batchId?: number,
+): Promise<JournalEntry> {
   const { canonicalKey } = await import("./operations");
-  const entry: JournalEntry = { id: nextId++, op, absPath, key: await canonicalKey(absPath), before, after, time: Date.now() };
+  const entry: JournalEntry = {
+    id: nextId++,
+    ...(batchId !== undefined ? { batchId } : {}),
+    op,
+    absPath,
+    key: await canonicalKey(absPath),
+    before,
+    afterSha1: after ? sha1(after) : null,
+    afterBytes: after ? after.length : null,
+    time: Date.now(),
+  };
   entries.push(entry);
-  if (entries.length > MAX_ENTRIES) entries.splice(0, entries.length - MAX_ENTRIES);
+  if (before) journalBytes += before.length;
+  // Enforce both entry-count and total-byte caps, always keeping at least the newest entry.
+  while (entries.length > MAX_ENTRIES || (entries.length > 1 && journalBytes > MAX_JOURNAL_BYTES)) {
+    evictOldest();
+  }
   return entry;
 }
 
@@ -43,68 +109,280 @@ export function journalEntries(): readonly JournalEntry[] {
 
 export function clearJournal(): void {
   entries.length = 0;
+  journalBytes = 0;
+}
+
+export function journalMemoryBytes(): number {
+  return journalBytes;
+}
+
+export interface UndoneItem {
+  readonly entry: JournalEntry;
+  readonly action: "restored" | "removed";
 }
 
 export type UndoResult =
-  | { ok: true; entry: JournalEntry; action: "restored" | "removed" }
-  | { ok: false; reason: string; entry?: JournalEntry };
+  | { ok: true; entry: JournalEntry; action: "restored" | "removed"; entries?: readonly UndoneItem[]; batchId?: number }
+  | { ok: false; reason: string; entry?: JournalEntry; batchId?: number; entries?: readonly UndoneItem[] };
+
+export interface UndoIoSeam {
+  readonly atomicReplace?: (absPath: string, bytes: Buffer, expectedPrevRaw?: Buffer | null) => Promise<void>;
+  readonly unlink?: (absPath: string) => Promise<void>;
+  readonly mkdir?: (dir: string, opts: { recursive: true }) => Promise<string | undefined>;
+  readonly readFile?: (absPath: string) => Promise<Buffer>;
+}
+
+function findNewest(predicate: (entry: JournalEntry) => boolean): JournalEntry | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (predicate(entries[i])) return entries[i];
+  }
+  return undefined;
+}
+
+async function verifyEntriesForUndo(
+  targets: readonly JournalEntry[],
+): Promise<{ ok: true; snapshots: Map<number, Buffer | null> } | { ok: false; entry: JournalEntry; reason: string }> {
+  const targetIds = new Set(targets.map((e) => e.id));
+  const snapshots = new Map<number, Buffer | null>();
+
+  for (const entry of targets) {
+    const idx = entries.indexOf(entry);
+    if (idx === -1) {
+      return { ok: false, entry, reason: `写入记录 #${entry.id} 已不存在，未撤销：${entry.absPath}` };
+    }
+    // Reject out-of-order undo if a newer session write touched the same canonical file.
+    for (let j = idx + 1; j < entries.length; j++) {
+      if (!targetIds.has(entries[j].id) && entries[j].key === entry.key) {
+        return {
+          ok: false,
+          entry,
+          reason: `文件在 #${entry.id} 之后已有更新的写入记录 #${entries[j].id}，请先撤销更新的修改：${entry.absPath}`,
+        };
+      }
+    }
+
+    let lst: Awaited<ReturnType<typeof lstat>> | null = null;
+    try {
+      lst = await lstat(entry.absPath);
+    } catch (e) {
+      if ((e as { code?: string })?.code !== "ENOENT") {
+        return { ok: false, entry, reason: `无法检查文件状态，未撤销：${entry.absPath}（${(e as Error).message}）` };
+      }
+    }
+
+    if (entry.afterSha1 === null) {
+      if (lst !== null) {
+        return { ok: false, entry, reason: `文件在删除后已被重新创建，未撤销：${entry.absPath}` };
+      }
+      snapshots.set(entry.id, null);
+      continue;
+    }
+
+    if (lst === null) {
+      return { ok: false, entry, reason: `文件在写入后已被删除，未撤销：${entry.absPath}` };
+    }
+    if (lst.isSymbolicLink()) {
+      return { ok: false, entry, reason: `路径已成为符号链接，未撤销：${entry.absPath}` };
+    }
+    if (!lst.isFile()) {
+      return { ok: false, entry, reason: `路径已不是普通文件，未撤销：${entry.absPath}` };
+    }
+    if (lst.nlink > 1) {
+      return { ok: false, entry, reason: `文件存在 ${lst.nlink} 个硬链接，未撤销：${entry.absPath}` };
+    }
+    if (entry.before !== null) {
+      try {
+        await access(entry.absPath, constants.W_OK);
+      } catch {
+        return { ok: false, entry, reason: `文件当前不可写（只读或权限不足），未撤销：${entry.absPath}` };
+      }
+    }
+
+    let current: Buffer;
+    try {
+      current = await readFile(entry.absPath);
+    } catch (e) {
+      return { ok: false, entry, reason: `无法读取文件，未撤销：${entry.absPath}（${(e as Error).message}）` };
+    }
+    if (sha1(current) !== entry.afterSha1) {
+      return { ok: false, entry, reason: `文件在写入后又有了修改（可能含未保存的工作），未撤销：${entry.absPath}` };
+    }
+    snapshots.set(entry.id, current);
+  }
+
+  return { ok: true, snapshots };
+}
 
 /**
- * Undo the most recent write, or the most recent write to one path. The guards mirror Aider's: a file that
- * changed or disappeared after our write is left alone, because it may hold newer work.
+ * Atomically pre-validate and revert one or more journal entries (in reverse chronological order so
+ * a move's source is restored before its destination is removed) under sorted deadlock-free path locks.
  */
-export async function undoWrite(target: string | undefined, cwd: string, scope: ReadScope): Promise<UndoResult> {
-  let entry: JournalEntry | undefined;
-  if (target) {
-    const resolved = path.resolve(cwd, target);
-    entry = entries.find((e) => path.resolve(e.absPath) === resolved);
-    if (!entry) {
-      // A different spelling of the same file (short name, case, junction) resolves to the same key.
-      const { canonicalKey } = await import("./operations");
-      const wanted = await canonicalKey(resolved).catch(() => null);
-      if (wanted) entry = entries.find((e) => e.key === wanted);
-    }
-  } else {
-    entry = entries.at(-1);
-  }
-  if (!entry) return { ok: false, reason: target ? `没有找到对 ${target} 的写入记录。` : "本会话还没有可撤销的写入。" };
-  let current: Buffer | null;
-  try {
-    current = await readFile(entry.absPath);
-  } catch {
-    current = null;
-  }
-  if (current === null) {
-    return { ok: false, entry, reason: `文件在写入后已被删除，未撤销：${entry.absPath}` };
-  }
-  if (sha1(current) !== sha1(entry.after)) {
-    return { ok: false, entry, reason: `文件在写入后又有了修改（可能含未保存的工作），未撤销：${entry.absPath}` };
+async function executeUndoEntries(
+  targets: readonly JournalEntry[],
+  scope: ReadScope,
+  batchId?: number,
+  io?: UndoIoSeam,
+): Promise<UndoResult> {
+  if (targets.length === 0) {
+    return { ok: false, ...(batchId !== undefined ? { batchId } : {}), reason: "本会话还没有可撤销的写入。" };
   }
   // Lazy imports keep operations.ts free of a cycle back into this module.
-  const { atomicReplace, rememberObserved } = await import("./operations");
-  try {
-    if (entry.before === null) {
-      await unlink(entry.absPath);
-    } else {
-      // The replacement is compared against the bytes we just read, so a concurrent writer wins over the undo.
-      await atomicReplace(entry.absPath, entry.before, current);
+  const ops = await import("./operations");
+  const { invalidatePathCaches, rememberObserved, withPathLocks } = ops;
+  const doReplace = io?.atomicReplace ?? ops.atomicReplace;
+  const doUnlink = io?.unlink ?? unlink;
+  const doMkdir = io?.mkdir ?? mkdir;
+  const doReadFile = io?.readFile ?? readFile;
+
+  return withPathLocks(targets.map((e) => e.absPath), async () => {
+    const check = await verifyEntriesForUndo(targets);
+    if (!check.ok) {
+      return { ok: false, entry: check.entry, ...(batchId !== undefined ? { batchId } : {}), reason: check.reason };
     }
-  } catch (error) {
-    return { ok: false, entry, reason: `恢复失败，磁盘状态未确认，请手动检查：${(error as Error).message}` };
+
+    const done: UndoneItem[] = [];
+    for (const entry of targets) {
+      const current = check.snapshots.get(entry.id) ?? null;
+      try {
+        if (entry.before === null) {
+          await doUnlink(entry.absPath);
+        } else {
+          await doMkdir(path.dirname(entry.absPath), { recursive: true });
+          // The replacement is compared against the bytes we just read, so a concurrent writer wins over the undo.
+          await doReplace(entry.absPath, entry.before, current);
+        }
+      } catch (error) {
+        invalidatePathCaches(entry.absPath);
+        const partial = done.length > 0 ? `（已撤销 ${done.map((d) => path.basename(d.entry.absPath)).join(", ")}）` : "";
+        return {
+          ok: false,
+          entry,
+          ...(batchId !== undefined ? { batchId } : {}),
+          ...(done.length > 0 ? { entries: done } : {}),
+          reason: `恢复失败${partial}，磁盘状态未确认，请手动检查：${(error as Error).message}`,
+        };
+      }
+      const after = entry.before === null ? null : await doReadFile(entry.absPath).catch(() => null);
+      if (entry.before !== null && (!after || !after.equals(entry.before))) {
+        invalidatePathCaches(entry.absPath);
+        const partial = done.length > 0 ? `（已撤销 ${done.map((d) => path.basename(d.entry.absPath)).join(", ")}）` : "";
+        return {
+          ok: false,
+          entry,
+          ...(batchId !== undefined ? { batchId } : {}),
+          ...(done.length > 0 ? { entries: done } : {}),
+          reason: `恢复后回读与写入前的内容不一致${partial}，请手动检查：${entry.absPath}`,
+        };
+      }
+      // Keep caches and observed version in step with disk so the next read/edit/grep sees the restored state.
+      invalidatePathCaches(entry.absPath);
+      if (entry.before !== null) await rememberObserved(entry.absPath, entry.before, scope);
+      else scope.baselines.delete(entry.key);
+      const idx = entries.indexOf(entry);
+      if (idx !== -1) removeEntryAt(idx);
+      done.push({ entry, action: entry.before === null ? "removed" : "restored" });
+    }
+
+    return {
+      ok: true,
+      entry: done[0].entry,
+      action: done[0].action,
+      entries: done,
+      ...(batchId !== undefined ? { batchId } : {}),
+    };
+  });
+}
+
+/** Atomically revert every file operation belonging to one multi-file apply_patch batch. */
+export async function undoBatch(batchId: number, scope: ReadScope, io?: UndoIoSeam): Promise<UndoResult> {
+  const batchEntries: JournalEntry[] = [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (entries[i].batchId === batchId) batchEntries.push(entries[i]);
   }
-  const after = entry.before === null ? null : await readFile(entry.absPath).catch(() => null);
-  if (entry.before !== null && (!after || !after.equals(entry.before))) {
-    return { ok: false, entry, reason: `恢复后回读与写入前的内容不一致，请手动检查：${entry.absPath}` };
+  if (batchEntries.length === 0) {
+    return { ok: false, batchId, reason: `没有找到批次 B${batchId} 的写入记录。` };
   }
-  // Keep the session's observed version in step with the restored bytes so the next edit is not stale.
-  const { invalidateClassifyCache } = await import("./encoding/classify");
-  invalidateClassifyCache(entry.absPath);
-  if (entry.before !== null) await rememberObserved(entry.absPath, entry.before, scope);
-  entries.splice(entries.indexOf(entry), 1);
-  return { ok: true, entry, action: entry.before === null ? "removed" : "restored" };
+  return executeUndoEntries(batchEntries, scope, batchId, io);
+}
+
+/** Revert a specific journal entry by its exact sequence ID. */
+export async function undoById(id: number, scope: ReadScope, io?: UndoIoSeam): Promise<UndoResult> {
+  const entry = entries.find((e) => e.id === id);
+  if (!entry) return { ok: false, reason: `没有序号为 ${id} 的写入记录。` };
+  return executeUndoEntries([entry], scope, undefined, io);
+}
+
+async function findNewestByPath(target: string, cwd: string): Promise<JournalEntry | undefined> {
+  const resolved = path.resolve(cwd, target);
+  // Search newest-first so repeated edits to the same file undo the most recent write first.
+  const exact = findNewest((e) => path.resolve(e.absPath) === resolved);
+  if (exact) return exact;
+  // A different spelling of the same file (short name, case, junction) resolves to the same key.
+  const { canonicalKey } = await import("./operations");
+  const wanted = await canonicalKey(resolved).catch(() => null);
+  return wanted ? findNewest((e) => e.key === wanted) : undefined;
+}
+
+/**
+ * Undo the most recent write (or entire apply_patch batch), a named batch (`batch:<id>` / `b<id>`),
+ * a specific entry (`#<id>` / `<id>`), or the most recent write to one path.
+ * Guards mirror Aider's: any file changed, missing, symlinked, or read-only causes refusal without mutating disk.
+ */
+export async function undoWrite(target: string | undefined, cwd: string, scope: ReadScope): Promise<UndoResult> {
+  if (!target) {
+    const newest = entries.at(-1);
+    if (!newest) return { ok: false, reason: "本会话还没有可撤销的写入。" };
+    if (newest.batchId !== undefined) return undoBatch(newest.batchId, scope);
+    return executeUndoEntries([newest], scope);
+  }
+  const explicitBatch = /^batch:(\d+)$/i.exec(target);
+  if (explicitBatch) return undoBatch(Number(explicitBatch[1]), scope);
+
+  const byHashId = /^#(\d+)$/.exec(target);
+  if (byHashId) return undoById(Number(byHashId[1]), scope);
+
+  // Prefer an exact journaled file path before shorthand `b<id>` / bare `<id>` so files literally named
+  // `b1` or `12` are never shadowed (explicit `batch:<id>` and `#<id>` always target IDs directly).
+  const pathEntry = await findNewestByPath(target, cwd);
+  if (pathEntry) return executeUndoEntries([pathEntry], scope);
+
+  const shortBatch = /^b(\d+)$/i.exec(target);
+  if (shortBatch) return undoBatch(Number(shortBatch[1]), scope);
+
+  const bareId = /^(\d+)$/.exec(target);
+  if (bareId) return undoById(Number(bareId[1]), scope);
+
+  return { ok: false, reason: `没有找到对 ${target} 的写入记录。` };
 }
 
 const workTreeDirs = new Map<string, boolean>();
+// Serialize git index mutations per working tree to prevent concurrent `.git/index.lock` collisions.
+const gitQueues = new Map<string, Promise<void>>();
+
+function withGitLock<T>(repoKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = gitQueues.get(repoKey) ?? Promise.resolve();
+  const next = prev.then(fn, fn);
+  const guard = next.then(() => undefined, () => undefined);
+  gitQueues.set(repoKey, guard);
+  return next.finally(() => {
+    if (gitQueues.get(repoKey) === guard) gitQueues.delete(repoKey);
+  });
+}
+
+async function resolveGitRelative(absPath: string, topLevel: string): Promise<string> {
+  let target = absPath;
+  try {
+    target = await realpath(absPath);
+  } catch {
+    // Deleted file: resolve parent directory realpath so 8.3 short names / junctions still match toplevel.
+    try {
+      target = path.join(await realpath(path.dirname(absPath)), path.basename(absPath));
+    } catch {
+      target = path.resolve(absPath);
+    }
+  }
+  return path.relative(topLevel, target).replace(/\\/g, "/");
+}
 
 async function insideWorkTree(dir: string): Promise<boolean> {
   const cached = workTreeDirs.get(dir);
@@ -129,26 +407,53 @@ function git(dir: string, args: string[]): Promise<string> {
 }
 
 /**
- * Opt-in Aider-style auto-commit: stage and commit only the file this extension wrote, with a path-limited
- * commit so the user's other staged work stays staged. Failures become notices; the write already succeeded.
+ * Opt-in Aider-style auto-commit: stage and commit only the file(s) this extension touched, with a path-limited
+ * commit so the user's other staged work stays staged. Serialized per repo to avoid `.git/index.lock` races.
+ * Failures become notices; the file write already succeeded.
  */
-export async function autoCommit(absPath: string, rule: ResolvedConfig | null, op: JournalOp, notify: (note: string) => void): Promise<void> {
-  if (!rule?.autoCommit) return;
-  const dir = path.dirname(absPath);
+export async function autoCommitBatch(
+  absPaths: readonly string[],
+  rule: ResolvedConfig | null,
+  op: JournalOp | "patch",
+  notify: (note: string) => void,
+): Promise<void> {
+  if (!rule?.autoCommit || absPaths.length === 0) return;
+  const dir = path.dirname(absPaths[0]);
   try {
     if (!(await insideWorkTree(dir))) {
       notify(`autoCommit 已启用，但 ${dir} 不在 git 工作树内，未提交。`);
       return;
     }
-    await git(dir, ["add", "--", absPath]);
-    // realpath resolves 8.3 short names and junctions, so the relative path git reports matches the toplevel.
-    const relative = path.relative((await git(dir, ["rev-parse", "--show-toplevel"])).trim(), await realpath(absPath)).replace(/\\/g, "/");
-    await git(dir, ["commit", "-q", "-m", `pi-charset: ${op} ${relative}`, "--", relative]);
+    const rawTop = (await git(dir, ["rev-parse", "--show-toplevel"])).trim();
+    const topLevel = await realpath(rawTop).catch(() => path.resolve(rawTop));
+    await withGitLock(topLevel, async () => {
+      const relatives: string[] = [];
+      const seen = new Set<string>();
+      for (const p of absPaths) {
+        const rel = await resolveGitRelative(p, topLevel);
+        if (!rel || rel.startsWith("..")) continue;
+        if (!seen.has(rel)) {
+          seen.add(rel);
+          relatives.push(rel);
+        }
+      }
+      if (relatives.length === 0) return;
+      // `-A -- <paths>` stages additions, modifications, and deletions for ONLY the touched paths.
+      await git(topLevel, ["add", "-A", "--", ...relatives]);
+      const subject = relatives.length === 1
+        ? `pi-charset: ${op} ${relatives[0]}`
+        : `pi-charset: ${op} ${relatives.length} files (${relatives.slice(0, 3).join(", ")}${relatives.length > 3 ? ", ..." : ""})`;
+      await git(topLevel, ["commit", "-q", "-m", subject, "--", ...relatives]);
+    });
   } catch (error) {
-    notify(`autoCommit 提交 ${path.basename(absPath)} 失败：${(error as Error).message}`);
+    notify(`autoCommit 提交 ${absPaths.length === 1 ? path.basename(absPaths[0]) : `${absPaths.length} 个文件`} 失败：${(error as Error).message}`);
   }
 }
 
-export const UNDO_USAGE = `用法: /charset-undo [list | <序号> | <路径>]
-不带参数撤销本会话最近一次写入（恢复写入前的字节；新建文件则删除）。
-文件在写入后若有新改动或已被删除，拒绝撤销。只记录本扩展在本会话中的 write / edit。`;
+export async function autoCommit(absPath: string, rule: ResolvedConfig | null, op: JournalOp, notify: (note: string) => void): Promise<void> {
+  return autoCommitBatch([absPath], rule, op, notify);
+}
+
+export const UNDO_USAGE = `用法: /charset-undo [list | b<批次号> | #<序号> | <路径>]
+不带参数撤销本会话最近一次写入（若为 apply_patch 批次则整批原子撤销）。
+文件在写入后若有新改动或已被删除，拒绝撤销且不修改磁盘。只记录本扩展在本会话中的 write / edit / apply_patch。`;

@@ -1,0 +1,636 @@
+// Commercial-grade patch parser and planner (pure, zero Pi SDK imports):
+// Supports three formats seamlessly against one immutable source snapshot:
+//  1. OpenAI Codex V4A `apply_patch` (`*** Begin Patch` / `*** Update|Add|Delete File` / `*** Move to`)
+//  2. Standard Unified Diff (`diff --git` / `---` / `+++` / `@@ -a,b +c,d @@` / `\ No newline at end of file`)
+//  3. Aider `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` fenced blocks
+// Strict non-corrupting matching: exact anchored match first, then unique context match, never fuzzy guessing.
+import { EditError, suggestLines } from "./diagnostics";
+import { indexLines, planHashlineEdits, type HashlineOp, type LineSpan } from "./hashline";
+import { assertNoMixedResult, assertUniformSource, assertValidText, planEdits, type EditRange, type EditReplacement, type PlannedText } from "./plan";
+
+export interface PatchHunk {
+  /** Optional 1-based line number from unified diff `@@ -oldStart,oldCount +... @@`. */
+  readonly oldStart?: number;
+  /** Optional context anchor header text after `@@ ` (Codex or unified diff function header). */
+  readonly header?: string;
+  readonly oldLines: readonly string[];
+  readonly newLines: readonly string[];
+  readonly oldNoNewlineAtEof: boolean;
+  readonly newNoNewlineAtEof: boolean;
+  /** True when Codex `*** End of File` marker anchors the hunk to EOF. */
+  readonly atEndOfFile: boolean;
+}
+
+export type MultiFilePatchOp =
+  | { readonly type: "add"; readonly path: string; readonly content: string }
+  | { readonly type: "delete"; readonly path: string }
+  | {
+      readonly type: "update";
+      readonly path: string;
+      readonly moveTo?: string;
+      readonly hunks: readonly PatchHunk[];
+      /** Populated when parsed from Aider multi-file SEARCH/REPLACE blocks. */
+      readonly searchReplace?: readonly EditReplacement[];
+      /** Populated when parsed from Codex-envelope `*** Hashline File: <path>` blocks. */
+      readonly hashlines?: readonly HashlineOp[];
+    };
+
+const UNIFIED_HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:\s*(.*))?$/;
+const CODEX_HUNK_RE = /^@@(?:\s+(.*))?$/;
+const CODEX_BEGIN_RE = /^\*{3}\s*Begin Patch(?:\s*\*{3})?\s*$/;
+const CODEX_END_RE = /^\*{3}\s*End Patch(?:\s*\*{3})?\s*$/;
+const SEARCH_MARKER = /^<{7}\s*SEARCH\s*$/;
+const SEP_MARKER = /^={7}\s*$/;
+const REPLACE_MARKER = /^>{7}\s*REPLACE\s*$/;
+
+/** Parse Aider-style `<<<<<<< SEARCH / ======= / >>>>>>> REPLACE` blocks into exact Search/Replace edits. */
+export function parseSearchReplaceBlocks(text: string): EditReplacement[] | null {
+  const norm = text.replace(/\r\n/g, "\n");
+  const lines = norm.split("\n");
+  if (!lines.some((l) => SEARCH_MARKER.test(l))) return null;
+
+  const edits: EditReplacement[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    if (!SEARCH_MARKER.test(lines[i])) {
+      if (lines[i].trim() !== "") {
+        throw new EditError("INVALID_INPUT", `Unexpected text outside SEARCH/REPLACE block at line ${i + 1}.`);
+      }
+      i++;
+      continue;
+    }
+    const startLine = i + 1;
+    i++;
+    const oldLines: string[] = [];
+    while (i < lines.length && !SEP_MARKER.test(lines[i])) oldLines.push(lines[i++]);
+    if (i >= lines.length) {
+      throw new EditError("INVALID_INPUT", `Unterminated SEARCH block starting at line ${startLine} (missing =======).`);
+    }
+    i++;
+    const newLines: string[] = [];
+    while (i < lines.length && !REPLACE_MARKER.test(lines[i])) newLines.push(lines[i++]);
+    if (i >= lines.length) {
+      throw new EditError("INVALID_INPUT", `Unterminated REPLACE block starting at line ${startLine} (missing >>>>>>> REPLACE).`);
+    }
+    i++;
+    edits.push({ oldText: oldLines.join("\n"), newText: newLines.join("\n") });
+  }
+  if (edits.length === 0) throw new EditError("INVALID_INPUT", "No SEARCH/REPLACE blocks found.");
+  return edits;
+}
+
+function parseHunkLines(lines: readonly string[], startIndex: number, stopAt: (line: string) => boolean): { hunks: PatchHunk[]; nextIndex: number } {
+  const hunks: PatchHunk[] = [];
+  let i = startIndex;
+
+  while (i < lines.length && !stopAt(lines[i])) {
+    const line = lines[i];
+    const uMatch = UNIFIED_HUNK_RE.exec(line);
+    const cMatch = !uMatch ? CODEX_HUNK_RE.exec(line) : null;
+    if (!uMatch && !cMatch) {
+      // Skip optional unified file headers (`diff --git`, `index`, `---`, `+++`) before first hunk.
+      if (hunks.length === 0 && /^(?:diff --git |index |--- |\+\+\+ |old mode |new mode |similarity |rename )/.test(line)) {
+        i++;
+        continue;
+      }
+      if (line.trim() === "") {
+        i++;
+        continue;
+      }
+      throw new EditError("INVALID_INPUT", `Expected hunk header "@@" at patch line ${i + 1}, got ${JSON.stringify(line.slice(0, 80))}.`);
+    }
+    const oldStart = uMatch ? Number(uMatch[1]) : undefined;
+    const oldCount = uMatch ? (uMatch[2] !== undefined ? Number(uMatch[2]) : 1) : undefined;
+    const newCount = uMatch ? (uMatch[4] !== undefined ? Number(uMatch[4]) : 1) : undefined;
+    const header = (uMatch ? uMatch[5] : cMatch?.[1])?.trim() || undefined;
+    i++;
+
+    const oldLines: string[] = [];
+    const newLines: string[] = [];
+    let oldNoNewlineAtEof = false;
+    let newNoNewlineAtEof = false;
+    let atEndOfFile = false;
+    let lastKind: " " | "-" | "+" | null = null;
+
+    while (i < lines.length && !stopAt(lines[i])) {
+      const cur = lines[i];
+      if (UNIFIED_HUNK_RE.test(cur) || CODEX_HUNK_RE.test(cur)) break;
+      if (cur === "*** End of File") {
+        atEndOfFile = true;
+        i++;
+        break;
+      }
+      if (cur.startsWith("\\ No newline at end of file")) {
+        if (lastKind === "-") oldNoNewlineAtEof = true;
+        else if (lastKind === "+") newNoNewlineAtEof = true;
+        else if (lastKind === " ") { oldNoNewlineAtEof = true; newNoNewlineAtEof = true; }
+        i++;
+        continue;
+      }
+      if (cur.startsWith(" ")) {
+        const body = cur.slice(1);
+        oldLines.push(body);
+        newLines.push(body);
+        lastKind = " ";
+        i++;
+      } else if (cur.startsWith("-")) {
+        oldLines.push(cur.slice(1));
+        lastKind = "-";
+        i++;
+      } else if (cur.startsWith("+")) {
+        newLines.push(cur.slice(1));
+        lastKind = "+";
+        i++;
+      } else if (cur === "") {
+        const needsMoreUnified =
+          oldCount !== undefined && newCount !== undefined && (oldLines.length < oldCount || newLines.length < newCount);
+        // Trailing blank line at end of patch text or empty context line inside unified diff.
+        if (!needsMoreUnified && (i === lines.length - 1 || stopAt(lines[i + 1]) || UNIFIED_HUNK_RE.test(lines[i + 1]) || CODEX_HUNK_RE.test(lines[i + 1]))) {
+          i++;
+          break;
+        }
+        oldLines.push("");
+        newLines.push("");
+        lastKind = " ";
+        i++;
+      } else {
+        throw new EditError("INVALID_INPUT", `Invalid hunk body line ${i + 1} (must start with ' ', '-', or '+'): ${JSON.stringify(cur.slice(0, 80))}.`);
+      }
+    }
+
+    if (oldLines.length === 0 && newLines.length === 0) {
+      throw new EditError("INVALID_INPUT", "Empty patch hunk is not allowed.");
+    }
+    hunks.push({ oldStart, header, oldLines, newLines, oldNoNewlineAtEof, newNoNewlineAtEof, atEndOfFile });
+  }
+  return { hunks, nextIndex: i };
+}
+
+function stripGitPrefix(raw: string, prefix: "a/" | "b/"): string {
+  const clean = raw.replace(/\t.*$/, "").trim();
+  return clean.startsWith(prefix) ? clean.slice(prefix.length) : clean;
+}
+
+const HASHLINE_DIR_RE = /^@(replace|delete|insert_after|insert_before)\s+(\S+)$/;
+
+/** Parse `@replace/@delete/@insert_after/@insert_before` directives inside a `*** Hashline File:` section. */
+function parseHashlineBlock(
+  lines: readonly string[],
+  startIndex: number,
+  filePath: string,
+  stopAt: (line: string) => boolean,
+): { ops: HashlineOp[]; nextIndex: number } {
+  const ops: HashlineOp[] = [];
+  let i = startIndex;
+  while (i < lines.length && !stopAt(lines[i])) {
+    if (lines[i].trim() === "") {
+      i++;
+      continue;
+    }
+    const m = HASHLINE_DIR_RE.exec(lines[i].trim());
+    if (!m) {
+      throw new EditError(
+        "INVALID_INPUT",
+        `Hashline File "${filePath}" line ${i + 1}: expected "@replace|@delete|@insert_after|@insert_before <anchor>", got ${JSON.stringify(lines[i].slice(0, 80))}.`,
+      );
+    }
+    const kind = m[1] as HashlineOp["op"];
+    const refSpec = m[2];
+    const dirLine = i + 1;
+    i++;
+    const body: string[] = [];
+    while (i < lines.length && !stopAt(lines[i]) && !HASHLINE_DIR_RE.test(lines[i].trim())) {
+      body.push(lines[i]);
+      i++;
+    }
+    if (kind === "delete") {
+      if (body.some((l) => l.trim() !== "")) {
+        throw new EditError("INVALID_INPUT", `Hashline File "${filePath}" @delete at line ${dirLine} must not have body lines.`);
+      }
+      const [start, end] = refSpec.includes("..") ? refSpec.split("..", 2) : [refSpec, undefined];
+      ops.push(end ? { op: "delete", start, end } : { op: "delete", start });
+    } else if (kind === "replace") {
+      const [start, end] = refSpec.includes("..") ? refSpec.split("..", 2) : [refSpec, undefined];
+      const content = body.join("\n");
+      ops.push(end ? { op: "replace", start, end, content } : { op: "replace", start, content });
+    } else {
+      if (body.length === 0) {
+        throw new EditError("INVALID_INPUT", `Hashline File "${filePath}" @${kind} at line ${dirLine} requires at least one content line.`);
+      }
+      ops.push({ op: kind, anchor: refSpec, content: body.join("\n") });
+    }
+  }
+  return { ops, nextIndex: i };
+}
+
+/** Parse a multi-file patch in Codex `*** Begin Patch` (Update/Hashline/Add/Delete/Move), Aider SEARCH/REPLACE, or unified diff format. */
+export function parseMultiFilePatch(patchText: string): MultiFilePatchOp[] {
+  assertValidText(patchText, "Patch", true);
+  if (!patchText.trim()) throw new EditError("INVALID_INPUT", "Patch must be nonempty.");
+  const lines = patchText.replace(/\r\n/g, "\n").split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+
+  const ops: MultiFilePatchOp[] = [];
+  const isCodexHeader = (l: string) =>
+    CODEX_END_RE.test(l) ||
+    l.startsWith("*** Update File: ") ||
+    l.startsWith("*** Hashline File: ") ||
+    l.startsWith("*** Add File: ") ||
+    l.startsWith("*** Delete File: ");
+
+  // 1. Codex V4A format (`*** Begin Patch` / `*** Begin Patch ***` ... `*** End Patch`)
+  const beginIdx = lines.findIndex((l) => l.trim() !== "");
+  if (beginIdx !== -1 && CODEX_BEGIN_RE.test(lines[beginIdx])) {
+    let i = beginIdx + 1;
+    let sawEnd = false;
+    while (i < lines.length) {
+      const l = lines[i];
+      if (CODEX_END_RE.test(l)) {
+        sawEnd = true;
+        i++;
+        break;
+      }
+      if (l.trim() === "") {
+        i++;
+        continue;
+      }
+      if (l.startsWith("*** Add File: ")) {
+        const filePath = l.slice("*** Add File: ".length).trim();
+        if (!filePath) throw new EditError("INVALID_INPUT", `Missing path in "${l}".`);
+        i++;
+        const body: string[] = [];
+        let noTrailingNl = false;
+        while (i < lines.length && !isCodexHeader(lines[i])) {
+          if (lines[i] === "*** End of File" || lines[i].startsWith("\\ No newline at end of file")) {
+            noTrailingNl = true;
+            i++;
+            continue;
+          }
+          if (!lines[i].startsWith("+")) {
+            throw new EditError("INVALID_INPUT", `Add File "${filePath}" line ${i + 1} must start with '+'.`);
+          }
+          body.push(lines[i].slice(1));
+          i++;
+        }
+        const content = body.length === 0 ? "" : body.join("\n") + (noTrailingNl ? "" : "\n");
+        ops.push({ type: "add", path: filePath, content });
+      } else if (l.startsWith("*** Delete File: ")) {
+        const filePath = l.slice("*** Delete File: ".length).trim();
+        if (!filePath) throw new EditError("INVALID_INPUT", `Missing path in "${l}".`);
+        ops.push({ type: "delete", path: filePath });
+        i++;
+      } else if (l.startsWith("*** Hashline File: ")) {
+        const filePath = l.slice("*** Hashline File: ".length).trim();
+        if (!filePath) throw new EditError("INVALID_INPUT", `Missing path in "${l}".`);
+        i++;
+        let moveTo: string | undefined;
+        if (i < lines.length && lines[i].startsWith("*** Move to: ")) {
+          moveTo = lines[i].slice("*** Move to: ".length).trim();
+          if (!moveTo) throw new EditError("INVALID_INPUT", `Missing destination in "${lines[i]}".`);
+          i++;
+        }
+        const { ops: hashOps, nextIndex } = parseHashlineBlock(lines, i, filePath, isCodexHeader);
+        if (hashOps.length === 0 && !moveTo) {
+          throw new EditError("INVALID_INPUT", `Hashline File "${filePath}" has no directives and no Move to target.`);
+        }
+        ops.push({ type: "update", path: filePath, moveTo, hunks: [], hashlines: hashOps });
+        i = nextIndex;
+      } else if (l.startsWith("*** Update File: ")) {
+        const filePath = l.slice("*** Update File: ".length).trim();
+        if (!filePath) throw new EditError("INVALID_INPUT", `Missing path in "${l}".`);
+        i++;
+        let moveTo: string | undefined;
+        if (i < lines.length && lines[i].startsWith("*** Move to: ")) {
+          moveTo = lines[i].slice("*** Move to: ".length).trim();
+          if (!moveTo) throw new EditError("INVALID_INPUT", `Missing destination in "${lines[i]}".`);
+          i++;
+        }
+        const { hunks, nextIndex } = parseHunkLines(lines, i, isCodexHeader);
+        if (hunks.length === 0 && !moveTo) {
+          throw new EditError("INVALID_INPUT", `Update File "${filePath}" has no hunks and no Move to target.`);
+        }
+        ops.push({ type: "update", path: filePath, moveTo, hunks });
+        i = nextIndex;
+      } else {
+        throw new EditError("INVALID_INPUT", `Unexpected Codex patch directive at line ${i + 1}: ${JSON.stringify(l.slice(0, 80))}.`);
+      }
+    }
+    if (!sawEnd) throw new EditError("INVALID_INPUT", 'Missing "*** End Patch" terminator.');
+    if (ops.length === 0) throw new EditError("INVALID_INPUT", "Patch contains no file operations.");
+    return ops;
+  }
+
+  // 2. Aider multi-file SEARCH/REPLACE blocks (`path/to/file\n<<<<<<< SEARCH\n...\n=======\n...\n>>>>>>> REPLACE`)
+  if (lines.some((l) => SEARCH_MARKER.test(l))) {
+    const byFile = new Map<string, EditReplacement[]>();
+    const order: string[] = [];
+    let i = 0;
+    while (i < lines.length) {
+      while (i < lines.length && lines[i].trim() === "") i++;
+      if (i >= lines.length) break;
+      // Optional markdown code fence around Aider blocks (` ``` ` / ` ```c `).
+      if (lines[i].startsWith("```")) { i++; continue; }
+      const rawFile = lines[i].trim().replace(/^`|`$/g, "");
+      if (SEARCH_MARKER.test(rawFile)) {
+        throw new EditError("INVALID_INPUT", `Missing file path header before SEARCH block at line ${i + 1}.`);
+      }
+      i++;
+      while (i < lines.length && (lines[i].trim() === "" || lines[i].startsWith("```"))) i++;
+      if (i >= lines.length || !SEARCH_MARKER.test(lines[i])) {
+        throw new EditError("INVALID_INPUT", `Expected "<<<<<<< SEARCH" after path "${rawFile}" at line ${i + 1}.`);
+      }
+      const startLine = i + 1;
+      i++;
+      const oldLines: string[] = [];
+      while (i < lines.length && !SEP_MARKER.test(lines[i])) oldLines.push(lines[i++]);
+      if (i >= lines.length) throw new EditError("INVALID_INPUT", `Unterminated SEARCH block for "${rawFile}" at line ${startLine}.`);
+      i++;
+      const newLines: string[] = [];
+      while (i < lines.length && !REPLACE_MARKER.test(lines[i])) newLines.push(lines[i++]);
+      if (i >= lines.length) throw new EditError("INVALID_INPUT", `Unterminated REPLACE block for "${rawFile}" at line ${startLine}.`);
+      i++;
+      if (i < lines.length && lines[i].startsWith("```")) i++;
+      let list = byFile.get(rawFile);
+      if (!list) {
+        list = [];
+        byFile.set(rawFile, list);
+        order.push(rawFile);
+      }
+      list.push({ oldText: oldLines.join("\n"), newText: newLines.join("\n") });
+    }
+    if (order.length === 0) throw new EditError("INVALID_INPUT", "Patch contains no file operations.");
+    return order.map((filePath) => ({
+      type: "update" as const,
+      path: filePath,
+      hunks: [],
+      searchReplace: byFile.get(filePath)!,
+    }));
+  }
+
+  // 3. Standard Unified Multi-File Diff (`diff --git` / `--- ...` / `+++ ...`)
+  const isUnifiedFileStart = (l: string) => l.startsWith("diff --git ") || l.startsWith("--- ");
+  let i = 0;
+  while (i < lines.length) {
+    if (lines[i].trim() === "") { i++; continue; }
+    if (!isUnifiedFileStart(lines[i])) {
+      throw new EditError("INVALID_INPUT", `Expected "diff --git" or "--- " file header at line ${i + 1}.`);
+    }
+    let oldPath: string | null = null;
+    let newPath: string | null = null;
+    let renameFrom: string | undefined;
+    let renameTo: string | undefined;
+    if (lines[i].startsWith("diff --git ")) i++;
+    while (i < lines.length && !lines[i].startsWith("@@") && !lines[i].startsWith("diff --git ")) {
+      const l = lines[i];
+      if (l.startsWith("--- ")) oldPath = l.slice(4).replace(/\t.*$/, "").trim();
+      else if (l.startsWith("+++ ")) newPath = l.slice(4).replace(/\t.*$/, "").trim();
+      else if (l.startsWith("rename from ")) renameFrom = l.slice(12).trim();
+      else if (l.startsWith("rename to ")) renameTo = l.slice(10).trim();
+      i++;
+      if (oldPath !== null && newPath !== null) break;
+    }
+    const { hunks, nextIndex } = parseHunkLines(lines, i, isUnifiedFileStart);
+    i = nextIndex;
+
+    const isAdd = oldPath === "/dev/null" && newPath !== null && newPath !== "/dev/null";
+    const isDelete = newPath === "/dev/null" && oldPath !== null && oldPath !== "/dev/null";
+    if (isAdd) {
+      const added: string[] = [];
+      let noNl = false;
+      for (const h of hunks) {
+        if (h.oldLines.length > 0) throw new EditError("INVALID_INPUT", `Add file patch for ${newPath} contains old lines.`);
+        added.push(...h.newLines);
+        if (h.newNoNewlineAtEof) noNl = true;
+      }
+      const p = stripGitPrefix(newPath!, "b/");
+      ops.push({ type: "add", path: p, content: added.length ? added.join("\n") + (noNl ? "" : "\n") : "" });
+    } else if (isDelete) {
+      ops.push({ type: "delete", path: stripGitPrefix(oldPath!, "a/") });
+    } else {
+      const rawOld = oldPath ?? renameFrom;
+      const rawNew = newPath ?? renameTo;
+      if (!rawOld || !rawNew) throw new EditError("INVALID_INPUT", "Unified diff section is missing ---/+++ file headers.");
+      const hasGitPair = (rawOld.startsWith("a/") && rawNew.startsWith("b/"));
+      const src = hasGitPair ? stripGitPrefix(rawOld, "a/") : rawOld;
+      const dst = hasGitPair ? stripGitPrefix(rawNew, "b/") : rawNew;
+      ops.push({ type: "update", path: src, moveTo: dst !== src ? dst : undefined, hunks });
+    }
+  }
+  if (ops.length === 0) throw new EditError("INVALID_INPUT", "Patch contains no file operations.");
+  return ops;
+}
+
+function linesMatchAt(source: string, spans: readonly LineSpan[], at: number, expected: readonly string[]): boolean {
+  if (at < 0 || at + expected.length > spans.length) return false;
+  for (let k = 0; k < expected.length; k++) {
+    const s = spans[at + k];
+    if (source.slice(s.start, s.bodyEnd) !== expected[k]) return false;
+  }
+  return true;
+}
+
+/** Plan a parsed list of hunks against one immutable source snapshot `before`. */
+export function planHunks(before: string, hunks: readonly PatchHunk[]): PlannedText {
+  const kind = assertUniformSource(before);
+  if (hunks.length === 0) return { before, after: before, ranges: [], changed: false };
+
+  const spans = indexLines(before);
+  const eol = kind === "CRLF" ? "\r\n" : "\n";
+
+  interface MatchedHunk {
+    readonly index: number;
+    readonly lineStart: number; // 0-based inclusive index into spans
+    readonly lineEnd: number;   // 0-based exclusive index into spans
+    readonly hunk: PatchHunk;
+  }
+
+  const matched: MatchedHunk[] = [];
+
+  for (let hi = 0; hi < hunks.length; hi++) {
+    const h = hunks[hi];
+    for (const l of h.newLines) {
+      assertValidText(l, `Patch hunk #${hi + 1}`);
+    }
+
+    // Pure insertion into an empty file (`@@ -0,0 +1,N @@`).
+    if (h.oldLines.length === 0) {
+      if (spans.length === 0 || h.oldStart === 0) {
+        matched.push({ index: hi, lineStart: 0, lineEnd: 0, hunk: h });
+        continue;
+      }
+      if (h.oldStart !== undefined && h.oldStart >= 1 && h.oldStart <= spans.length) {
+        matched.push({ index: hi, lineStart: h.oldStart, lineEnd: h.oldStart, hunk: h });
+        continue;
+      }
+      throw new EditError("INVALID_INPUT", `Patch hunk #${hi + 1} has no context lines and no valid insertion line.`);
+    }
+
+    // 1. Anchored EOF match (`*** End of File`).
+    if (h.atEndOfFile) {
+      const at = spans.length - h.oldLines.length;
+      if (!linesMatchAt(before, spans, at, h.oldLines)) {
+        throw new EditError(
+          "NOT_FOUND",
+          `Patch hunk #${hi + 1} marked End of File did not match the end of the file.` +
+            suggestLines(before, h.oldLines.join("\n")),
+        );
+      }
+      matched.push({ index: hi, lineStart: at, lineEnd: spans.length, hunk: h });
+      continue;
+    }
+
+    // 2. Exact unified-diff anchored line number match (`@@ -oldStart,... @@`).
+    if (h.oldStart !== undefined && h.oldStart >= 1) {
+      const anchored = h.oldStart - 1;
+      if (linesMatchAt(before, spans, anchored, h.oldLines)) {
+        matched.push({ index: hi, lineStart: anchored, lineEnd: anchored + h.oldLines.length, hunk: h });
+        continue;
+      }
+    }
+
+    // 3. Scope-narrowed or whole-file exact unique search (handles Codex `@@` and shifted unified hunks).
+    const allHits: number[] = [];
+    for (let pos = 0; pos <= spans.length - h.oldLines.length; pos++) {
+      if (linesMatchAt(before, spans, pos, h.oldLines)) allHits.push(pos);
+    }
+
+    let chosen = allHits;
+    if (chosen.length > 1 && h.header) {
+      const headerLines: number[] = [];
+      for (let pos = 0; pos < spans.length; pos++) {
+        if (before.slice(spans[pos].start, spans[pos].bodyEnd).includes(h.header)) headerLines.push(pos);
+      }
+      if (headerLines.length === 1) {
+        const hPos = headerLines[0];
+        // Prefer an immediate match right after the unique @@ header line (Codex V4A convention),
+        // or a unique match anywhere after the header.
+        if (chosen.includes(hPos + 1)) {
+          chosen = [hPos + 1];
+        } else {
+          const afterHeader = chosen.filter((pos) => pos >= hPos);
+          if (afterHeader.length === 1) chosen = afterHeader;
+        }
+      }
+    }
+
+    if (chosen.length === 0) {
+      throw new EditError(
+        "NOT_FOUND",
+        `Patch hunk #${hi + 1} could not be located in the file.` + suggestLines(before, h.oldLines.join("\n")),
+      );
+    }
+    if (chosen.length > 1) {
+      const lineNums = chosen.slice(0, 6).map((p) => p + 1).join(", ");
+      throw new EditError(
+        "AMBIGUOUS_MATCH",
+        `Patch hunk #${hi + 1} matched ${chosen.length} locations (lines ${lineNums}). Add more context lines.`,
+      );
+    }
+    const at = chosen[0];
+    matched.push({ index: hi, lineStart: at, lineEnd: at + h.oldLines.length, hunk: h });
+  }
+
+  matched.sort((a, b) => a.lineStart - b.lineStart || a.lineEnd - b.lineEnd || a.index - b.index);
+  for (let i = 1; i < matched.length; i++) {
+    const prev = matched[i - 1];
+    const cur = matched[i];
+    if (prev.lineEnd > cur.lineStart || (prev.lineStart === prev.lineEnd && cur.lineStart === cur.lineEnd && prev.lineStart === cur.lineStart)) {
+      throw new EditError(
+        "OVERLAPPING_EDITS",
+        `Patch hunks #${prev.index + 1} and #${cur.index + 1} overlap in the original file.`,
+      );
+    }
+  }
+
+  const ranges: EditRange[] = [];
+  const parts: string[] = [];
+  let charPos = 0;
+
+  for (const m of matched) {
+    const { hunk, lineStart, lineEnd } = m;
+    let start: number;
+    let end: number;
+    let text: string;
+
+    if (lineStart === lineEnd) {
+      // Pure insertion at lineStart (empty file or explicit `@@ -L,0 +... @@`).
+      start = lineStart < spans.length ? spans[lineStart].start : before.length;
+      end = start;
+      const needsLeadEol = lineStart === spans.length && spans.length > 0 && !spans[spans.length - 1].hasEol;
+      const trail = hunk.newNoNewlineAtEof && lineStart === spans.length ? "" : needsLeadEol ? "" : eol;
+      text = hunk.newLines.length ? (needsLeadEol ? eol : "") + hunk.newLines.join(eol) + trail : "";
+    } else {
+      const firstSpan = spans[lineStart];
+      const lastSpan = spans[lineEnd - 1];
+      const touchesEof = lineEnd === spans.length;
+
+      if (hunk.newLines.length === 0) {
+        // Pure deletion of lines [lineStart..lineEnd).
+        start = !lastSpan.hasEol && lineStart > 0 ? spans[lineStart - 1].bodyEnd : firstSpan.start;
+        end = lastSpan.fullEnd;
+        text = "";
+      } else {
+        start = firstSpan.start;
+        end = lastSpan.fullEnd;
+        let wantsTrail: boolean;
+        if (!touchesEof) {
+          wantsTrail = true;
+        } else if (hunk.newNoNewlineAtEof) {
+          wantsTrail = false;
+        } else if (hunk.oldNoNewlineAtEof) {
+          // Old lacked trailing newline, new did not mark No-newline -> adds trailing EOL.
+          wantsTrail = true;
+        } else {
+          wantsTrail = lastSpan.hasEol;
+        }
+        text = hunk.newLines.join(eol) + (wantsTrail ? eol : "");
+      }
+    }
+
+    if (start < charPos) {
+      throw new EditError("OVERLAPPING_EDITS", `Patch hunk #${m.index + 1} overlaps a preceding hunk at the line boundary.`);
+    }
+    parts.push(before.slice(charPos, start), text);
+    ranges.push({ index: m.index, start, end, text });
+    charPos = end;
+  }
+  parts.push(before.slice(charPos));
+  const after = parts.join("");
+  assertNoMixedResult(after, kind, "Patch");
+  return { before, after, ranges, changed: after !== before };
+}
+
+/**
+ * Plan a single-file patch string in any of the three formats:
+ * Aider SEARCH/REPLACE blocks, Codex single-file patch, or standard unified diff / bare hunks.
+ */
+export function planPatchEdits(before: string, patchText: string): PlannedText {
+  assertValidText(patchText, "patch", true);
+  if (!patchText.trim()) throw new EditError("INVALID_INPUT", "patch must be nonempty.");
+
+  // 1. Aider SEARCH/REPLACE blocks
+  const srBlocks = parseSearchReplaceBlocks(patchText);
+  if (srBlocks) return planEdits(before, srBlocks);
+
+  // 2. Codex single-file `*** Begin Patch` wrapper
+  const trimmed = patchText.trimStart();
+  if (CODEX_BEGIN_RE.test(trimmed.split(/\r?\n/, 1)[0] ?? "")) {
+    const ops = parseMultiFilePatch(patchText);
+    if (ops.length !== 1 || ops[0].type !== "update") {
+      throw new EditError("INVALID_INPUT", "Single-file edit patch must contain exactly one Update File entry; use apply_patch for multi-file patches.");
+    }
+    if (ops[0].moveTo) {
+      throw new EditError("INVALID_INPUT", "Single-file edit does not support '*** Move to:'; use apply_patch instead.");
+    }
+    return ops[0].hashlines ? planHashlineEdits(before, ops[0].hashlines) : planHunks(before, ops[0].hunks);
+  }
+
+  // 3. Standard unified diff or bare `@@` hunks
+  const lines = patchText.replace(/\r\n/g, "\n").split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  const { hunks } = parseHunkLines(lines, 0, () => false);
+  if (hunks.length === 0) {
+    throw new EditError("INVALID_INPUT", "Patch contains no hunks.");
+  }
+  return planHunks(before, hunks);
+}

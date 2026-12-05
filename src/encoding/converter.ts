@@ -1,4 +1,5 @@
 import iconv from "iconv-lite";
+import { fastCanEncodeAll, fastDecodeDbcs, fastEncodeDbcs } from "./fast-codec";
 
 export class UnsupportedEncodingError extends Error {
   constructor(public readonly label: string) {
@@ -134,35 +135,33 @@ export function isStatefulEncoding(encoding: string): boolean {
 }
 
 export function decodeToUtf8(buffer: Buffer, encoding: string): string {
+  if (encoding === "UTF-8") {
+    // Match iconv-lite's default stripBOM: true for UTF-8 without going through JS decoder overhead.
+    const start = buffer.length >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf ? 3 : 0;
+    return buffer.toString("utf8", start);
+  }
+  const fast = fastDecodeDbcs(buffer, encoding);
+  if (fast !== null) return fast;
   return iconv.decode(buffer, encoding);
 }
 
 export function encodeFromUtf8(text: string, encoding: string): Buffer {
+  if (encoding === "UTF-8") return Buffer.from(text, "utf8");
+  const fast = fastEncodeDbcs(text, encoding);
+  if (fast !== null) return fast;
   return iconv.encode(text, encoding);
 }
 
 /** Check whether a string contains only well-formed Unicode (rejecting lone UTF-16 surrogates). */
 export function isWellFormed(s: string): boolean {
-  if (typeof (s as unknown as { isWellFormed?: () => boolean }).isWellFormed === "function") {
-    return (s as unknown as { isWellFormed: () => boolean }).isWellFormed();
-  }
-  for (let i = 0; i < s.length; i++) {
-    const code = s.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      if (i + 1 >= s.length) return false;
-      const next = s.charCodeAt(i + 1);
-      if (next < 0xdc00 || next > 0xdfff) return false;
-      i++;
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return false;
-    }
-  }
-  return true;
+  return (s as unknown as { isWellFormed: () => boolean }).isWellFormed();
 }
 
 /** Fast check for whether a single character (or surrogate pair) can be losslessly represented in target encoding. */
 export function canEncodeChar(ch: string, encoding: string): boolean {
   if (!isWellFormed(ch)) return false;
+  const fast = fastCanEncodeAll(ch, encoding);
+  if (fast !== null) return fast;
   try {
     const b = iconv.encode(ch, encoding);
     return iconv.decode(b, encoding, { stripBOM: false }) === ch;
@@ -174,6 +173,8 @@ export function canEncodeChar(ch: string, encoding: string): boolean {
 /** Check whether all code points in text can be losslessly represented in the target encoding via round-trip verification. */
 export function canEncodeAll(text: string, encoding: string): boolean {
   if (!isWellFormed(text)) return false;
+  const fast = fastCanEncodeAll(text, encoding);
+  if (fast !== null) return fast;
   try {
     const buf = iconv.encode(text, encoding);
     return iconv.decode(buf, encoding, { stripBOM: false }) === text;

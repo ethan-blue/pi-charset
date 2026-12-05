@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { Type } from "typebox";
 import * as piHost from "@earendil-works/pi-coding-agent";
 import { VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
@@ -14,9 +15,13 @@ import {
   clearReadBaselines,
 } from "./operations";
 import { createEncodingGrepDefinition } from "./grep";
-import { createCharsetEditDefinition } from "./edit/tool";
-import { clearConfigCache, findNearestConfigSync, shellRuleFor, CONFIG_FILENAME } from "./config";
-import { clearClassifyCache } from "./encoding/classify";
+import { createCharsetEditDefinition, resolveEditPath } from "./edit/tool";
+import { createApplyPatchDefinition } from "./edit/apply-patch";
+import { formatHashlines } from "./edit/hashline";
+import { buildFileOutline, formatLineRanges, type LineRange } from "./read-view";
+import { clearConfigCache, findNearestConfig, shellRuleFor, CONFIG_FILENAME } from "./config";
+import { clearClassifyCache, containsNul } from "./encoding/classify";
+import { detectSupportedImageMimeType } from "./encoding/mime";
 import { readPiShellSettings } from "./pi-settings";
 import { makeTranscodingShellOperations, _resetOsEncodingCache } from "./shell";
 import { systemNoteFor } from "./sysnote";
@@ -38,28 +43,109 @@ export default function (pi: ExtensionAPI) {
 
   const scope = createReadScope();
   const read = createReadToolDefinition(cwd);
+  const readParams = Type.Object({
+    path: Type.String(),
+    offset: Type.Optional(Type.Number({ description: "1-based start line" })),
+    limit: Type.Optional(Type.Number({ description: "Max lines" })),
+    ranges: Type.Optional(
+      Type.Array(Type.Array(Type.Number(), { minItems: 2, maxItems: 2 }), {
+        description: "[[start,end],...] 1-based line slices",
+      }),
+    ),
+    outline: Type.Optional(Type.Boolean({ description: "Symbols with <line>:<2-hex>| anchors" })),
+    hashlines: Type.Optional(Type.Boolean({ description: "Add <line>:<2-hex>| anchors" })),
+  });
   pi.registerTool({
     ...read,
+    description:
+      "Read a text or image file (encoding-aware). Use outline=true or ranges=[[a,b],...] on large files; hashlines=true for edit anchors.",
+    promptSnippet: "Read files (outline, ranges, hashlines, multi-encoding)",
+    promptGuidelines: undefined,
+    parameters: readParams as unknown as typeof read.parameters,
     async execute(...args: Parameters<typeof read.execute>) {
       const epoch = scope.epoch;
       let observed: { key: string; version: string } | undefined;
       const notes: string[] = [];
-      const call = createReadToolDefinition(cwd, {
-        operations: makeReadOperations(
-          (key, version) => { observed = { key, version }; },
-          (note) => { if (notes.length < 6 && !notes.includes(note)) notes.push(note); },
-        ),
-      });
+      const readOps = makeReadOperations(
+        (key, version) => { observed = { key, version }; },
+        (note) => { if (notes.length < 6 && !notes.includes(note)) notes.push(note); },
+      );
+      const rawInput = args[1] as {
+        path?: string;
+        offset?: number;
+        limit?: number;
+        ranges?: LineRange[];
+        outline?: boolean;
+        hashlines?: boolean;
+      } | undefined;
+      const baseCwd = args[4]?.cwd || cwd;
+      const absPath = typeof rawInput?.path === "string" ? resolveEditPath(rawInput.path, baseCwd) : null;
+      const cfgHashlines = rawInput?.hashlines !== undefined
+        ? rawInput.hashlines
+        : (await findNearestConfig(absPath ? path.dirname(absPath) : baseCwd))?.config.hashlines === true;
+
+      // Token-efficient views (`outline` or multi-range `ranges`) run in one encoding-safe pass without Pi's full-slice overhead.
+      if (absPath && (rawInput?.outline === true || rawInput?.ranges !== undefined)) {
+        if (args[2]?.aborted) throw new Error("Operation aborted");
+        const buf = await readOps.readFile(absPath);
+        if (!detectSupportedImageMimeType(buf) && !containsNul(buf)) {
+          if (!args[2]?.aborted && scope.epoch === epoch && observed) {
+            scope.baselines.set(observed.key, observed.version);
+          }
+          const decoded = buf.toString("utf-8");
+          const view = rawInput.outline === true
+            ? buildFileOutline(decoded, absPath)
+            : formatLineRanges(decoded, rawInput.ranges!, cfgHashlines);
+          const suffix = notesToSuffix(notes);
+          const text = suffix ? view.text + suffix : view.text;
+          return {
+            content: [{ type: "text" as const, text }],
+            details: undefined,
+          };
+        }
+      }
+
+      const call = createReadToolDefinition(baseCwd, { operations: readOps });
       const result = await call.execute(...args);
       if (!args[2]?.aborted && scope.epoch === epoch && observed && result.content.some((part) => part.type === "text")) {
         scope.baselines.set(observed.key, observed.version);
       }
+      let content = result.content;
+      if (cfgHashlines && content.length > 0 && content[0].type === "text") {
+        const startLine = rawInput?.offset && rawInput.offset >= 1 ? Math.floor(rawInput.offset) : 1;
+        const rawText = content[0].text;
+        // Preserve Pi's trailing read footers ("\n\n[Showing lines ...]" or "\n\n[N more lines in file. ...]")
+        // verbatim without hash-tagging them.
+        const footerMatch = /\n\n\[(?:Showing lines |\d+ more lines in file\.|Line \d+ exceeds |Output truncated)[^\n]*\]$/.exec(rawText);
+        const annotated = footerMatch
+          ? formatHashlines(rawText.slice(0, footerMatch.index), startLine) + rawText.slice(footerMatch.index)
+          : formatHashlines(rawText, startLine);
+        content = [{ ...content[0], text: annotated }, ...content.slice(1)];
+      }
       const suffix = notesToSuffix(notes);
-      return suffix ? { ...result, content: [...result.content, { type: "text" as const, text: suffix }] } : result;
+      return suffix ? { ...result, content: [...content, { type: "text" as const, text: suffix }] } : { ...result, content };
     },
   });
-  pi.registerTool(createWriteToolDefinition(cwd, { operations: makeWriteOperations(undefined, scope) }));
+  const writeOps = makeWriteOperations(undefined, scope);
+  const writeDef = createWriteToolDefinition(cwd, { operations: writeOps });
+  const writeParams = Type.Object({
+    path: Type.String(),
+    content: Type.String(),
+  });
+  pi.registerTool({
+    ...writeDef,
+    description: "Write a file (creates parent dirs; preserves encoding/BOM/EOL).",
+    promptSnippet: "Write a file (encoding-safe)",
+    promptGuidelines: undefined,
+    parameters: writeParams as unknown as typeof writeDef.parameters,
+    async execute(...args: Parameters<typeof writeDef.execute>) {
+      const baseCwd = args[4]?.cwd || cwd;
+      const call = baseCwd === cwd ? writeDef : createWriteToolDefinition(baseCwd, { operations: writeOps });
+      return call.execute(...args);
+    },
+  });
   pi.registerTool(createCharsetEditDefinition(cwd, scope));
+  pi.registerTool(createApplyPatchDefinition(cwd, scope));
 
   pi.registerTool(createEncodingGrepDefinition(cwd));
 
@@ -79,7 +165,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   const statusHandler = async (_args: string, ctx: any) => {
-    const found = findNearestConfigSync(cwd);
+    const found = await findNearestConfig(cwd);
     const cfgFile = found ? (found.configPath ?? path.join(found.configDir, CONFIG_FILENAME)) : null;
     const lines = [
       `pi-charset v${PLUGIN_VERSION}（Pi ${VERSION}）`,
@@ -87,12 +173,12 @@ export default function (pi: ExtensionAPI) {
       cfgFile
         ? `配置: ${cfgFile}`
         : `配置: 零配置自适应模式（未放置 ${CONFIG_FILENAME}，按文件字节与同目录上下文自动读写）`,
-      "接管: read / write / edit（精确匹配与共享预览）/ grep（多编码搜索）",
-      `命令: /charset-status | /charset-undo [list|<序号>|<路径>] | /charset-scan [--damaged] | /charset-init [--dry-run] [${PRESET_TEMPLATES.join("|")}]`,
+      "接管: read（支持 outline、ranges、hashlines）/ write / edit（Search/Replace、Hashline、Patch、Whole File）/ apply_patch / grep（多编码搜索）",
+      `命令: /charset-status | /charset-undo [list|b<批次>|#<序号>|<路径>] | /charset-scan [--damaged] | /charset-init [--dry-run] [${PRESET_TEMPLATES.join("|")}]`,
     ];
     const journal = journalEntries();
     if (journal.length) {
-      lines.push(`可撤销写入（本会话）: ${journal.length} 条，最近 ${journal.slice(0, 3).map((e) => `#${e.id} ${e.op} ${path.relative(cwd, e.absPath) || e.absPath}`).join("；")}`);
+      lines.push(`可撤销写入（本会话）: ${journal.length} 条，最近 ${journal.slice(0, 3).map((e) => `${e.batchId !== undefined ? `[B${e.batchId}] ` : ""}#${e.id} ${e.op} ${path.relative(cwd, e.absPath) || e.absPath}`).join("；")}`);
     }
     if (found?.warnings?.length) lines.push(`配置警告: ${found.warnings.join("；")}`);
     lines.push("说明: 若其它扩展注册了同名文件工具，以 Pi 的扩展加载顺序为准（后注册者生效）。");
@@ -115,25 +201,34 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("charset-undo", {
-    description: "撤销本会话中本扩展最近一次 write/edit（恢复写入前字节；文件其后有改动则拒绝）",
+    description: "撤销本会话最近一次 write/edit 或整批 apply_patch（恢复写入前字节；文件其后有改动则拒绝）",
     handler: async (args: string, ctx: any) => {
+      const baseCwd = ctx?.cwd || cwd;
       const target = args.trim();
       if (target === "list") {
         const journal = journalEntries();
         const text = journal.length
-          ? journal.map((e) => `#${e.id}  ${new Date(e.time).toLocaleTimeString()}  ${e.op.padEnd(5)}  ${path.relative(cwd, e.absPath) || e.absPath}  (${e.before ? e.before.length + "B" : "新建"} → ${e.after.length}B)`).join("\n")
+          ? journal.map((e) => {
+              const tag = e.batchId !== undefined ? `[B${e.batchId}]`.padEnd(6) : "      ";
+              return `${tag} #${e.id}  ${new Date(e.time).toLocaleTimeString()}  ${e.op.padEnd(6)}  ${path.relative(baseCwd, e.absPath) || e.absPath}  (${e.before ? e.before.length + "B" : "新建"} → ${e.afterBytes !== null ? e.afterBytes + "B" : "删除"})`;
+            }).join("\n")
           : "本会话还没有可撤销的写入。";
         ctx.ui?.notify?.(text, "info");
         return;
       }
       if (/^--?h(elp)?$/.test(target)) { ctx.ui?.notify?.(UNDO_USAGE, "info"); return; }
-      const byId = /^#?(\d+)$/.exec(target);
-      const resolved = byId ? journalEntries().find((e) => e.id === Number(byId[1])) : undefined;
-      if (byId && !resolved) { ctx.ui?.notify?.(`没有序号为 ${byId[1]} 的写入记录。\n${UNDO_USAGE}`, "warning"); return; }
-      const result = await undoWrite(byId ? resolved!.absPath : target || undefined, cwd, scope);
+      const result = await undoWrite(target || undefined, baseCwd, scope);
       if (result.ok) {
-        const e = result.entry;
-        ctx.ui?.notify?.(`已撤销 #${e.id}（${e.op}）：${result.action === "removed" ? "已删除本扩展新建的文件" : `已恢复写入前的 ${e.before!.length} 字节`} ${path.relative(cwd, e.absPath) || e.absPath}`, "info");
+        const items = result.entries ?? [{ entry: result.entry, action: result.action }];
+        if (items.length > 1) {
+          const detail = items.map(({ entry: e, action }) =>
+            `  #${e.id} ${e.op}: ${action === "removed" ? "已删除新建文件" : `已恢复 ${e.before!.length}B`} ${path.relative(baseCwd, e.absPath) || e.absPath}`,
+          ).join("\n");
+          ctx.ui?.notify?.(`已整批撤销${result.batchId !== undefined ? ` B${result.batchId}` : ""}（共 ${items.length} 项）：\n${detail}`, "info");
+        } else {
+          const e = result.entry;
+          ctx.ui?.notify?.(`已撤销${result.batchId !== undefined ? ` [B${result.batchId}]` : ""} #${e.id}（${e.op}）：${result.action === "removed" ? "已删除本扩展新建的文件" : `已恢复写入前的 ${e.before!.length} 字节`} ${path.relative(baseCwd, e.absPath) || e.absPath}`, "info");
+        }
       } else {
         ctx.ui?.notify?.(`${result.reason}\n${UNDO_USAGE}`, "warning");
       }
@@ -197,7 +292,13 @@ export default function (pi: ExtensionAPI) {
     const input = (event.input ?? {}) as Record<string, unknown>;
     const rel = typeof input.path === "string" ? input.path : typeof input.file_path === "string" ? input.file_path : null;
     if (!rel) return undefined;
-    const abs = path.isAbsolute(rel) ? rel : path.resolve(cwd, rel);
+    const baseCwd = ctx?.cwd || cwd;
+    let abs: string;
+    try {
+      abs = resolveEditPath(rel, baseCwd);
+    } catch {
+      abs = path.isAbsolute(rel) ? rel : path.resolve(baseCwd, rel);
+    }
     const notes = drainEncodingNotes(abs);
     if (notes.length === 0) return undefined;
     for (const n of notes) ctx.ui?.notify?.(n, "info");

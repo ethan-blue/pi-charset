@@ -1,0 +1,803 @@
+// Pure, zero-dependency token-efficient file views for `read`:
+// - Multi-range slicing (`ranges: [[start, end], ...]`) in one read pass with optional Hashline tags.
+// - Structural outline extraction (`outline: true`) emitting `<line>:<2-hex>| <declaration>` so agents
+//   can navigate large GBK/UTF-8 files in ~1-2% of full-file tokens and jump directly to ranges or Hashline edits.
+import * as path from "node:path";
+import { indexLines, lineHash, type LineSpan } from "./edit/hashline";
+
+export type LineRange = readonly [number, number];
+
+export interface NormalizedRange {
+  readonly start: number; // 1-based inclusive
+  readonly end: number;   // 1-based inclusive
+}
+
+/** Validate, clamp to [1..totalLines], sort, and merge overlapping or adjacent 1-based inclusive ranges. */
+export function normalizeLineRanges(ranges: readonly LineRange[], totalLines: number): NormalizedRange[] {
+  if (!Array.isArray(ranges) || ranges.length === 0) {
+    throw new Error("ranges must be a non-empty array of [startLine, endLine] pairs.");
+  }
+  const parsed: { start: number; end: number }[] = [];
+  for (let i = 0; i < ranges.length; i++) {
+    const item = ranges[i];
+    if (!Array.isArray(item) || item.length !== 2) {
+      throw new Error(`ranges[${i}] must be a [startLine, endLine] pair.`);
+    }
+    const rawStart = Math.floor(Number(item[0]));
+    const rawEnd = Math.floor(Number(item[1]));
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd) || rawStart < 1 || rawEnd < rawStart) {
+      throw new Error(`ranges[${i}] [${item[0]}, ${item[1]}] is invalid (require 1 <= start <= end).`);
+    }
+    if (totalLines === 0 || rawStart > totalLines) continue;
+    parsed.push({ start: rawStart, end: Math.min(rawEnd, totalLines) });
+  }
+  parsed.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged: { start: number; end: number }[] = [];
+  for (const r of parsed) {
+    const prev = merged[merged.length - 1];
+    if (prev && r.start <= prev.end + 1) {
+      if (r.end > prev.end) prev.end = r.end;
+    } else {
+      merged.push({ ...r });
+    }
+  }
+  return merged;
+}
+
+const DEFAULT_MAX_VIEW_BYTES = 48 * 1024;
+
+/** Strip a single leading UTF-8 BOM (U+FEFF) so line 1 hashes and outline matchers align with loadSnapshot(). */
+const stripLeadingBom = (text: string) => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+
+/**
+ * Extract multiple disjoint line ranges from decoded `text` in a single linear pass.
+ * When `hashlines` is true, prefixes each emitted line with `<line>:<2-hex>|`.
+ */
+export function formatLineRanges(
+  text: string,
+  ranges: readonly LineRange[],
+  hashlines = false,
+  maxBytes = DEFAULT_MAX_VIEW_BYTES,
+): { text: string; totalLines: number; emittedLines: number; truncated: boolean } {
+  const clean = stripLeadingBom(text);
+  const spans = indexLines(clean);
+  const totalLines = spans.length;
+  const merged = normalizeLineRanges(ranges, totalLines);
+  if (totalLines === 0) {
+    return { text: "(empty file)", totalLines: 0, emittedLines: 0, truncated: false };
+  }
+  if (merged.length === 0) {
+    return {
+      text: `[All requested ranges are beyond end of file (${totalLines} lines).]`,
+      totalLines,
+      emittedLines: 0,
+      truncated: false,
+    };
+  }
+
+  const out: string[] = [];
+  let bytes = 0;
+  let emittedLines = 0;
+  let truncated = false;
+
+  const push = (line: string): boolean => {
+    const b = Buffer.byteLength(line) + (out.length ? 1 : 0);
+    if (bytes + b > maxBytes && out.length > 0) {
+      truncated = true;
+      return false;
+    }
+    out.push(line);
+    bytes += b;
+    return true;
+  };
+
+  for (let ri = 0; ri < merged.length && !truncated; ri++) {
+    const r = merged[ri];
+    if (merged.length > 1 || r.start > 1 || r.end < totalLines) {
+      if (!push(`--- L${r.start}..${r.end} (of ${totalLines}) ---`)) break;
+    }
+    for (let ln = r.start; ln <= r.end; ln++) {
+      const sp = spans[ln - 1];
+      const body = clean.slice(sp.start, sp.bodyEnd);
+      const formatted = hashlines ? `${ln}:${lineHash(body)}|${body}` : body;
+      if (!push(formatted)) break;
+      emittedLines++;
+    }
+  }
+
+  if (truncated) {
+    out.push(`\n[Output truncated at ${Math.round(maxBytes / 1024)}KB. Narrow ranges to see remaining lines.]`);
+  }
+  return { text: out.join("\n"), totalLines, emittedLines, truncated };
+}
+
+type LangFamily =
+  | "c"
+  | "js"
+  | "py"
+  | "java"
+  | "go"
+  | "rust"
+  | "md"
+  | "shell"
+  | "cmake"
+  | "ruby"
+  | "lua"
+  | "elixir"
+  | "sql"
+  | "schema"
+  | "css"
+  | "config"
+  | "generic";
+
+interface LangInfo {
+  readonly family: LangFamily;
+  readonly isHeader: boolean;
+  readonly isMarkupScript: boolean;
+}
+
+function detectLang(filePath: string): LangInfo {
+  const base = path.basename(filePath).toLowerCase();
+  if (base === "cmakelists.txt") return { family: "cmake", isHeader: false, isMarkupScript: false };
+  if (base === "makefile" || base === "gnumakefile") return { family: "shell", isHeader: false, isMarkupScript: false };
+  const ext = path.extname(base);
+  if (ext === ".cmake") return { family: "cmake", isHeader: false, isMarkupScript: false };
+  if ([".h", ".hpp", ".hh", ".hxx"].includes(ext)) return { family: "c", isHeader: true, isMarkupScript: false };
+  if ([".c", ".cpp", ".cc", ".cxx", ".ino", ".s", ".asm"].includes(ext)) return { family: "c", isHeader: false, isMarkupScript: false };
+  if ([".vue", ".svelte"].includes(ext)) return { family: "js", isHeader: false, isMarkupScript: true };
+  if ([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"].includes(ext)) return { family: "js", isHeader: base.endsWith(".d.ts"), isMarkupScript: false };
+  if ([".py", ".pyi"].includes(ext)) return { family: "py", isHeader: false, isMarkupScript: false };
+  if ([".java", ".cs", ".kt", ".kts", ".scala", ".swift", ".php", ".dart"].includes(ext)) return { family: "java", isHeader: false, isMarkupScript: false };
+  if (ext === ".go") return { family: "go", isHeader: false, isMarkupScript: false };
+  if (ext === ".rs") return { family: "rust", isHeader: false, isMarkupScript: false };
+  if ([".md", ".mdx", ".markdown", ".rst"].includes(ext)) return { family: "md", isHeader: false, isMarkupScript: false };
+  if ([".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", ".mk"].includes(ext)) return { family: "shell", isHeader: false, isMarkupScript: false };
+  if (ext === ".rb" || ext === ".rake") return { family: "ruby", isHeader: false, isMarkupScript: false };
+  if (ext === ".lua") return { family: "lua", isHeader: false, isMarkupScript: false };
+  if (ext === ".ex" || ext === ".exs") return { family: "elixir", isHeader: false, isMarkupScript: false };
+  if (ext === ".sql") return { family: "sql", isHeader: false, isMarkupScript: false };
+  if ([".proto", ".graphql", ".gql"].includes(ext)) return { family: "schema", isHeader: false, isMarkupScript: false };
+  if ([".css", ".scss", ".sass", ".less"].includes(ext)) return { family: "css", isHeader: false, isMarkupScript: false };
+  if ([".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".properties"].includes(ext)) return { family: "config", isHeader: false, isMarkupScript: false };
+  return { family: "generic", isHeader: false, isMarkupScript: false };
+}
+
+const C_STYLE_COMMENT_LANGS = new Set<LangFamily>(["c", "js", "java", "go", "rust", "schema", "css"]);
+
+interface CStyleState {
+  commentDepth: number;
+  braceDepth: number;
+  /** Closing delimiter of an active multi-line template/raw/triple-quoted/verbatim string, or null when in code. */
+  multilineClose: string | null;
+  /** True when the active multi-line string interprets backslash escapes (JS template literals, Java text blocks). */
+  multilineEscape: boolean;
+  /** True when the active multi-line string escapes double quotes via `""` (C# verbatim @"..." strings). */
+  multilineDoubleQuoteEscape: boolean;
+  /** True while scanning continuation lines of a C/C++ backslash-continued preprocessor directive (`#define ... \`). */
+  inMacroContinuation: boolean;
+  /** Brace depths where JS `${...}` template interpolations opened, so matching `}` resumes the template. */
+  templateBraces: number[];
+  /** Active C++ `class`/`struct`/`namespace` brace depths (1-based depth inside the opening `{`). */
+  typeScopeDepths: number[];
+  /** True after a C++ `class`/`struct`/`namespace` header awaiting its opening `{` (supports Allman style). */
+  pendingTypeScope: boolean;
+}
+
+const isIdentChar = (c: number) =>
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+
+const JS_REGEX_PRECEDERS = new Set([0, 40, 91, 123, 44, 59, 58, 61, 33, 38, 124, 63, 126, 94, 43, 45, 42, 37, 60, 62]);
+const JS_REGEX_KEYWORDS = new Set(["return", "case", "throw", "typeof", "void", "delete", "in", "of", "await", "yield", "else"]);
+const C_TYPE_SCOPE_RE = /^(?:template\s*<[^>]{1,120}>\s*)?(?:(?:virtual|static|inline|explicit|const|export)\s+)*(?:class|struct|namespace)\b/;
+
+function canStartJsRegex(body: string, slashIdx: number, prevNonSpace: number, prevNonSpaceIdx: number): boolean {
+  if (JS_REGEX_PRECEDERS.has(prevNonSpace)) return true;
+  if (prevNonSpaceIdx >= 0 && isIdentChar(prevNonSpace)) {
+    let start = prevNonSpaceIdx;
+    while (start > 0 && isIdentChar(body.charCodeAt(start - 1))) start--;
+    return JS_REGEX_KEYWORDS.has(body.slice(start, prevNonSpaceIdx + 1));
+  }
+  return slashIdx === 0;
+}
+
+function skipJsRegexLiteral(body: string, startSlash: number): number {
+  let inClass = false;
+  for (let i = startSlash + 1; i < body.length; i++) {
+    const c = body.charCodeAt(i);
+    if (c === 92) { i++; continue; } // escaped char
+    if (c === 91) { inClass = true; continue; } // [
+    if (c === 93) { inClass = false; continue; } // ]
+    if (c === 47 && !inClass) return i; // closing /
+  }
+  return startSlash; // unclosed: not a regex literal
+}
+
+/**
+ * Advance block-comment, multi-line string (JS templates, Go/Rust/C++ raw strings, Java text blocks),
+ * and brace/type-scope state across one source line in O(line) time.
+ */
+function scanCStyleLine(
+  body: string,
+  trimmed: string,
+  state: CStyleState,
+  lang: LangFamily,
+): { startedInBlock: boolean; hasCode: boolean; braceBefore: number; inTypeScope: boolean } {
+  const startedInBlock = state.commentDepth > 0 || state.multilineClose !== null || state.inMacroContinuation;
+  const braceBefore = state.braceDepth;
+  const inTypeScope =
+    state.typeScopeDepths.length > 0 && state.typeScopeDepths[state.typeScopeDepths.length - 1] === braceBefore;
+  const nestedComments = lang === "rust";
+  const skipSingleQuotes = lang !== "rust";
+  let hasCode = false;
+  let prevNonSpace = 0;
+  let prevNonSpaceIdx = -1;
+  const len = body.length;
+
+  // C/C++ backslash-continued preprocessor directives (`#define ... \`) are skipped on continuation lines so
+  // multi-line macro bodies neither emit fake declarations nor drift brace depth.
+  if (lang === "c") {
+    const continues = body.trimEnd().endsWith("\\");
+    if (state.inMacroContinuation) {
+      state.inMacroContinuation = continues;
+      return { startedInBlock: true, hasCode: false, braceBefore, inTypeScope };
+    }
+    if (!startedInBlock && trimmed.startsWith("#")) {
+      state.inMacroContinuation = continues;
+      return { startedInBlock: false, hasCode: true, braceBefore, inTypeScope };
+    }
+  }
+
+  if (lang === "c" && !startedInBlock && C_TYPE_SCOPE_RE.test(trimmed) && !trimmed.endsWith(";")) {
+    state.pendingTypeScope = true;
+  }
+
+  for (let i = 0; i < len; i++) {
+    const c = body.charCodeAt(i);
+    const n = i + 1 < len ? body.charCodeAt(i + 1) : 0;
+
+    if (state.commentDepth > 0) {
+      if (nestedComments && c === 47 && n === 42) { // /*
+        state.commentDepth++;
+        i++;
+      } else if (c === 42 && n === 47) { // */
+        state.commentDepth--;
+        i++;
+      }
+      continue;
+    }
+
+    if (state.multilineClose !== null) {
+      if (state.multilineEscape && c === 92) { // backslash escape
+        i++;
+        continue;
+      }
+      if (state.multilineDoubleQuoteEscape && c === 34 && n === 34) { // C# verbatim "" escape
+        i++;
+        continue;
+      }
+      if (lang === "js" && state.multilineClose === "`" && c === 36 && n === 123) { // ${
+        state.templateBraces.push(state.braceDepth);
+        state.braceDepth++;
+        state.multilineClose = null;
+        state.multilineEscape = false;
+        state.multilineDoubleQuoteEscape = false;
+        prevNonSpace = 123;
+        prevNonSpaceIdx = i + 1;
+        i++;
+        continue;
+      }
+      if (body.startsWith(state.multilineClose, i)) {
+        i += state.multilineClose.length - 1;
+        state.multilineClose = null;
+        state.multilineEscape = false;
+        state.multilineDoubleQuoteEscape = false;
+        prevNonSpace = 34;
+        prevNonSpaceIdx = i;
+      }
+      continue;
+    }
+
+    if (c === 47 && n === 47) break; // // line comment
+    if (c === 47 && n === 42) { // /* block comment
+      state.commentDepth++;
+      i++;
+      continue;
+    }
+
+    if (c > 32) hasCode = true;
+
+    // JS/TS regex literals (`/pattern/`) so embedded backticks, quotes, or `/*` never corrupt state.
+    if (lang === "js" && c === 47 && canStartJsRegex(body, i, prevNonSpace, prevNonSpaceIdx)) {
+      const end = skipJsRegexLiteral(body, i);
+      if (end > i) {
+        i = end;
+        prevNonSpace = 47;
+        prevNonSpaceIdx = i;
+        continue;
+      }
+    }
+
+    // JS/TS template literals (`...`) with `${...}` nesting and Go raw strings (`...`).
+    if (c === 96 && (lang === "js" || lang === "go")) {
+      state.multilineClose = "`";
+      state.multilineEscape = lang === "js";
+      continue;
+    }
+
+    // Java/Kotlin/Swift/C# triple-quoted multi-line strings ("""...""").
+    if (lang === "java" && c === 34 && body.startsWith('"""', i)) {
+      state.multilineClose = '"""';
+      state.multilineEscape = true;
+      state.multilineDoubleQuoteEscape = false;
+      i += 2;
+      continue;
+    }
+
+    // C# verbatim strings (@"..." / $@"..." / @$"...") where `""` escapes a literal quote.
+    if (lang === "java" && c === 64 && n === 34) {
+      state.multilineClose = '"';
+      state.multilineEscape = false;
+      state.multilineDoubleQuoteEscape = true;
+      i++;
+      continue;
+    }
+
+    // Rust raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#.
+    if (lang === "rust" && c === 114) {
+      const prev = i > 0 ? body.charCodeAt(i - 1) : 0;
+      const prev2 = i > 1 ? body.charCodeAt(i - 2) : 0;
+      const validPrefix = !isIdentChar(prev) || ((prev === 98 || prev === 99) && !isIdentChar(prev2));
+      if (validPrefix) {
+        let hashes = 0;
+        while (i + 1 + hashes < len && body.charCodeAt(i + 1 + hashes) === 35) hashes++;
+        if (i + 1 + hashes < len && body.charCodeAt(i + 1 + hashes) === 34) {
+          state.multilineClose = '"' + "#".repeat(hashes);
+          state.multilineEscape = false;
+          i += 1 + hashes;
+          continue;
+        }
+      }
+    }
+
+    // C++ raw strings: R"delim(...)delim" (with optional u8/u/U/L prefix).
+    if (lang === "c" && c === 82 && n === 34) {
+      const prev = i > 0 ? body.charCodeAt(i - 1) : 0;
+      const prev2 = i > 1 ? body.charCodeAt(i - 2) : 0;
+      const prev3 = i > 2 ? body.charCodeAt(i - 3) : 0;
+      const validPrefix =
+        !isIdentChar(prev) ||
+        ((prev === 76 || prev === 85 || prev === 117) && !isIdentChar(prev2)) ||
+        (prev === 56 && prev2 === 117 && !isIdentChar(prev3));
+      if (validPrefix) {
+        let lp = -1;
+        const maxDelim = Math.min(len, i + 19);
+        for (let k = i + 2; k < maxDelim; k++) {
+          const dc = body.charCodeAt(k);
+          if (dc === 40) { lp = k; break; } // (
+          if (dc <= 32 || dc === 41 || dc === 92) break;
+        }
+        if (lp !== -1) {
+          state.multilineClose = `)${body.slice(i + 2, lp)}"`;
+          state.multilineEscape = false;
+          i = lp;
+          continue;
+        }
+      }
+    }
+
+    // Skip single-line string literals so /*, //, {, } inside strings do not corrupt syntax tracking.
+    if (c === 34 || c === 96 || (skipSingleQuotes && c === 39)) { // ", `, '
+      const quote = c;
+      i++;
+      while (i < len) {
+        const sc = body.charCodeAt(i);
+        if (sc === 92) { i += 2; continue; } // backslash escape
+        if (sc === quote) break;
+        i++;
+      }
+      prevNonSpace = quote;
+      prevNonSpaceIdx = Math.min(i, len - 1);
+      continue;
+    }
+
+    if (c === 123) { // {
+      state.braceDepth++;
+      if (state.pendingTypeScope) {
+        state.typeScopeDepths.push(state.braceDepth);
+        state.pendingTypeScope = false;
+      }
+    } else if (c === 125) { // }
+      if (state.braceDepth > 0) state.braceDepth--;
+      while (state.typeScopeDepths.length > 0 && state.typeScopeDepths[state.typeScopeDepths.length - 1] > state.braceDepth) {
+        state.typeScopeDepths.pop();
+      }
+      if (lang === "js" && state.templateBraces.length > 0 && state.templateBraces[state.templateBraces.length - 1] === state.braceDepth) {
+        state.templateBraces.pop();
+        state.multilineClose = "`";
+        state.multilineEscape = true;
+      }
+    } else if (c === 59 && state.pendingTypeScope) { // ; cancels pending type scope
+      state.pendingTypeScope = false;
+    }
+
+    if (c > 32) {
+      prevNonSpace = c;
+      prevNonSpaceIdx = i;
+    }
+  }
+
+  return { startedInBlock, hasCode, braceBefore, inTypeScope };
+}
+
+/** Track Python triple-quoted strings (""" / ''') so docstring examples never produce false outline hits. */
+function scanPythonLine(body: string, triple: '"""' | "'''" | null): { startedInTriple: boolean; nextTriple: '"""' | "'''" | null } {
+  const startedInTriple = triple !== null;
+  let cur = triple;
+  const len = body.length;
+  for (let i = 0; i < len; i++) {
+    const c = body[i];
+    if (cur !== null) {
+      if (c === "\\") { i++; continue; }
+      if (body.startsWith(cur, i)) {
+        cur = null;
+        i += 2;
+      }
+      continue;
+    }
+    if (c === "#") break;
+    if (body.startsWith('"""', i)) { cur = '"""'; i += 2; continue; }
+    if (body.startsWith("'''", i)) { cur = "'''"; i += 2; continue; }
+    if (c === '"' || c === "'") {
+      const q = c;
+      i++;
+      while (i < len) {
+        if (body[i] === "\\") { i += 2; continue; }
+        if (body[i] === q) break;
+        i++;
+      }
+    }
+  }
+  return { startedInTriple, nextTriple: cur };
+}
+
+const MAX_LOOKAHEAD = 8;
+
+/**
+ * Bounded O(1) lookahead from the first `(` on `spans[lineIdx]` until its matching `)`.
+ * Returns the trimmed tail after `)` (plus the first non-empty token of the next line for Allman `{`).
+ * Returns null if no balanced `)` is reached within MAX_LOOKAHEAD lines.
+ */
+function tailAfterBalancedParen(clean: string, spans: readonly LineSpan[], lineIdx: number): string | null {
+  const first = clean.slice(spans[lineIdx].start, spans[lineIdx].bodyEnd);
+  const openPos = first.indexOf("(");
+  if (openPos === -1) return null;
+
+  let depth = 0;
+  const maxLine = Math.min(spans.length - 1, lineIdx + MAX_LOOKAHEAD);
+  for (let li = lineIdx; li <= maxLine; li++) {
+    const line = li === lineIdx ? first : clean.slice(spans[li].start, spans[li].bodyEnd);
+    const startCol = li === lineIdx ? openPos : 0;
+    for (let j = startCol; j < line.length; j++) {
+      const c = line.charCodeAt(j);
+      const n = j + 1 < line.length ? line.charCodeAt(j + 1) : 0;
+      if (c === 47 && n === 47) break; // //
+      if (c === 34 || c === 39 || c === 96) {
+        const q = c;
+        j++;
+        while (j < line.length) {
+          if (line.charCodeAt(j) === 92) { j += 2; continue; }
+          if (line.charCodeAt(j) === q) break;
+          j++;
+        }
+        continue;
+      }
+      if (c === 40) depth++; // (
+      else if (c === 41) { // )
+        depth--;
+        if (depth === 0) {
+          let tail = line.slice(j + 1).replace(/\/\/.*$/, "").trim();
+          // Support Allman-style opening brace or trailing `=>` / `throws ... {` on the next line.
+          if (li + 1 < spans.length && (!tail || /^(?:const|noexcept|override|final|throws\b|where\b|:\s*\S|->\s*\S)/.test(tail)) && !tail.includes("{") && !tail.includes(";") && !tail.includes("=>")) {
+            const next = clean.slice(spans[li + 1].start, spans[li + 1].bodyEnd).replace(/\/\/.*$/, "").trim();
+            if (next) tail = tail ? `${tail} ${next}` : next;
+          }
+          return tail;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+// Conservative, linear-time (ReDoS-free) declaration matchers per language family.
+const CONTROL_KW_RE = /^(?:if|for|while|switch|else|return|case|goto|do|sizeof|catch|throw|delete|new|typeof|await|yield|assert|elif|except|try|finally|with|match)\b/;
+
+const C_SINGLE_DECL_RE = /^(?:#\s*define\s+[A-Za-z_]\w*|typedef\s+|(?:static|inline|extern|const|volatile|unsigned|signed|struct|enum|union|class|namespace)\b[^;]{1,120}(?:\([^;]*\)\s*(?:\{|const\b|$)|\{)|template\s*<[^>]{1,120}>|[A-Za-z_]\w*(?:\s*\*+)?\s+[A-Za-z_~]\w*(?:::[A-Za-z_~]\w*)?\s*\([^;]*\)\s*(?:\{|$))/;
+const C_QUALIFIED_SIG_START_RE = /^(?:(?:static|inline|extern|virtual|explicit|constexpr|consteval|friend|const|volatile|unsigned|signed|struct|enum|union)\s+)*[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:<[^>\n]{1,60}>)?(?:\s*[*&]+)?\s+[A-Za-z_~]\w*(?:::[A-Za-z_~]\w*)?\s*\(/;
+const C_CTOR_DTOR_START_RE = /^(?:(?:virtual|explicit|inline|constexpr)\s+)*~?[A-Za-z_]\w*(?:::[A-Za-z_~]\w*)?\s*\(/;
+const C_RETURN_TYPE_ONLY_RE = /^(?:(?:static|inline|extern|virtual|constexpr|const|volatile|unsigned|signed|struct|enum|union)\s+)*[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:\s*[*&]+)?$/;
+const C_INDENTED_TYPE_RE = /^(?:  |\t)(?:virtual\s+|static\s+|inline\s+|explicit\s+|const\s+)*(?:class|struct|enum|namespace)\b/;
+
+const JS_DECL_RE = /^ {0,4}(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\b|class\b|interface\b|type\s+[A-Za-z_$]\w*(?:<[^>\n]{1,60}>)?\s*=|enum\b|namespace\b|const\s+\w+\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*=>|const\s+\w+\s*=\s*(?:async\s+)?function\b)/;
+const JS_ARROW_START_RE = /^ {0,4}(?:export\s+)?const\s+[A-Za-z_$]\w*(?:\s*:\s*[^=\n]{1,80})?\s*=\s*(?:async\s+)?(?:<[^>\n]{1,60}>)?\s*\(/;
+const JS_METHOD_START_RE = /^(?: {2,8}|\t{1,3})(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*\*?[A-Za-z_#$]\w*(?:<[^>\n]{1,60}>)?\s*\(/;
+const VUE_BLOCK_RE = /^<(?:template|script|style)(?:\s|>)/i;
+
+const PY_DECL_RE = /^\s*(?:async\s+def|def|class)\s+[A-Za-z_]\w*/;
+const JAVA_TYPE_RE = /^\s*(?:(?:public|private|protected|internal|static|final|abstract|synchronized|override|open|sealed|data|value|inline|virtual|async|partial|readonly|extern|unsafe|fileprivate|mutating|nonmutating)\s+)*(?:class|interface|enum|record|struct|object|trait|protocol|extension|actor|namespace|delegate|fun|func|function|def)\b/;
+const JAVA_METHOD_START_RE = /^\s*(?:(?:public|private|protected|internal|static|final|abstract|synchronized|override|open|sealed|suspend|inline|virtual|async|native|default|fileprivate)\s+)+[^(;={]{1,100}\s+[A-Za-z_]\w*(?:<[^>\n]{1,60}>)?\s*\(/;
+
+const GO_DECL_RE = /^(?:func\s+|type\s+[A-Za-z_]\w*\b|package\s+)/;
+const RUST_DECL_RE = /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?(?:fn|struct|enum|trait|impl|mod|type|macro_rules!|static)\b/;
+const MD_DECL_RE = /^#{1,6}\s+\S/;
+const SHELL_DECL_RE = /^(?:function\s+[A-Za-z_]\w*|[A-Za-z_]\w*\s*\(\s*\)\s*\{?|[A-Za-z0-9_./-]+:(?!=))/;
+const CMAKE_DECL_RE = /^(?:project|add_executable|add_library|function|macro|set_target_properties)\s*\(/i;
+const RUBY_DECL_RE = /^\s*(?:module|class|def)\s+[A-Za-z_]\w*/;
+const LUA_DECL_RE = /^\s*(?:local\s+)?function\s+[A-Za-z_][\w.:]*/;
+const ELIXIR_DECL_RE = /^\s*(?:defmodule|defprotocol|defimpl|defmacro|defmacrop|defstruct|defp|def)\s+[A-Za-z_]\w*/;
+const SQL_DECL_RE = /^\s*create\s+(?:or\s+replace\s+)?(?:temp(?:orary)?\s+)?(?:unique\s+)?(?:materialized\s+)?(?:table|view|index|function|procedure|trigger|type|schema)\b/i;
+const SCHEMA_DECL_RE = /^\s*(?:message|service|rpc|enum|oneof|type|interface|input|union|scalar|query|mutation|subscription|extend\s+type)\s+[A-Za-z_]\w*/;
+const CSS_DECL_RE = /^(?:@(?:media|keyframes|mixin|layer|supports|font-face)\b|[.#A-Za-z_*:\[][^{;]{0,100}\{\s*$)/;
+const CONFIG_DECL_RE = /^(?:\[[^\]\n]{1,120}\]|"[^"\n]{1,100}"\s*:|  "[^"\n]{1,100}"\s*:|[^\s":#;][^:\n]{0,80}\s*:(?:\s|$))/;
+
+function matchCLine(
+  clean: string,
+  spans: readonly LineSpan[],
+  idx: number,
+  body: string,
+  trimmed: string,
+  braceBefore: number,
+  inTypeScope: boolean,
+  isHeader: boolean,
+): boolean {
+  if (CONTROL_KW_RE.test(trimmed)) return false;
+  const indented = body.charCodeAt(0) === 32 || body.charCodeAt(0) === 9;
+
+  if (!indented) {
+    if (C_SINGLE_DECL_RE.test(trimmed)) return true;
+    // Multi-line function signature or header prototype: `static int foo(\n  int a\n) {`
+    if (C_QUALIFIED_SIG_START_RE.test(trimmed)) {
+      const tail = tailAfterBalancedParen(clean, spans, idx);
+      if (tail !== null && (tail.includes("{") || (isHeader && tail.startsWith(";")))) return true;
+    }
+    // Two-line return type + function name: previous non-empty line is a return type, current starts `name(`.
+    if (idx > 0 && C_CTOR_DTOR_START_RE.test(trimmed)) {
+      const prev = clean.slice(spans[idx - 1].start, spans[idx - 1].bodyEnd).replace(/\/\/.*$/, "").trim();
+      if (prev && !CONTROL_KW_RE.test(prev) && C_RETURN_TYPE_ONLY_RE.test(prev)) {
+        const tail = tailAfterBalancedParen(clean, spans, idx);
+        if (tail !== null && (tail.includes("{") || (isHeader && tail.startsWith(";")))) return true;
+      }
+    }
+    return false;
+  }
+
+  // Indented C++ declarations inside class/struct/namespace bodies (not deep inside function bodies).
+  if (C_INDENTED_TYPE_RE.test(body)) return true;
+  if (braceBefore >= 1 && braceBefore <= 2 && (C_QUALIFIED_SIG_START_RE.test(trimmed) || C_CTOR_DTOR_START_RE.test(trimmed))) {
+    // Reject obvious function calls like `foo(a, b);` in .c/.cpp; allow C++ constructors/methods inside type scopes
+    // or qualified methods/header declarations.
+    const tail = tailAfterBalancedParen(clean, spans, idx);
+    if (tail === null || /^(?:&&|\|\||\?|,|\.)/.test(tail)) return false;
+    if (inTypeScope && (tail.includes("{") || /^(?:const|override|final|noexcept|:\s*\S|= 0|= default|= delete)/.test(tail))) {
+      return true;
+    }
+    if (tail.includes("{") && !/^[A-Za-z_]\w*\s*\([^)]*\)\s*\{/.test(trimmed)) return true;
+    if (/^(?:virtual|static|inline|explicit|constexpr|friend)\b/.test(trimmed) && (tail.includes("{") || tail.startsWith(";") || /^(?:const|override|final|noexcept|= 0|= default|= delete)/.test(tail))) {
+      return true;
+    }
+    if (C_QUALIFIED_SIG_START_RE.test(trimmed) && (tail.includes("{") || (isHeader && (tail.startsWith(";") || /^(?:const|override|final|noexcept)/.test(tail))))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isJsMethodTail(tail: string, isHeader: boolean): boolean {
+  if (tail.startsWith("{")) return true;
+  if (isHeader && tail.startsWith(";")) return true;
+  // TypeScript return type annotation before `{` (or `;` in `.d.ts`), excluding binary/logical calls like `&& fn({ ... })`.
+  if (tail.startsWith(":")) return tail.includes("{") || (isHeader && tail.includes(";"));
+  return false;
+}
+
+function matchJsLine(
+  clean: string,
+  spans: readonly LineSpan[],
+  idx: number,
+  body: string,
+  trimmed: string,
+  braceBefore: number,
+  isMarkupScript: boolean,
+  isHeader: boolean,
+): boolean {
+  if (isMarkupScript && VUE_BLOCK_RE.test(trimmed)) return true;
+  if (CONTROL_KW_RE.test(trimmed)) return false;
+  if (JS_DECL_RE.test(body)) return true;
+  // Multi-line arrow function: `export const fn = async (\n  a: number\n) =>`
+  if (JS_ARROW_START_RE.test(body)) {
+    const tail = tailAfterBalancedParen(clean, spans, idx);
+    if (tail !== null && tail.includes("=>")) return true;
+  }
+  // Single- or multi-line class/object method: `  async execute(\n  ...\n): Promise<R> {`
+  if (braceBefore >= 1 && JS_METHOD_START_RE.test(body)) {
+    const tail = tailAfterBalancedParen(clean, spans, idx);
+    if (tail !== null && isJsMethodTail(tail, isHeader)) return true;
+  }
+  return false;
+}
+
+function matchJavaLine(
+  clean: string,
+  spans: readonly LineSpan[],
+  idx: number,
+  body: string,
+  trimmed: string,
+): boolean {
+  if (CONTROL_KW_RE.test(trimmed)) return false;
+  if (JAVA_TYPE_RE.test(body)) return true;
+  if (JAVA_METHOD_START_RE.test(body)) {
+    const tail = tailAfterBalancedParen(clean, spans, idx);
+    if (tail !== null && (tail.includes("{") || tail.startsWith(";") || /^(?:throws|where)\b/.test(tail))) return true;
+  }
+  return false;
+}
+
+const MAX_OUTLINE_ITEMS = 250;
+const MAX_OUTLINE_LINE_LEN = 140;
+
+/**
+ * Produce a compact, deterministic structural outline with `<line>:<2-hex>|` Hashline anchors.
+ * Tracks multi-line comments, Python docstrings, Markdown fences, and multi-line signatures in O(N) time.
+ * Falls back cleanly to a compact head sample if no declarations are detected.
+ */
+export function buildFileOutline(text: string, filePath: string): { text: string; totalLines: number; symbols: number } {
+  const clean = stripLeadingBom(text);
+  const spans = indexLines(clean);
+  const totalLines = spans.length;
+  if (totalLines === 0) {
+    return { text: "[outline: 0 lines (empty file)]", totalLines: 0, symbols: 0 };
+  }
+
+  const { family: lang, isHeader, isMarkupScript } = detectLang(filePath);
+  const usesCStyleComments = C_STYLE_COMMENT_LANGS.has(lang);
+  const cState: CStyleState = {
+    commentDepth: 0,
+    braceDepth: 0,
+    multilineClose: null,
+    multilineEscape: false,
+    multilineDoubleQuoteEscape: false,
+    inMacroContinuation: false,
+    templateBraces: [],
+    typeScopeDepths: [],
+    pendingTypeScope: false,
+  };
+  let pyTriple: '"""' | "'''" | null = null;
+  let mdFenceChar = "";
+  let mdFenceLen = 0;
+
+  const hits: string[] = [];
+  let totalMatched = 0;
+
+  for (let i = 0; i < totalLines; i++) {
+    const sp = spans[i];
+    const body = clean.slice(sp.start, sp.bodyEnd);
+    const trimmed = body.trimStart();
+
+    // Language-specific block-state updates run on every line (even long lines) so state never drifts.
+    if (lang === "md") {
+      const fence = /^(`{3,}|~{3,})/.exec(trimmed);
+      if (fence) {
+        const ch = fence[1][0];
+        const len = fence[1].length;
+        if (!mdFenceChar) {
+          mdFenceChar = ch;
+          mdFenceLen = len;
+          continue;
+        }
+        if (ch === mdFenceChar && len >= mdFenceLen && trimmed.slice(len).trim() === "") {
+          mdFenceChar = "";
+          mdFenceLen = 0;
+          continue;
+        }
+      }
+      if (mdFenceChar) continue;
+    }
+
+    let braceBefore = 0;
+    let inTypeScope = false;
+    if (usesCStyleComments) {
+      const scan = scanCStyleLine(body, trimmed, cState, lang);
+      braceBefore = scan.braceBefore;
+      inTypeScope = scan.inTypeScope;
+      if (scan.startedInBlock || !scan.hasCode) continue;
+    }
+
+    if (lang === "py") {
+      const scan = scanPythonLine(body, pyTriple);
+      pyTriple = scan.nextTriple;
+      if (scan.startedInTriple) continue;
+    }
+
+    if (!trimmed || body.length > 400) continue;
+
+    let matched = false;
+    switch (lang) {
+      case "c":
+        matched = matchCLine(clean, spans, i, body, trimmed, braceBefore, inTypeScope, isHeader);
+        break;
+      case "js":
+        matched = matchJsLine(clean, spans, i, body, trimmed, braceBefore, isMarkupScript, isHeader);
+        break;
+      case "py":
+        matched = PY_DECL_RE.test(body);
+        break;
+      case "java":
+        matched = matchJavaLine(clean, spans, i, body, trimmed);
+        break;
+      case "go":
+        matched = GO_DECL_RE.test(body);
+        break;
+      case "rust":
+        matched = RUST_DECL_RE.test(body);
+        break;
+      case "md":
+        matched = MD_DECL_RE.test(body);
+        break;
+      case "shell":
+        matched = !trimmed.startsWith("#") && SHELL_DECL_RE.test(body);
+        break;
+      case "cmake":
+        matched = !trimmed.startsWith("#") && CMAKE_DECL_RE.test(trimmed);
+        break;
+      case "ruby":
+        matched = !trimmed.startsWith("#") && RUBY_DECL_RE.test(body);
+        break;
+      case "lua":
+        matched = !trimmed.startsWith("--") && LUA_DECL_RE.test(body);
+        break;
+      case "elixir":
+        matched = !trimmed.startsWith("#") && ELIXIR_DECL_RE.test(body);
+        break;
+      case "sql":
+        matched = !trimmed.startsWith("--") && SQL_DECL_RE.test(body);
+        break;
+      case "schema":
+        matched = !trimmed.startsWith("#") && SCHEMA_DECL_RE.test(body);
+        break;
+      case "css":
+        matched = braceBefore === 0 && CSS_DECL_RE.test(body);
+        break;
+      case "config":
+        matched = !trimmed.startsWith("#") && !trimmed.startsWith(";") && !trimmed.startsWith("//") && CONFIG_DECL_RE.test(body);
+        break;
+      default:
+        matched = MD_DECL_RE.test(body) || /^(?:export\s+)?(?:async\s+)?(?:function|class|def|func|fn|struct|interface|type)\s+\w+/.test(trimmed);
+        break;
+    }
+
+    if (matched) {
+      totalMatched++;
+      if (hits.length < MAX_OUTLINE_ITEMS) {
+        const display = body.length > MAX_OUTLINE_LINE_LEN ? body.slice(0, MAX_OUTLINE_LINE_LEN - 1) + "…" : body;
+        hits.push(`${sp.line}:${lineHash(body)}|${display}`);
+      }
+    }
+  }
+
+  if (hits.length === 0) {
+    // Fallback for plain data/prose files: emit first 10 lines with anchors so caller still gets orientation cheaply.
+    const headCount = Math.min(10, totalLines);
+    for (let i = 0; i < headCount; i++) {
+      const sp = spans[i];
+      const body = clean.slice(sp.start, sp.bodyEnd);
+      const display = body.length > MAX_OUTLINE_LINE_LEN ? body.slice(0, MAX_OUTLINE_LINE_LEN - 1) + "…" : body;
+      hits.push(`${sp.line}:${lineHash(body)}|${display}`);
+    }
+    const footer = totalLines > headCount ? `\n[outline: no symbols in ${totalLines} lines; showing L1..${headCount}. Use ranges or offset/limit.]` : "";
+    return { text: hits.join("\n") + footer, totalLines, symbols: 0 };
+  }
+
+  const extra = totalMatched > hits.length ? `\n... (${totalMatched - hits.length} more symbols omitted)` : "";
+  const header = `[outline: ${totalLines} lines, ${totalMatched} symbols; use read(ranges) or edit(hashlines)]`;
+  return { text: `${header}\n${hits.join("\n")}${extra}`, totalLines, symbols: totalMatched };
+}

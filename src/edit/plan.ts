@@ -11,24 +11,48 @@ export interface PlannedText {
   readonly changed: boolean;
 }
 
-const bareCR = /\r(?!\n)/;
+export const hasBareCR = (text: string): boolean => {
+  for (let p = text.indexOf("\r"); p !== -1; p = text.indexOf("\r", p + 1)) {
+    if (text.charCodeAt(p + 1) !== 10) return true;
+  }
+  return false;
+};
 const toLF = (text: string) => text.replace(/\r\n/g, "\n");
 
-export function planEdits(before: string, edits: readonly EditReplacement[]): PlannedText {
+export function assertUniformSource(before: string): "CRLF" | "LF" | "NONE" {
   const kind = detectLineEndingKindFromText(before);
-  if (kind === "MIXED" || bareCR.test(before)) {
+  if (kind === "MIXED" || (kind !== "LF" && hasBareCR(before)) || (kind === "LF" && before.includes("\r"))) {
     throw new EditError("UNSUPPORTED_FILE", "Mixed line endings or bare CR cannot be edited losslessly (混合换行).");
   }
+  return kind;
+}
+
+export function assertValidText(value: unknown, label: string, requireNonEmpty = false): asserts value is string {
+  if (typeof value !== "string" || (requireNonEmpty && !value) || !isWellFormed(value) || hasBareCR(value)) {
+    throw new EditError("INVALID_INPUT", `${label} must be a ${requireNonEmpty ? "nonempty " : ""}well-formed string without bare CR.`);
+  }
+}
+
+export function assertNoMixedResult(after: string, sourceKind: "CRLF" | "LF" | "NONE", label = "Replacement"): void {
+  if (sourceKind === "NONE" && detectLineEndingKindFromText(after) === "MIXED") {
+    throw new EditError("INVALID_INPUT", `${label} would introduce mixed line endings.`);
+  }
+}
+
+export function normalizeReplacementEol(text: string, sourceKind: "CRLF" | "LF" | "NONE"): string {
+  const lf = toLF(text);
+  return sourceKind === "CRLF" ? lf.replace(/\n/g, "\r\n") : sourceKind === "LF" ? lf : text;
+}
+
+export function planEdits(before: string, edits: readonly EditReplacement[]): PlannedText {
+  const kind = assertUniformSource(before);
   if (!Array.isArray(edits) || edits.length === 0) {
     throw new EditError("INVALID_INPUT", "edits must contain at least one replacement.");
   }
 
   const ranges = edits.map((edit, index): EditRange => {
-    if (typeof edit?.oldText !== "string" || !edit.oldText || typeof edit?.newText !== "string"
-      || !isWellFormed(edit.oldText) || !isWellFormed(edit.newText)
-      || bareCR.test(edit.oldText) || bareCR.test(edit.newText)) {
-      throw new EditError("INVALID_INPUT", `edits[${index}] requires nonempty well-formed oldText and well-formed newText without bare CR.`);
-    }
+    assertValidText(edit?.oldText, `edits[${index}].oldText`, true);
+    assertValidText(edit?.newText, `edits[${index}].newText`);
     // Uniform line endings allow reversible request normalization without rewriting source text.
     const oldLF = toLF(edit.oldText);
     const target = kind === "CRLF" ? oldLF.replace(/\n/g, "\r\n") : oldLF;
@@ -63,8 +87,21 @@ export function planEdits(before: string, edits: readonly EditReplacement[]): Pl
   }
   parts.push(before.slice(pos));
   const after = parts.join("");
-  if (kind === "NONE" && detectLineEndingKindFromText(after) === "MIXED") {
-    throw new EditError("INVALID_INPUT", "Replacement would introduce mixed line endings.");
-  }
+  assertNoMixedResult(after, kind);
   return { before, after, ranges, changed: after !== before };
+}
+
+/** Plan a Whole-File replacement while preserving uniform CRLF/LF line endings and no-op detection. */
+export function planWholeFile(before: string, content: string): PlannedText {
+  const kind = assertUniformSource(before);
+  assertValidText(content, "wholeFile");
+  const after = normalizeReplacementEol(content, kind);
+  assertNoMixedResult(after, kind);
+  const changed = after !== before;
+  return {
+    before,
+    after,
+    ranges: changed ? [{ index: 0, start: 0, end: before.length, text: after }] : [],
+    changed,
+  };
 }

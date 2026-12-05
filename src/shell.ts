@@ -1,5 +1,5 @@
 // Shell output transcoding wrapper for bash and powershell tools (registered only when transcodeBash is enabled).
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import * as path from "node:path";
 import type { ShellTranscodeRule } from "./config";
 import { createOutputTranscoder, type TranscodeStats } from "./encoding/stream-transcode";
@@ -43,6 +43,33 @@ const CODEPAGE_TO_ICONV: Record<number, string | null> = {
 };
 
 let osEncodingCache: string | null | undefined;
+let osEncodingPromise: Promise<string | null> | null = null;
+
+function parseChcpOutput(out: string): string | null {
+  const m = /(\d{3,5})/.exec(out);
+  const cp = m ? Number(m[1]) : NaN;
+  const rawEnc = Number.isFinite(cp) ? (CODEPAGE_TO_ICONV[cp] ?? null) : null;
+  return rawEnc && isSupportedEncoding(rawEnc) ? normalizeEncoding(rawEnc) : null;
+}
+
+function posixLocaleEncoding(): string | null {
+  const loc = process.env.LC_ALL || process.env.LC_CTYPE || process.env.LANG || "";
+  const charset = (loc.split(".")[1] || "").split("@")[0].toUpperCase();
+  if (!charset || charset === "UTF-8" || charset === "UTF8") return null;
+  let resolved: string | null = null;
+  if (charset === "GBK" || charset === "GB2312" || charset === "GB18030") resolved = "GB18030";
+  else if (charset === "BIG5") resolved = "Big5";
+  else if (charset === "EUC-KR") resolved = "CP949";
+  else if (charset === "SHIFTJIS" || charset === "SJIS") resolved = "CP932";
+  else {
+    try {
+      resolved = normalizeEncoding(charset);
+    } catch {
+      resolved = null;
+    }
+  }
+  return resolved && isSupportedEncoding(resolved) ? resolved : null;
+}
 
 /** Detect the OS console codepage (chcp on Windows; LC_ALL/LC_CTYPE/LANG on POSIX). */
 export function osConsoleEncoding(): string | null {
@@ -50,39 +77,38 @@ export function osConsoleEncoding(): string | null {
   if (process.platform === "win32") {
     try {
       const out = execFileSync("chcp.com", [], { encoding: "latin1", timeout: 5000, windowsHide: true });
-      const m = /(\d{3,5})/.exec(out);
-      const cp = m ? Number(m[1]) : NaN;
-      const rawEnc = Number.isFinite(cp) ? (CODEPAGE_TO_ICONV[cp] ?? null) : null;
-      osEncodingCache = rawEnc && isSupportedEncoding(rawEnc) ? normalizeEncoding(rawEnc) : null;
+      osEncodingCache = parseChcpOutput(out);
     } catch {
       osEncodingCache = null;
     }
   } else {
-    const loc = process.env.LC_ALL || process.env.LC_CTYPE || process.env.LANG || "";
-    const charset = (loc.split(".")[1] || "").split("@")[0].toUpperCase();
-    if (!charset || charset === "UTF-8" || charset === "UTF8") {
-      osEncodingCache = null;
-    } else {
-      let resolved: string | null = null;
-      if (charset === "GBK" || charset === "GB2312" || charset === "GB18030") resolved = "GB18030";
-      else if (charset === "BIG5") resolved = "Big5";
-      else if (charset === "EUC-KR") resolved = "CP949";
-      else if (charset === "SHIFTJIS" || charset === "SJIS") resolved = "CP932";
-      else {
-        try {
-          resolved = normalizeEncoding(charset);
-        } catch {
-          resolved = null;
-        }
-      }
-      osEncodingCache = resolved && isSupportedEncoding(resolved) ? resolved : null;
-    }
+    osEncodingCache = posixLocaleEncoding();
   }
   return osEncodingCache;
 }
 
+/** Non-blocking counterpart to osConsoleEncoding used on the async shell execution path. */
+export async function osConsoleEncodingAsync(): Promise<string | null> {
+  if (osEncodingCache !== undefined) return osEncodingCache;
+  if (process.platform !== "win32") {
+    osEncodingCache = posixLocaleEncoding();
+    return osEncodingCache;
+  }
+  if (!osEncodingPromise) {
+    osEncodingPromise = new Promise<string | null>((resolve) => {
+      execFile("chcp.com", [], { encoding: "latin1", timeout: 5000, windowsHide: true }, (err, stdout) => {
+        osEncodingCache = err ? null : parseChcpOutput(stdout);
+        osEncodingPromise = null;
+        resolve(osEncodingCache);
+      });
+    });
+  }
+  return osEncodingPromise;
+}
+
 export function _resetOsEncodingCache(): void {
   osEncodingCache = undefined;
+  osEncodingPromise = null;
 }
 
 const DUMP_CMDS = new Set(["type", "cat", "more", "less", "head", "tail", "get-content"]);
@@ -127,7 +153,7 @@ export function makeTranscodingShellOperations(base: ShellOperationsLike, rule: 
     exec: async (command, cwd, options) => {
       const explicit = typeof rule.mode === "string" && rule.mode !== "auto" ? rule.mode : null;
       const preferred = (rule.fileDump ? await fileDumpEncodingForCommand(command, cwd) : null) ?? explicit;
-      const fallback = rule.sourceEncoding ?? osConsoleEncoding();
+      const fallback = rule.sourceEncoding ?? (await osConsoleEncodingAsync());
       const t = createOutputTranscoder({
         candidates: rule.autoCandidates,
         priorityEncoding: rule.sourceEncoding,

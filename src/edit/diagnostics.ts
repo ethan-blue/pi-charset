@@ -1,5 +1,5 @@
 export type EditErrorCode =
-  | "INVALID_INPUT" | "NOT_FOUND" | "AMBIGUOUS_MATCH" | "OVERLAPPING_EDITS"
+  | "INVALID_INPUT" | "NOT_FOUND" | "AMBIGUOUS_MATCH" | "OVERLAPPING_EDITS" | "HASH_MISMATCH"
   | "UNSUPPORTED_FILE" | "UNENCODABLE" | "AMBIGUOUS_ENCODING" | "STALE_READ" | "STALE_PLAN"
   | "CANCELLED" | "TEMP_WRITE_FAILED" | "VERIFY_FAILED" | "COMMIT_UNKNOWN";
 
@@ -40,6 +40,6 @@ export function suggestLines(text: string, oldText: string): string {
     start = next + 1;
     line++;
   }
-  return hints.length ? "\nActual source lines (prefixes, not automatic matches):\n" +
+  return hints.length ? "\nSource lines:\n" +
     hints.map((hint) => `L${hint.line}: ${JSON.stringify(hint.content)}`).join("\n") : "";
 }

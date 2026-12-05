@@ -10,7 +10,7 @@ import type {
   ReadOperations,
   WriteOperations,
 } from "@earendil-works/pi-coding-agent";
-import { clearConfigCache, configGeneration, CONFIG_FILENAME, type ResolvedConfig } from "./config";
+import { clearConfigCache, configGeneration, CONFIG_FILENAME, invalidateSiblingInference, type ResolvedConfig } from "./config";
 import { effectiveRuleFor, resolveReadPlan, resolveWritePlan, type WritePlan } from "./resolve";
 import { normalizePathKey } from "./path-key";
 import {
@@ -25,6 +25,7 @@ import {
   unmappableChars,
 } from "./encoding/converter";
 import { classifyBuffer, containsNul, describeVerdict, invalidateClassifyCache, type Verdict } from "./encoding/classify";
+import { fastCanEncodeAll, fastDecodeDbcs, hasCombiningSequences, spliceEditedBytes } from "./encoding/fast-codec";
 import {
   detectLineEndingKind,
   restoreLineEndings,
@@ -121,15 +122,14 @@ function hardLinkError(absPath: string, nlink: number): Error {
   );
 }
 
+const symlinkError = (absPath: string) =>
+  new Error(`拒写 ${absPath}：该路径为符号链接（symlink）。为防止替换符号链接本身或引发安全竞态，已拒绝写入。请直接对目标文件进行修改。`);
+
 /** Read the target file once prior to writing (returns null if the file does not exist yet). Rejects symlinks. */
 async function readExistingOrNull(absPath: string): Promise<Buffer | null> {
   try {
     const lst = await lstat(absPath);
-    if (lst.isSymbolicLink()) {
-      throw new Error(
-        `拒写 ${absPath}：该路径为符号链接（symlink）。为防止替换符号链接本身或引发安全竞态，已拒绝写入。请直接对目标文件进行修改。`,
-      );
-    }
+    if (lst.isSymbolicLink()) throw symlinkError(absPath);
     if (lst.isFile() && lst.nlink > 1) throw hardLinkError(absPath, lst.nlink);
     if (!lst.isFile()) return null;
     return await readFile(absPath);
@@ -206,7 +206,7 @@ function encodeForWrite(
   text: string,
   absPath: string,
   prevRaw: Buffer | null,
-): { bytes: Buffer; text: string; bomLen: number } {
+): { bytes: Buffer; text: string; bomLen: number; provenLossless: boolean } {
   // Strip any leading U+FEFF from the text body and restore BOM at the byte level via plan.addBom.
   const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 
@@ -222,47 +222,43 @@ function encodeForWrite(
   }
 
   const upper = encoding.toUpperCase();
-  if (upper === "UTF-8") {
-    const bom = plan.addBom === "utf8" ? BOM_BYTES.utf8 : Buffer.alloc(0);
-    if (!isWellFormed(restored)) {
-      throw new Error(
-        `拒写 ${absPath}：内容含孤立 UTF-16 代理项，UTF-8 编码会产生 U+FFFD，已拒绝落盘。`,
-      );
-    }
-    const bodyBytes = Buffer.from(restored, "utf-8");
-    if (bodyBytes.toString("utf-8") !== restored) {
-      throw new Error(
-        `拒写 ${absPath}：内容含孤立 UTF-16 代理项，UTF-8 编码会产生 U+FFFD，已拒绝落盘。`,
-      );
-    }
-    return { bytes: Buffer.concat([bom, bodyBytes]), text: restored, bomLen: bom.length };
-  }
-
   if (!isWellFormed(restored)) {
     throw new Error(
-      `拒写 ${absPath}：内容含孤立 UTF-16 代理项，已拒绝落盘。`,
+      upper === "UTF-8"
+        ? `拒写 ${absPath}：内容含孤立 UTF-16 代理项，UTF-8 编码会产生 U+FFFD，已拒绝落盘。`
+        : `拒写 ${absPath}：内容含孤立 UTF-16 代理项，已拒绝落盘。`,
     );
   }
+  if (upper === "UTF-8") {
+    const bom = plan.addBom === "utf8" ? BOM_BYTES.utf8 : Buffer.alloc(0);
+    const bodyBytes = Buffer.from(restored, "utf-8");
+    return { bytes: bom.length ? Buffer.concat([bom, bodyBytes]) : bodyBytes, text: restored, bomLen: bom.length, provenLossless: true };
+  }
+
   const bytes = encodeFromUtf8(restored, encoding);
   const bom =
     plan.addBom === "utf16le" ? BOM_BYTES.utf16le : plan.addBom === "utf16be" ? BOM_BYTES.utf16be : Buffer.alloc(0);
-  const out = Buffer.concat([bom, bytes]);
-  if (decodeToUtf8(out.subarray(bom.length), encoding) !== restored) {
+  const out = bom.length ? Buffer.concat([bom, bytes]) : bytes;
+  // When fastCanEncodeAll already proved every scalar value round-trips cleanly without combining sequences,
+  // decoding the full output buffer again is redundant.
+  const fastOk = fastCanEncodeAll(restored, encoding) === true;
+  if (!fastOk && decodeToUtf8(out.subarray(bom.length), encoding) !== restored) {
     throw new Error(
       `拒写 ${absPath}：内容经 ${encoding} 编码后解码不一致，已拒绝落盘。可将 writeEncoding 改为 UTF-8 或 GB18030。`,
     );
   }
-  return { bytes: out, text: restored, bomLen: bom.length };
+  return { bytes: out, text: restored, bomLen: bom.length, provenLossless: true };
 }
 
 /** Verify written bytes, encoding classification, and decoded text on disk; keep on-disk state if verification fails. */
-async function verifyWritten(
+export async function verifyWritten(
   absPath: string,
   expectedBytes: Buffer,
   expectedText: string,
   encoding: string,
   rule: ResolvedConfig,
   bomLen = 0,
+  provenLossless = false,
 ): Promise<string | null> {
   let written: Buffer;
   try {
@@ -289,13 +285,17 @@ async function verifyWritten(
   if (encU !== "UTF-8" && v.kind === "cjk" && normalizeEncoding(v.encoding) !== normalizeEncoding(encoding)) {
     return `写后判定为 ${v.encoding}，与期望 ${encoding} 不符`;
   }
-  const text =
-    encU === "UTF-8"
-      ? written.subarray(bomLen).toString("utf-8")
-      : decodeToUtf8(written.subarray(bomLen), encoding);
-  if (text !== expectedText) {
-    const i = firstDiffIndex(text, expectedText);
-    return `写后按 ${encoding} 解码与期望文本不一致（首个差异偏移 ${i}）`;
+  // written is already byte-identical to expectedBytes, which was proven lossless before writing.
+  // Only re-decode if the caller did not already prove lossless round-trip on expectedText.
+  if (!provenLossless && fastCanEncodeAll(expectedText, encoding) !== true) {
+    const text =
+      encU === "UTF-8"
+        ? written.subarray(bomLen).toString("utf-8")
+        : decodeToUtf8(written.subarray(bomLen), encoding);
+    if (text !== expectedText) {
+      const i = firstDiffIndex(text, expectedText);
+      return `写后按 ${encoding} 解码与期望文本不一致（首个差异偏移 ${i}）`;
+    }
   }
   return null;
 }
@@ -332,7 +332,7 @@ async function writeEncodedLocked(
 
   const g1 = applyGate1(plan, utf8content, absPath);
   if (g1.note) pushEncodingNote(absPath, g1.note);
-  const { bytes, text, bomLen } = encodeForWrite(plan, g1.encoding, g1.text, absPath, prevRaw);
+  const { bytes, text, bomLen, provenLossless } = encodeForWrite(plan, g1.encoding, g1.text, absPath, prevRaw);
 
   const key = await baselineKey(absPath);
   const remembered = scope.baselines.get(key);
@@ -361,9 +361,9 @@ async function writeEncodedLocked(
     );
   }
   await recordWrite(absPath, prevRaw, bytes, "write");
-  void autoCommit(absPath, plan.rule, "write", (note) => pushEncodingNote(absPath, note));
+  await autoCommit(absPath, plan.rule, "write", (note) => pushEncodingNote(absPath, note));
   if (verify && plan.rule) {
-    const problem = await verifyWritten(absPath, bytes, text, g1.encoding, plan.rule, bomLen);
+    const problem = await verifyWritten(absPath, bytes, text, g1.encoding, plan.rule, bomLen, provenLossless);
     if (problem) {
       throw new Error(
         `闸门 2（写后自校验）失败：${problem}。` +
@@ -377,11 +377,32 @@ async function writeEncodedLocked(
   afterWrite(absPath, bytes, scope, key, epoch);
 }
 
-function afterWrite(absPath: string, written: Buffer, scope: ReadScope, key: string, epoch: number): void {
+export async function prepareNewFileWrite(absPath: string, utf8content: string) {
+  const prevRaw = await readExistingOrNull(absPath);
+  if (prevRaw !== null) {
+    throw new EditError("INVALID_INPUT", `Target file already exists: ${absPath}`);
+  }
+  const plan = await resolveWritePlan(absPath, utf8content, null);
+  if (plan.reject) throw new EditError("UNENCODABLE", plan.reject);
+  const g1 = applyGate1(plan, utf8content, absPath);
+  const encoded = encodeForWrite(plan, g1.encoding, g1.text, absPath, null);
+  return { plan, g1, ...encoded };
+}
+
+/** Invalidate every path-scoped cache (classify, directory sibling inference, and config if .pi-charset.json changed). */
+export function invalidatePathCaches(absPath: string): void {
   invalidateClassifyCache(absPath);
-  if (scope.epoch === epoch) recordBaseline(scope, key, sha1(written));
+  invalidateSiblingInference(path.dirname(absPath));
   if (path.basename(absPath) === CONFIG_FILENAME) {
     clearConfigCache();
+  }
+}
+
+export function afterWrite(absPath: string, written: Buffer | null, scope: ReadScope, key: string, epoch: number): void {
+  invalidatePathCaches(absPath);
+  if (scope.epoch === epoch) {
+    if (written === null) scope.baselines.delete(key);
+    else recordBaseline(scope, key, sha1(written));
   }
 }
 
@@ -439,11 +460,7 @@ export async function atomicReplace(
   let existingMode: number | undefined;
   try {
     const lst = await lstat(absPath);
-    if (lst.isSymbolicLink()) {
-      throw new Error(
-        `拒写 ${absPath}：该路径为符号链接（symlink）。为防止替换符号链接本身或引发安全竞态，已拒绝写入。请直接对目标文件进行修改。`,
-      );
-    }
+    if (lst.isSymbolicLink()) throw symlinkError(absPath);
     // The write path reports this before the replacement; the check stays here for any other caller.
     if (lst.isFile() && lst.nlink > 1) throw hardLinkError(absPath, lst.nlink);
     if (lst.isFile()) {
@@ -555,11 +572,13 @@ function encodeExact(text: string, encoding: string): Buffer {
 }
 
 function decodeExact(bytes: Buffer, encoding: string): string {
-  return encoding === "UTF-8" ? bytes.toString("utf8") : iconv.decode(bytes, encoding, { stripBOM: false });
+  if (encoding === "UTF-8") return bytes.toString("utf8");
+  const fast = fastDecodeDbcs(bytes, encoding);
+  if (fast !== null) return fast;
+  return iconv.decode(bytes, encoding, { stripBOM: false });
 }
 
 export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<FileSnapshot> {
-  const generation = configGeneration();
   const resolved = await canonicalTarget(absPath);
   const key = normalizePathKey(resolved);
   let raw: Buffer;
@@ -594,6 +613,9 @@ export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<F
     throw new EditError("STALE_READ", `File changed after the last read: ${absPath}. Re-read it before editing.`);
   }
   const plan = await resolveReadPlan(resolved, raw, true);
+  // Capture the config generation corresponding to the freshly resolved plan so commitPlanLocked
+  // detects any subsequent config reload or external .pi-charset.json change.
+  const generation = configGeneration();
   if (plan.verdict.kind === "binary" || plan.verdict.kind === "unknown" || detectSupportedImageMimeType(raw)) {
     throw new EditError("UNSUPPORTED_FILE", plan.note ?? `File encoding is not known text: ${absPath}`);
   }
@@ -605,21 +627,88 @@ export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<F
     encoding === "UTF-16LE" ? BOM_BYTES.utf16le :
     encoding === "UTF-16BE" ? BOM_BYTES.utf16be : undefined;
   const bomLength = candidateBom && raw.subarray(0, candidateBom.length).equals(candidateBom) ? candidateBom.length : 0;
-  const body = raw.subarray(bomLength);
+  const body = bomLength ? raw.subarray(bomLength) : raw;
   const text = decodeExact(body, encoding);
-  if (!isWellFormed(text) || plan.verdict.hasFffd || !encodeExact(text, encoding).equals(body)) {
+  // Skip redundant full-file re-encoding when the classifier already proved exact round-trip for these bytes.
+  const provenByClassifier =
+    !plan.verdict.hasFffd &&
+    (plan.verdict.kind === "utf8" ||
+      plan.verdict.kind === "utf8-bom" ||
+      plan.verdict.kind === "utf16le" ||
+      plan.verdict.kind === "utf16be" ||
+      (plan.verdict.kind === "cjk" && plan.verdict.encoding === encoding));
+  if (!provenByClassifier && (!isWellFormed(text) || plan.verdict.hasFffd || !encodeExact(text, encoding).equals(body))) {
     throw new EditError("UNSUPPORTED_FILE", `Original bytes do not round-trip as ${encoding}: ${absPath}`);
   }
   if (plan.encoding !== encoding && !(plan.verdict.kind === "ascii" && text === raw.toString("utf8"))) {
     throw new EditError("UNSUPPORTED_FILE", `Read encoding ${plan.encoding} conflicts with source encoding ${encoding}: ${absPath}`);
   }
-  if (generation !== configGeneration()) throw new EditError("STALE_PLAN", "Encoding configuration changed during snapshot.");
   return { absPath: resolved, key, raw, text, encoding, bomLength, version, generation, rule: plan.rule, verdict: plan.verdict, identity };
 }
 
-export async function prepareEdit(absPath: string, edits: readonly EditReplacement[], scope: ReadScope) {
+/** Acquire path locks in deterministic lexicographical canonical-key order to prevent deadlocks. */
+export async function withPathLocks<T>(absPaths: readonly string[], fn: () => Promise<T>): Promise<T> {
+  const keyed = await Promise.all(absPaths.map(async (p) => ({ p, k: await baselineKey(p) })));
+  keyed.sort((a, b) => a.k.localeCompare(b.k));
+  const unique: string[] = [];
+  for (const item of keyed) {
+    if (unique.length === 0 || unique[unique.length - 1] !== item.k) unique.push(item.k);
+  }
+  const acquire = (idx: number): Promise<T> => {
+    if (idx >= unique.length) return fn();
+    const k = unique[idx];
+    const tail = pathLocks.get(k) ?? Promise.resolve();
+    const run = tail.then(() => acquire(idx + 1), () => acquire(idx + 1));
+    const guard = run.then(() => undefined, () => undefined);
+    pathLocks.set(k, guard);
+    return run.finally(() => {
+      if (pathLocks.get(k) === guard) pathLocks.delete(k);
+    });
+  };
+  return acquire(0);
+}
+
+export async function prepareEditWithPlan(
+  absPath: string,
+  planner: (before: string) => PlannedText,
+  scope: ReadScope,
+) {
   const snapshot = await loadSnapshot(absPath, scope);
-  return prepareEditOutput(snapshot, planEdits(snapshot.text, edits));
+  return prepareEditOutput(snapshot, planner(snapshot.text));
+}
+
+export async function prepareEdit(absPath: string, edits: readonly EditReplacement[], scope: ReadScope) {
+  return prepareEditWithPlan(absPath, (before) => planEdits(before, edits), scope);
+}
+
+const unencodableEditError = (sample: string, encoding: string) =>
+  new EditError("UNENCODABLE", `Not lossless in ${encoding}: ${charListMessage(unmappableChars(sample, encoding).slice(0, 12))}`);
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function sameResolvedRule(a: ResolvedConfig, b: ResolvedConfig): boolean {
+  return (
+    a.configDir === b.configDir &&
+    a.sourceEncoding === b.sourceEncoding &&
+    a.writeEncoding === b.writeEncoding &&
+    a.writeIntent === b.writeIntent &&
+    a.readStrategy === b.readStrategy &&
+    a.unmappable === b.unmappable &&
+    a.verifyWrite === b.verifyWrite &&
+    a.protectUtf8 === b.protectUtf8 &&
+    a.force === b.force &&
+    a.newFileLineEnding === b.newFileLineEnding &&
+    a.matchedPattern === b.matchedPattern &&
+    a.autoCommit === b.autoCommit &&
+    a.hashlines === b.hashlines &&
+    a.adaptive === b.adaptive &&
+    sameStringArray(a.autoCandidates, b.autoCandidates) &&
+    sameStringArray(a.warnings, b.warnings)
+  );
 }
 
 export function prepareEditOutput(snapshot: FileSnapshot, plan: PlannedText) {
@@ -629,12 +718,40 @@ export function prepareEditOutput(snapshot: FileSnapshot, plan: PlannedText) {
   // anything else could be encoded in the wrong codec and mix encodings inside the file.
   if (snapshot.rule.adaptive && snapshot.verdict.crossFamilyAmbiguous && plan.ranges.some((r) => /[^\x00-\x7f]/.test(r.text))) {
     throw new EditError("AMBIGUOUS_ENCODING",
-      `The bytes round-trip as ${snapshot.verdict.candidates.join(", ")} and the real encoding is undecidable; non-ASCII replacements could mix encodings. Declare "encoding" in ${CONFIG_FILENAME} for this path or keep the replacement ASCII.`);
+      `Ambiguous bytes (${snapshot.verdict.candidates.join(", ")}); non-ASCII edits could mix encodings. Declare "encoding" in ${CONFIG_FILENAME} or keep ASCII.`);
   }
-  const body = encodeExact(plan.after, snapshot.encoding);
-  if (decodeExact(body, snapshot.encoding) !== plan.after) {
-    const bad = unmappableChars(plan.after, snapshot.encoding);
-    throw new EditError("UNENCODABLE", `Replacement is not lossless in ${snapshot.encoding}: ${charListMessage(bad.slice(0, 12))}`);
+  // snapshot.text was already proven lossless in snapshot.encoding at loadSnapshot; for non-combining codecs,
+  // checking only the changed range texts is mathematically equivalent to checking all of plan.after (O(changed)).
+  const combining = hasCombiningSequences(snapshot.encoding);
+  let fastEnc: boolean | null;
+  if (!combining) {
+    fastEnc = true;
+    for (const r of plan.ranges) {
+      const check = fastCanEncodeAll(r.text, snapshot.encoding);
+      if (check === false) { fastEnc = false; break; }
+      if (check === null) { fastEnc = null; break; }
+    }
+  } else {
+    fastEnc = fastCanEncodeAll(plan.after, snapshot.encoding);
+  }
+  if (fastEnc === false) {
+    throw unencodableEditError(combining ? plan.after : plan.ranges.map((r) => r.text).join(""), snapshot.encoding);
+  }
+  // When every scalar value is proven encodable without combining sequences, splice untouched regions
+  // directly from snapshot.raw via C++ memcpy and encode only the changed ranges.
+  let bytes: Buffer | null = null;
+  if (fastEnc === true && snapshot.raw.length > 16 * 1024) {
+    bytes = spliceEditedBytes(snapshot.raw, snapshot.bomLength, plan.before, plan.ranges, snapshot.encoding, encodeExact);
+  }
+  let body: Buffer;
+  if (bytes) {
+    body = snapshot.bomLength ? bytes.subarray(snapshot.bomLength) : bytes;
+  } else {
+    body = encodeExact(plan.after, snapshot.encoding);
+    if (fastEnc !== true && decodeExact(body, snapshot.encoding) !== plan.after) {
+      throw unencodableEditError(plan.after, snapshot.encoding);
+    }
+    bytes = snapshot.bomLength ? Buffer.concat([snapshot.raw.subarray(0, snapshot.bomLength), body]) : body;
   }
   if (snapshot.encoding === "UTF-8" && snapshot.bomLength === 0 && body.subarray(0, 3).equals(BOM_BYTES.utf8)) {
     throw new EditError("UNENCODABLE", "A leading U+FEFF would introduce a BOM into a file without one.");
@@ -645,7 +762,7 @@ export function prepareEditOutput(snapshot: FileSnapshot, plan: PlannedText) {
     throw new EditError("UNENCODABLE", "Replacement would make the edited file classify as binary.");
   }
   // Some legacy codecs combine adjacent code points. Reject edits crossing an encoding boundary.
-  if (!["UTF-8", "UTF-16LE", "UTF-16BE", "GBK", "GB2312", "GB18030"].includes(snapshot.encoding)) {
+  if (combining) {
     const original: Buffer[] = [];
     const edited: Buffer[] = [];
     let end = 0;
@@ -662,7 +779,6 @@ export function prepareEditOutput(snapshot: FileSnapshot, plan: PlannedText) {
       throw new EditError("UNENCODABLE", "Replacement crosses an encoding boundary and could change bytes outside the edit.");
     }
   }
-  const bytes = snapshot.bomLength ? Buffer.concat([snapshot.raw.subarray(0, snapshot.bomLength), body]) : body;
   return { snapshot, plan, bytes };
 }
 
@@ -674,26 +790,27 @@ export function checkEditAbort(signal?: AbortSignal): void {
 
 export async function commitPlanLocked(
   prepared: PreparedEdit, scope: ReadScope, epoch: number, signal?: AbortSignal,
-  replace = atomicReplace,
+  replace = atomicReplace, skipAutoCommit = false, batchId?: number,
 ): Promise<void> {
   checkEditAbort(signal);
   if (scope.epoch !== epoch) throw new EditError("STALE_PLAN", "Session changed during edit.");
   const { snapshot: s, plan, bytes } = prepared;
   const abs = s.absPath;
-  const guard = async () => {
-    checkEditAbort(signal);
+  const checkEpochAndConfig = () => {
     if (scope.epoch !== epoch || s.generation !== configGeneration()) {
       throw new EditError("STALE_PLAN", "Session or encoding configuration changed during edit.");
     }
+  };
+  const guard = async () => {
+    checkEditAbort(signal);
+    checkEpochAndConfig();
     const [current, currentRule] = await Promise.all([lstat(abs).catch(() => null), effectiveRuleFor(abs, s.raw, true)]);
     if (!current || !sameIdentity(s.identity, current)) throw new EditError("STALE_PLAN", "Target file identity changed.");
     assertEditableFile(current, abs);
-    if (JSON.stringify(currentRule) !== JSON.stringify(s.rule)) {
+    if (!sameResolvedRule(currentRule, s.rule)) {
       throw new EditError("STALE_PLAN", "Encoding configuration changed during edit.");
     }
-    if (scope.epoch !== epoch || s.generation !== configGeneration()) {
-      throw new EditError("STALE_PLAN", "Session or encoding configuration changed during edit.");
-    }
+    checkEpochAndConfig();
     const observed = scope.baselines.get(s.key);
     if (observed !== undefined && observed !== s.version) throw new EditError("STALE_READ", "Observed source version changed.");
     checkEditAbort(signal);
@@ -715,7 +832,9 @@ export async function commitPlanLocked(
   if (!written?.equals(bytes)) {
     throw new EditError("VERIFY_FAILED", "Replacement already ran, but read-back differs or failed. Disk was not rolled back; re-read.", "unknown");
   }
-  await recordWrite(abs, s.raw, bytes, "edit");
-  void autoCommit(abs, s.rule, "edit", (note) => pushEncodingNote(abs, note));
+  await recordWrite(abs, s.raw, bytes, "edit", batchId);
+  if (!skipAutoCommit) {
+    await autoCommit(abs, s.rule, "edit", (note) => pushEncodingNote(abs, note));
+  }
   afterWrite(abs, bytes, scope, s.key, epoch);
 }

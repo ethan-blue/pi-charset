@@ -62,10 +62,10 @@ function isAnimatedPng(buffer: Uint8Array): boolean {
 
 function isBmp(buffer: Uint8Array): boolean {
   if (buffer.length < 26) return false;
-
-  const declaredFileSize = readUint32LE(buffer, 2);
-  const pixelDataOffset = readUint32LE(buffer, 10);
-  const dibHeaderSize = readUint32LE(buffer, 14);
+  const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  const declaredFileSize = view.getUint32(2, true);
+  const pixelDataOffset = view.getUint32(10, true);
+  const dibHeaderSize = view.getUint32(14, true);
   if (declaredFileSize !== 0 && declaredFileSize < 26) return false;
   if (pixelDataOffset < 14 + dibHeaderSize) return false;
   if (declaredFileSize !== 0 && pixelDataOffset >= declaredFileSize) return false;
@@ -73,50 +73,19 @@ function isBmp(buffer: Uint8Array): boolean {
   let colorPlanes: number;
   let bitsPerPixel: number;
   if (dibHeaderSize === 12) {
-    colorPlanes = readUint16LE(buffer, 22);
-    bitsPerPixel = readUint16LE(buffer, 24);
+    colorPlanes = view.getUint16(22, true);
+    bitsPerPixel = view.getUint16(24, true);
   } else if (dibHeaderSize >= 40 && dibHeaderSize <= 124) {
     if (buffer.length < 30) return false;
-    colorPlanes = readUint16LE(buffer, 26);
-    bitsPerPixel = readUint16LE(buffer, 28);
+    colorPlanes = view.getUint16(26, true);
+    bitsPerPixel = view.getUint16(28, true);
   } else {
     return false;
   }
-
   return colorPlanes === 1 && [1, 4, 8, 16, 24, 32].includes(bitsPerPixel);
 }
 
-function readUint16LE(buffer: Uint8Array, offset: number): number {
-  return (buffer[offset] ?? 0) + ((buffer[offset + 1] ?? 0) << 8);
-}
-
-function readUint32BE(buffer: Uint8Array, offset: number): number {
-  return (
-    (buffer[offset] ?? 0) * 0x1000000 +
-    ((buffer[offset + 1] ?? 0) << 16) +
-    ((buffer[offset + 2] ?? 0) << 8) +
-    (buffer[offset + 3] ?? 0)
-  );
-}
-
-function readUint32LE(buffer: Uint8Array, offset: number): number {
-  return (
-    (buffer[offset] ?? 0) +
-    ((buffer[offset + 1] ?? 0) << 8) +
-    ((buffer[offset + 2] ?? 0) << 16) +
-    (buffer[offset + 3] ?? 0) * 0x1000000
-  );
-}
-
-function startsWith(buffer: Uint8Array, bytes: number[]): boolean {
-  if (buffer.length < bytes.length) return false;
-  return bytes.every((byte, index) => buffer[index] === byte);
-}
-
-function startsWithAscii(buffer: Uint8Array, offset: number, text: string): boolean {
-  if (buffer.length < offset + text.length) return false;
-  for (let index = 0; index < text.length; index++) {
-    if (buffer[offset + index] !== text.charCodeAt(index)) return false;
-  }
-  return true;
-}
+const readUint32BE = (b: Uint8Array, o: number) => new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(o, false);
+const startsWith = (b: Uint8Array, sig: number[]) => b.length >= sig.length && sig.every((byte, i) => b[i] === byte);
+const startsWithAscii = (b: Uint8Array, o: number, s: string) =>
+  b.length >= o + s.length && [...s].every((ch, i) => b[o + i] === ch.charCodeAt(0));

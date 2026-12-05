@@ -1,6 +1,6 @@
 // Configuration loader, validator, and zero-config sibling inference (.pi-charset.json).
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import micromatch from "micromatch";
 import { normalizePathKey } from "./path-key";
@@ -11,26 +11,25 @@ import {
   isStatefulEncoding,
   normalizeEncoding,
 } from "./encoding/converter";
-import { classifyBuffer, decideFamily, DEFAULT_AUTO_CANDIDATES, exactRoundTrip, familyOf, preferFamily, quickKind, type Verdict } from "./encoding/classify";
+import { classifyBuffer, decideFamilyFromBuffers, DEFAULT_AUTO_CANDIDATES, exactRoundTrip, familyOf, preferFamily, quickKind, type Verdict } from "./encoding/classify";
+import { fileStampKey, sameFileStamp, stampFromStat, type FileStamp } from "./encoding/file-stamp";
 import { detectLineEndingKind } from "./encoding/line-endings";
 
 export const CONFIG_FILENAME = ".pi-charset.json";
 
-function resolveConfigPathSync(dir: string): { path: string; stat: { mtimeMs: number; size: number } } | null {
+function resolveConfigPathSync(dir: string): { path: string; stamp: FileStamp } | null {
   const p = path.join(dir, CONFIG_FILENAME);
   try {
-    const st = statSync(p);
-    return { path: p, stat: st };
+    return { path: p, stamp: stampFromStat(statSync(p)) };
   } catch {
     return null;
   }
 }
 
-async function resolveConfigPath(dir: string): Promise<{ path: string; stat: { mtimeMs: number; size: number } } | null> {
+async function resolveConfigPath(dir: string): Promise<{ path: string; stamp: FileStamp } | null> {
   const p = path.join(dir, CONFIG_FILENAME);
   try {
-    const st = await stat(p);
-    return { path: p, stat: st };
+    return { path: p, stamp: stampFromStat(await stat(p)) };
   } catch {
     return null;
   }
@@ -75,6 +74,8 @@ export interface EncodingConfig {
   bashFileDump?: boolean;
   /** Opt-in: after a verified write or edit, commit only that file to git (Aider-style auto-commit). */
   autoCommit?: boolean;
+  /** Opt-in: annotate text lines returned by read with `<line>:<2-hex>|` Hashline anchors. */
+  hashlines?: boolean;
   newFileLineEnding?: NewFileLineEnding;
   overrides?: OverrideRule[];
 }
@@ -85,8 +86,7 @@ interface CacheEntry {
   config: EncodingConfig;
   configPath: string;
   warnings: string[];
-  mtimeMs: number;
-  size: number;
+  stamp: FileStamp;
 }
 
 export interface FoundConfig {
@@ -113,6 +113,8 @@ export interface ResolvedConfig {
   warnings: string[];
   /** Opt-in Aider-style auto-commit after verified writes; see src/journal.ts. */
   autoCommit?: boolean;
+  /** Opt-in Hashline `<line>:<hash>|` annotations on `read` output. */
+  hashlines?: boolean;
   /** True when synthesized by zero-config adaptive inference without a .pi-charset.json file. */
   adaptive?: boolean;
 }
@@ -127,6 +129,7 @@ interface ConfigDefaults {
   transcodeBash: BashTranscodeMode;
   bashFileDump: boolean;
   autoCommit: boolean;
+  hashlines: boolean;
 }
 
 const DEFAULTS: ConfigDefaults = {
@@ -139,6 +142,7 @@ const DEFAULTS: ConfigDefaults = {
   transcodeBash: false,
   bashFileDump: true,
   autoCommit: false,
+  hashlines: false,
 };
 
 const NARROW_CJK_ORDER = ["GBK", "Big5", "Shift_JIS", "EUC-KR", "EUC-JP", "GB18030"] as const;
@@ -148,7 +152,22 @@ const BINARY_SKIP_EXT = new Set([
 ]);
 
 const dirCache = new Map<string, CacheEntry | null>();
+const MAX_DIR_CACHE = 2000;
 let _configGen = 0;
+
+function setDirCache(key: string, value: CacheEntry | null): void {
+  const prev = dirCache.get(key);
+  const changed =
+    prev !== undefined &&
+    ((prev === null) !== (value === null) ||
+      (prev !== null && value !== null && (prev.configPath !== value.configPath || !sameFileStamp(prev.stamp, value.stamp))));
+  if (dirCache.size >= MAX_DIR_CACHE && !dirCache.has(key)) dirCache.clear();
+  dirCache.set(key, value);
+  if (changed) {
+    siblingInference.clear();
+    _configGen++;
+  }
+}
 
 export function configGeneration(): number {
   return _configGen;
@@ -158,6 +177,14 @@ export function clearConfigCache(): void {
   dirCache.clear();
   siblingInference.clear();
   _configGen++;
+}
+
+/** Invalidate cached zero-config sibling inference for one directory after any file mutation inside it. */
+export function invalidateSiblingInference(dir: string): void {
+  const prefix = normalizePathKey(path.resolve(dir)) + "\u0000";
+  for (const key of [...siblingInference.keys()]) {
+    if (key.startsWith(prefix)) siblingInference.delete(key);
+  }
 }
 
 /** Pick the narrowest encoding from NARROW_CJK_ORDER that appears in candidates (e.g. GBK over GB18030 when 2-byte clean). */
@@ -176,23 +203,17 @@ function sameExtGroup(extA: string, extB: string): boolean {
 
 // Inference over a directory repeats for every read of an ASCII file and every new-file write, so it is
 // cached per (directory, extension group, target name) and revalidated against the selected siblings'
-// size and mtime, the same evidence the classifier cache already trusts.
+// unified FileStamp (dev, ino, size, mtimeMs, ctimeMs).
 const siblingInference = new Map<string, { signature: string; encoding: string; eol: NewFileLineEnding | null }>();
 
-/**
- * Scan up to 16 sibling text files in the same directory to infer the dominant encoding and line-ending style
- * when creating a new file or adding non-ASCII characters to a pure-ASCII file without a configuration file.
- * Legacy-encoded siblings are tested one candidate at a time across all of them, narrowest first, which
- * yields the same common encoding as collecting every sibling's full candidate list.
- */
-function inferFromSiblings(dir: string, targetExt: string, excludeBase: string): { encoding: string; eol: NewFileLineEnding | null } {
-  let entries: import("node:fs").Dirent[];
-  try {
-    entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return { encoding: "UTF-8", eol: null };
-  }
-  const files = entries
+type SiblingCandidate = { name: string; abs: string; stamp: FileStamp };
+
+function selectSiblingEntries(
+  entries: readonly import("node:fs").Dirent[],
+  targetExt: string,
+  excludeBase: string,
+): import("node:fs").Dirent[] {
+  return entries
     .filter((e) => e.isFile() && e.name !== excludeBase && !e.name.startsWith(".") && !BINARY_SKIP_EXT.has(path.extname(e.name).toLowerCase()))
     .sort((a, b) => {
       const aMatch = sameExtGroup(path.extname(a.name).toLowerCase(), targetExt) ? 0 : 1;
@@ -200,37 +221,16 @@ function inferFromSiblings(dir: string, targetExt: string, excludeBase: string):
       return aMatch - bMatch || a.name.localeCompare(b.name);
     })
     .slice(0, 16);
+}
 
-  type Selected = { name: string; abs: string; mtimeMs: number; size: number };
-  const selected: Selected[] = [];
-  for (const f of files) {
-    const abs = path.join(dir, f.name);
-    try {
-      const st = statSync(abs);
-      if (st.size === 0 || st.size > 256 * 1024) continue;
-      selected.push({ name: f.name, abs, mtimeMs: st.mtimeMs, size: st.size });
-    } catch {
-      /* unreadable sibling: ignore */
-    }
-  }
-  const signature = selected.map((s) => `${s.name}:${s.size}:${s.mtimeMs}`).join("|");
-  const cacheKey = `${normalizePathKey(dir)}\u0000${targetExt}\u0000${excludeBase}`;
-  const cached = siblingInference.get(cacheKey);
-  if (cached && cached.signature === signature) return { encoding: cached.encoding, eol: cached.eol };
-
+function scoreSiblingBuffers(buffers: readonly Buffer[]): { encoding: string; eol: NewFileLineEnding | null } {
   let cjkCount = 0;
   let utf8Count = 0;
   let crlfCount = 0;
   let lfCount = 0;
   let pending: Buffer[] = [];
   let legacyTotal = 0;
-  for (const s of selected) {
-    let buf: Buffer;
-    try {
-      buf = readFileSync(s.abs);
-    } catch {
-      continue;
-    }
+  for (const buf of buffers) {
     const quick = quickKind(buf);
     if (quick) {
       if (quick.kind === "binary" || quick.kind === "unknown") continue;
@@ -248,10 +248,9 @@ function inferFromSiblings(dir: string, targetExt: string, excludeBase: string):
   }
   // Candidates outside NARROW_CJK_ORDER still get tested, after the narrow ones, in their default order.
   const candidates = [...NARROW_CJK_ORDER, ...DEFAULT_AUTO_CANDIDATES.filter((c) => !(NARROW_CJK_ORDER as readonly string[]).includes(c))];
-  // The decoded siblings pick the family, as they do for a single file. Without this a Big5 tree would see
-  // every file round-trip as GBK and write its new files as GBK.
+  // Score each sibling from its own first non-ASCII byte without concatenating raw multi-byte buffers.
   const decision = pending.length
-    ? decideFamily(Buffer.concat(pending.map((b) => b.subarray(0, 4096))), new Set(candidates.map(familyOf)))
+    ? decideFamilyFromBuffers(pending, new Set(candidates.map(familyOf)), 4096)
     : { family: null, confident: false };
   const ordered = decision.confident ? preferFamily(candidates, decision.family) : candidates;
   let common: string | null = null;
@@ -269,11 +268,96 @@ function inferFromSiblings(dir: string, targetExt: string, excludeBase: string):
 
   const dominantEol: NewFileLineEnding | null = crlfCount > lfCount ? "CRLF" : lfCount > crlfCount ? "LF" : null;
   // Line endings are inherited only from legacy-encoded siblings; UTF-8 trees keep the host default.
-  const result = cjkCount > 0 && cjkCount >= utf8Count
+  return cjkCount > 0 && cjkCount >= utf8Count
     ? { encoding: common ?? "GB18030", eol: dominantEol }
     : { encoding: "UTF-8", eol: null };
+}
+
+function siblingSignature(selected: readonly SiblingCandidate[]): string {
+  return selected.map((s) => `${s.name}:${fileStampKey(s.stamp)}`).join("|");
+}
+
+function storeSiblingInference(cacheKey: string, signature: string, result: { encoding: string; eol: NewFileLineEnding | null }): void {
   if (siblingInference.size > 2000) siblingInference.clear();
   siblingInference.set(cacheKey, { signature, encoding: result.encoding, eol: result.eol });
+}
+
+/**
+ * Scan up to 16 sibling text files in the same directory to infer the dominant encoding and line-ending style
+ * when creating a new file or adding non-ASCII characters to a pure-ASCII file without a configuration file.
+ * Legacy-encoded siblings are tested one candidate at a time across all of them, narrowest first, which
+ * yields the same common encoding as collecting every sibling's full candidate list.
+ */
+function inferFromSiblings(dir: string, targetExt: string, excludeBase: string): { encoding: string; eol: NewFileLineEnding | null } {
+  let entries: import("node:fs").Dirent[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return { encoding: "UTF-8", eol: null };
+  }
+  const files = selectSiblingEntries(entries, targetExt, excludeBase);
+  const selected: SiblingCandidate[] = [];
+  for (const f of files) {
+    const abs = path.join(dir, f.name);
+    try {
+      const st = statSync(abs);
+      if (st.size === 0 || st.size > 256 * 1024) continue;
+      selected.push({ name: f.name, abs, stamp: stampFromStat(st) });
+    } catch {
+      /* unreadable sibling: ignore */
+    }
+  }
+  const signature = siblingSignature(selected);
+  const cacheKey = `${normalizePathKey(path.resolve(dir))}\u0000${targetExt}\u0000${excludeBase}`;
+  const cached = siblingInference.get(cacheKey);
+  if (cached && cached.signature === signature) return { encoding: cached.encoding, eol: cached.eol };
+
+  const buffers: Buffer[] = [];
+  for (const s of selected) {
+    try {
+      buffers.push(readFileSync(s.abs));
+    } catch {
+      /* unreadable sibling: ignore */
+    }
+  }
+  const result = scoreSiblingBuffers(buffers);
+  storeSiblingInference(cacheKey, signature, result);
+  return result;
+}
+
+/** Non-blocking sibling inference used on async read/write/edit hot paths. */
+async function inferFromSiblingsAsync(dir: string, targetExt: string, excludeBase: string): Promise<{ encoding: string; eol: NewFileLineEnding | null }> {
+  let entries: import("node:fs").Dirent[];
+  try {
+    entries = await readdir(dir, { withFileTypes: true });
+  } catch {
+    return { encoding: "UTF-8", eol: null };
+  }
+  const files = selectSiblingEntries(entries, targetExt, excludeBase);
+  const statResults = await Promise.all(
+    files.map(async (f): Promise<SiblingCandidate | null> => {
+      const abs = path.join(dir, f.name);
+      try {
+        const st = await stat(abs);
+        if (st.size === 0 || st.size > 256 * 1024) return null;
+        return { name: f.name, abs, stamp: stampFromStat(st) };
+      } catch {
+        return null;
+      }
+    }),
+  );
+  const selected = statResults.filter((s): s is SiblingCandidate => s !== null);
+  const signature = siblingSignature(selected);
+  const cacheKey = `${normalizePathKey(path.resolve(dir))}\u0000${targetExt}\u0000${excludeBase}`;
+  const cached = siblingInference.get(cacheKey);
+  if (cached && cached.signature === signature) return { encoding: cached.encoding, eol: cached.eol };
+
+  const readResults = await Promise.all(
+    selected.map((s) => readFile(s.abs).catch(() => null)),
+  );
+  const buffers = readResults.filter((b) => b !== null);
+  const result = scoreSiblingBuffers(buffers);
+  storeSiblingInference(cacheKey, signature, result);
   return result;
 }
 
@@ -282,6 +366,37 @@ function inferFromSiblings(dir: string, targetExt: string, excludeBase: string):
 const adaptiveVerdicts = new WeakMap<Buffer, Verdict>();
 export function adaptiveVerdictFor(raw: Buffer): Verdict | undefined {
   return adaptiveVerdicts.get(raw);
+}
+
+function makeAdaptiveRule(dir: string, encoding: string, newFileLineEnding: NewFileLineEnding | null = null): ResolvedConfig {
+  return {
+    configDir: dir,
+    sourceEncoding: encoding,
+    writeEncoding: encoding,
+    writeIntent: null,
+    readStrategy: "auto",
+    unmappable: "error",
+    verifyWrite: true,
+    protectUtf8: true,
+    autoCandidates: [...DEFAULT_AUTO_CANDIDATES],
+    force: false,
+    autoCommit: false,
+    newFileLineEnding,
+    matchedPattern: null,
+    warnings: [],
+    adaptive: true,
+  };
+}
+
+function adaptiveRuleFromBytes(dir: string, raw: Buffer | null | undefined): ResolvedConfig | null {
+  if (!raw || raw.length === 0) return null;
+  // Narrowest-first with an early stop: the verdict's encoding is the narrowest candidate that
+  // round-trips, which is what pickNarrowestCandidate would select from the exhaustive list.
+  const v = classifyBuffer(raw, null, { exhaustive: false, candidateOrder: NARROW_CJK_ORDER });
+  adaptiveVerdicts.set(raw, v);
+  if (v.kind === "cjk" || v.kind === "utf16le" || v.kind === "utf16be") return makeAdaptiveRule(dir, v.encoding);
+  if (v.kind === "utf8" || v.kind === "utf8-bom" || v.kind === "binary" || v.kind === "unknown") return makeAdaptiveRule(dir, "UTF-8");
+  return null;
 }
 
 /**
@@ -299,90 +414,44 @@ export function inferAdaptiveRule(absFilePath: string, rawBytes?: Buffer | null)
       raw = null;
     }
   }
-  if (raw && raw.length > 0) {
-    // Narrowest-first with an early stop: the verdict's encoding is the narrowest candidate that
-    // round-trips, which is what pickNarrowestCandidate would select from the exhaustive list.
-    const v = classifyBuffer(raw, null, { exhaustive: false, candidateOrder: NARROW_CJK_ORDER });
-    adaptiveVerdicts.set(raw, v);
-    if (v.kind === "cjk") {
-      const enc = v.encoding;
-      return {
-        configDir: dir,
-        sourceEncoding: enc,
-        writeEncoding: enc,
-        writeIntent: null,
-        readStrategy: "auto",
-        unmappable: "error",
-        verifyWrite: true,
-        protectUtf8: true,
-        autoCandidates: [...DEFAULT_AUTO_CANDIDATES],
-        force: false,
-        autoCommit: false,
-        newFileLineEnding: null,
-        matchedPattern: null,
-        warnings: [],
-        adaptive: true,
-      };
-    }
-    if (v.kind === "utf16le" || v.kind === "utf16be") {
-      return {
-        configDir: dir,
-        sourceEncoding: v.encoding,
-        writeEncoding: v.encoding,
-        writeIntent: null,
-        readStrategy: "auto",
-        unmappable: "error",
-        verifyWrite: true,
-        protectUtf8: true,
-        autoCandidates: [...DEFAULT_AUTO_CANDIDATES],
-        force: false,
-        autoCommit: false,
-        newFileLineEnding: null,
-        matchedPattern: null,
-        warnings: [],
-        adaptive: true,
-      };
-    }
-    if (v.kind === "utf8" || v.kind === "utf8-bom" || v.kind === "binary" || v.kind === "unknown") {
-      return {
-        configDir: dir,
-        sourceEncoding: "UTF-8",
-        writeEncoding: "UTF-8",
-        writeIntent: null,
-        readStrategy: "auto",
-        unmappable: "error",
-        verifyWrite: true,
-        protectUtf8: true,
-        autoCandidates: [...DEFAULT_AUTO_CANDIDATES],
-        force: false,
-        autoCommit: false,
-        newFileLineEnding: null,
-        matchedPattern: null,
-        warnings: [],
-        adaptive: true,
-      };
-    }
-  }
+  const direct = adaptiveRuleFromBytes(dir, raw);
+  if (direct) return direct;
 
   // Target file is either new or pure ASCII: infer from sibling files in the same directory.
   const sib = inferFromSiblings(dir, path.extname(absFilePath).toLowerCase(), path.basename(absFilePath));
-  return {
-    configDir: dir,
-    sourceEncoding: sib.encoding,
-    writeEncoding: sib.encoding,
-    writeIntent: null,
-    readStrategy: "auto",
-    unmappable: "error",
-    verifyWrite: true,
-    protectUtf8: true,
-    autoCandidates: [...DEFAULT_AUTO_CANDIDATES],
-    force: false,
-    autoCommit: false,
-    newFileLineEnding: sib.eol,
-    matchedPattern: null,
-    warnings: [],
-    adaptive: true,
-  };
+  return makeAdaptiveRule(dir, sib.encoding, sib.eol);
+}
+
+/** Non-blocking counterpart to inferAdaptiveRule used on async read/write/edit paths. */
+export async function inferAdaptiveRuleAsync(absFilePath: string, rawBytes?: Buffer | null): Promise<ResolvedConfig> {
+  const dir = path.dirname(absFilePath);
+  const raw = rawBytes !== undefined ? rawBytes : await readFile(absFilePath).catch(() => null);
+  const direct = adaptiveRuleFromBytes(dir, raw);
+  if (direct) return direct;
+
+  const sib = await inferFromSiblingsAsync(dir, path.extname(absFilePath).toLowerCase(), path.basename(absFilePath));
+  return makeAdaptiveRule(dir, sib.encoding, sib.eol);
+}
+
+function parseAndCacheConfig(cKey: string, p: string, stamp: FileStamp, text: string): CacheEntry {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(stripJsonComments(text));
+  } catch (e) {
+    // Fall back to default configuration with a warning if the JSON file is malformed, avoiding raw UTF-8 passthrough.
+    const entry: CacheEntry = {
+      config: { ...DEFAULTS },
+      configPath: p,
+      warnings: [`${p} 不是合法 JSON（${(e as Error).message}）；本次按默认值处理，请修正该文件`],
+      stamp,
+    };
+    setDirCache(cKey, entry);
+    return entry;
+  }
+  const { config, warnings } = validateConfig((parsed ?? {}) as Record<string, unknown>, p);
+  const entry: CacheEntry = { config, configPath: p, warnings, stamp };
+  setDirCache(cKey, entry);
+  return entry;
 }
 
 function loadConfigInDirSync(dir: string): CacheEntry | null {
@@ -390,36 +459,17 @@ function loadConfigInDirSync(dir: string): CacheEntry | null {
   const cached = dirCache.get(cKey);
   const found = resolveConfigPathSync(dir);
   if (!found) {
-    dirCache.set(cKey, null);
+    setDirCache(cKey, null);
     return null;
   }
-  const { path: p, stat: st } = found;
-  if (cached && cached.configPath === p && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
-  let text: string;
+  const { path: p, stamp } = found;
+  if (cached && cached.configPath === p && sameFileStamp(cached.stamp, stamp)) return cached;
   try {
-    text = readFileSync(p, "utf-8");
+    return parseAndCacheConfig(cKey, p, stamp, readFileSync(p, "utf-8"));
   } catch {
-    dirCache.set(cKey, null);
+    setDirCache(cKey, null);
     return null;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(stripJsonComments(text));
-  } catch (e) {
-    const entry: CacheEntry = {
-      config: { ...DEFAULTS },
-      configPath: p,
-      warnings: [`${p} 不是合法 JSON（${(e as Error).message}）；本次按默认值处理，请修正该文件`],
-      mtimeMs: st.mtimeMs,
-      size: st.size,
-    };
-    dirCache.set(cKey, entry);
-    return entry;
-  }
-  const { config, warnings } = validateConfig((parsed ?? {}) as Record<string, unknown>, p);
-  const entry: CacheEntry = { config, configPath: p, warnings, mtimeMs: st.mtimeMs, size: st.size };
-  dirCache.set(cKey, entry);
-  return entry;
 }
 
 export function findNearestConfigSync(startDir: string): FoundConfig | null {
@@ -558,6 +608,10 @@ function validateConfig(parsed: Record<string, unknown>, where: string): { confi
     warnings.push(`${where}: autoCommit 只接受 true/false，收到 ${JSON.stringify(parsed.autoCommit)}，按 false 处理`);
   }
   merged.autoCommit = parsed.autoCommit === true;
+  if (parsed.hashlines !== undefined && typeof parsed.hashlines !== "boolean") {
+    warnings.push(`${where}: hashlines 只接受 true/false，收到 ${JSON.stringify(parsed.hashlines)}，按 false 处理`);
+  }
+  merged.hashlines = parsed.hashlines === true;
   merged.newFileLineEnding = normalizeNewFileLineEnding(parsed.newFileLineEnding, where, warnings);
   if (parsed.bashFileDump === undefined) merged.bashFileDump = DEFAULTS.bashFileDump;
   else if (typeof parsed.bashFileDump !== "boolean") {
@@ -603,37 +657,17 @@ async function loadConfigInDir(dir: string, fresh = false): Promise<CacheEntry |
   const cached = dirCache.get(cKey);
   const found = await resolveConfigPath(dir);
   if (!found) {
-    dirCache.set(cKey, null);
+    setDirCache(cKey, null);
     return null;
   }
-  const { path: p, stat: st } = found;
-  if (!fresh && cached && cached.configPath === p && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
-  let text: string;
+  const { path: p, stamp } = found;
+  if (!fresh && cached && cached.configPath === p && sameFileStamp(cached.stamp, stamp)) return cached;
   try {
-    text = await readFile(p, "utf-8");
+    return parseAndCacheConfig(cKey, p, stamp, await readFile(p, "utf-8"));
   } catch {
-    dirCache.set(cKey, null);
+    setDirCache(cKey, null);
     return null;
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(stripJsonComments(text));
-  } catch (e) {
-    // Fall back to default configuration with a warning if the JSON file is malformed, avoiding raw UTF-8 passthrough.
-    const entry: CacheEntry = {
-      config: { ...DEFAULTS },
-      configPath: p,
-      warnings: [`${p} 不是合法 JSON（${(e as Error).message}）；本次按默认值处理，请修正该文件`],
-      mtimeMs: st.mtimeMs,
-      size: st.size,
-    };
-    dirCache.set(cKey, entry);
-    return entry;
-  }
-  const { config, warnings } = validateConfig((parsed ?? {}) as Record<string, unknown>, p);
-  const entry: CacheEntry = { config, configPath: p, warnings, mtimeMs: st.mtimeMs, size: st.size };
-  dirCache.set(cKey, entry);
-  return entry;
 }
 
 export async function findNearestConfig(startDir: string, fresh = false): Promise<FoundConfig | null> {
@@ -729,6 +763,7 @@ export function resolveFileRule(absFilePath: string, found: FoundConfig): Resolv
     matchedPattern: rule?.pattern ?? null,
     newFileLineEnding: rule?.newFileLineEnding ?? config.newFileLineEnding ?? null,
     autoCommit: config.autoCommit === true,
+    hashlines: config.hashlines === true,
     warnings,
   };
 }

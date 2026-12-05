@@ -86,10 +86,10 @@ describe("宿主与插件版本核对", () => {
 });
 
 describe("扩展注册与工具调用", () => {
-  it("注册 read/write/edit/grep 四工具与 /charset-status、/charset-undo、/charset-init、/charset-scan 命令", () => {
+  it("注册 read/write/edit/apply_patch/grep 五工具与 /charset-status、/charset-undo、/charset-init、/charset-scan 命令", () => {
     const { piStub, tools, commands } = makeFakePi();
     register(piStub as never);
-    expect([...tools.keys()].sort()).toEqual(["edit", "grep", "read", "write"]);
+    expect([...tools.keys()].sort()).toEqual(["apply_patch", "edit", "grep", "read", "write"]);
     expect([...commands.keys()].sort()).toEqual(["charset-init", "charset-scan", "charset-status", "charset-undo"]);
   });
 

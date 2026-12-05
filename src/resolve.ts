@@ -1,7 +1,7 @@
 // Read and write encoding plan resolution (supports both explicit .pi-charset.json and zero-config adaptive inference).
 import { readFile } from "node:fs/promises";
 import * as path from "node:path";
-import { adaptiveVerdictFor, findNearestConfig, inferAdaptiveRule, resolveFileRule, CONFIG_FILENAME, type ResolvedConfig } from "./config";
+import { adaptiveVerdictFor, findNearestConfig, inferAdaptiveRuleAsync, resolveFileRule, CONFIG_FILENAME, type ResolvedConfig } from "./config";
 import { classifyBuffer, describeVerdict, exactRoundTrip, type Kind, type Verdict } from "./encoding/classify";
 import { isGBEncoding, normalizeEncoding } from "./encoding/converter";
 
@@ -24,7 +24,31 @@ export async function ruleFor(absFilePath: string, fresh = false): Promise<Resol
 export async function effectiveRuleFor(absFilePath: string, rawBytes?: Buffer | null, fresh = false): Promise<ResolvedConfig> {
   const explicit = await ruleFor(absFilePath, fresh);
   if (explicit) return explicit;
-  return inferAdaptiveRule(absFilePath, rawBytes);
+  return inferAdaptiveRuleAsync(absFilePath, rawBytes);
+}
+
+function classifyWithRule(raw: Buffer, rule: ResolvedConfig): Verdict {
+  // An adaptive rule was derived from these very bytes: reusing its verdict avoids double work and
+  // keeps undecodable bytes "unknown" instead of "config/undecidable" under a UTF-8 preference.
+  if (rule.adaptive) {
+    const cached = adaptiveVerdictFor(raw);
+    if (cached) return cached;
+  }
+  return classifyBuffer(raw, {
+    sourceEncoding: rule.sourceEncoding,
+    autoCandidates: rule.autoCandidates,
+    force: rule.force,
+  });
+}
+
+function rejectWrite(
+  rule: ResolvedConfig,
+  kind: WritePlan["kind"],
+  verdict: Verdict | null,
+  reject: string,
+  warnings: string[],
+): WritePlan {
+  return { encoding: null, rule, kind, verdict, addBom: "", reject, warnings, transcoding: false };
 }
 
 export interface ReadPlan {
@@ -51,15 +75,7 @@ export async function resolveReadPlan(absFilePath: string, preloadedRaw?: Buffer
       warnings: [...rule.warnings],
     };
   }
-  // An adaptive rule was derived from these very bytes: its verdict already carries the inferred preference,
-  // and reusing it also keeps undecodable bytes "unknown" instead of "config/undecidable" under a UTF-8 pref.
-  const verdict = rule.adaptive && raw
-    ? (adaptiveVerdictFor(raw) ?? classifyBuffer(raw, { sourceEncoding: rule.sourceEncoding, autoCandidates: rule.autoCandidates, force: rule.force }))
-    : classifyBuffer(raw, {
-        sourceEncoding: rule.sourceEncoding,
-        autoCandidates: rule.autoCandidates,
-        force: rule.force,
-      });
+  const verdict = classifyWithRule(raw, rule);
   const warnings = [...rule.warnings];
 
   let readEncoding = verdict.encoding;
@@ -121,13 +137,6 @@ function bomFlagFor(encoding: string, verdict: Verdict | null, content: string):
   return "";
 }
 
-function bomBytes(flag: WritePlan["addBom"]): Buffer {
-  if (flag === "utf8") return Buffer.from([0xef, 0xbb, 0xbf]);
-  if (flag === "utf16le") return Buffer.from([0xff, 0xfe]);
-  if (flag === "utf16be") return Buffer.from([0xfe, 0xff]);
-  return Buffer.alloc(0);
-}
-
 export async function resolveWritePlan(
   absFilePath: string,
   content: string,
@@ -136,15 +145,7 @@ export async function resolveWritePlan(
   const raw = preloadedRaw !== undefined ? preloadedRaw : await readRawOrNull(absFilePath);
   const rule = await effectiveRuleFor(absFilePath, raw);
   const warnings = [...rule.warnings];
-  // Reusing the adaptive verdict keeps undecidable bytes "unknown" here too, so Gate 3 rejects the write
-  // instead of treating them as decodable under the rule's UTF-8 preference.
-  const verdict = raw === null ? null
-    : rule.adaptive ? (adaptiveVerdictFor(raw) ?? classifyBuffer(raw, { sourceEncoding: rule.sourceEncoding, autoCandidates: rule.autoCandidates, force: rule.force }))
-    : classifyBuffer(raw, {
-        sourceEncoding: rule.sourceEncoding,
-        autoCandidates: rule.autoCandidates,
-        force: rule.force,
-      });
+  const verdict = raw === null ? null : classifyWithRule(raw, rule);
   const targetFromConfig = normalizeEncoding(rule.writeEncoding || rule.sourceEncoding);
 
   // New files and pure-ASCII files use the configured or sibling-inferred write target for their scope.
@@ -163,65 +164,41 @@ export async function resolveWritePlan(
   }
 
   if (verdict.kind === "binary") {
-    return {
-      encoding: null,
-      rule,
-      kind: "binary",
-      verdict,
-      addBom: "",
-      reject:
-        `拒绝写入 ${absFilePath}：文件前 8192 字节内含 NUL，判定为二进制（binary）。` +
+    return rejectWrite(
+      rule, "binary", verdict,
+      `拒绝写入 ${absFilePath}：文件前 8192 字节内含 NUL，判定为二进制（binary）。` +
         `若确为文本文件（如含 NUL 的多字节编码如 UTF-16/32），请核对编码并为文本添加对应 BOM（如 UTF-16LE/BE BOM），或通过编辑器将其另存为受支持的带 BOM 文本后再操作。`,
       warnings,
-      transcoding: false,
-    };
+    );
   }
 
   // Reject writes when force-decoding produced U+FFFD and the replacement character would be written back to a GB encoding.
   if (verdict.kind === "config" && rule.force && verdict.hasFffd && content.includes("\ufffd")) {
-    return {
-      encoding: null,
-      rule,
-      kind: "config",
-      verdict,
-      addBom: "",
-      reject:
-        `拒写 ${absFilePath}：待写入内容含 U+FFFD（替换字符），目标编码 ${targetFromConfig} 无法无损表示。` +
+    return rejectWrite(
+      rule, "config", verdict,
+      `拒写 ${absFilePath}：待写入内容含 U+FFFD（替换字符），目标编码 ${targetFromConfig} 无法无损表示。` +
         `请核对配置中的 encoding 是否与文件实际编码一致，或移除 force 由字节判定处理。`,
       warnings,
-      transcoding: false,
-    };
+    );
   }
   if (verdict.kind === "unknown") {
     if (rule.force && verdict.bom) {
       // A BOM is the file's own encoding declaration; a body that fails to decode under it means the
       // on-disk bytes are damaged. force declares an encoding for undecidable files, not a repair tool.
-      return {
-        encoding: null,
-        rule,
-        kind: "unknown",
-        verdict,
-        addBom: "",
-        reject:
-          `拒绝写入 ${absFilePath}：文件带 BOM 但按该编码校验失败（磁盘字节已损坏或被截断）。` +
+      return rejectWrite(
+        rule, "unknown", verdict,
+        `拒绝写入 ${absFilePath}：文件带 BOM 但按该编码校验失败（磁盘字节已损坏或被截断）。` +
           `"force": true 不能覆盖文件自身的 BOM 声明；请先修复文件或人工确认实际编码后重试。`,
         warnings,
-        transcoding: false,
-      };
+      );
     }
     if (rule.force && content.includes("\ufffd")) {
-      return {
-        encoding: null,
-        rule,
-        kind: "unknown",
-        verdict,
-        addBom: "",
-        reject:
-          `拒写 ${absFilePath}：待写入内容含 U+FFFD（替换字符），写入将把原始损坏字节永久固化为替换字符。` +
+      return rejectWrite(
+        rule, "unknown", verdict,
+        `拒写 ${absFilePath}：待写入内容含 U+FFFD（替换字符），写入将把原始损坏字节永久固化为替换字符。` +
           `请先核对文件真实内容后再修改。`,
         warnings,
-        transcoding: false,
-      };
+      );
     }
     if (rule.force) {
       warnings.push(`force=true 跳过 unknown 判定，按 ${targetFromConfig} 写出`);
@@ -236,36 +213,24 @@ export async function resolveWritePlan(
         transcoding: true,
       };
     }
-    return {
-      encoding: null,
-      rule,
-      kind: "unknown",
-      verdict,
-      addBom: "",
-      reject:
-        `拒绝写入 ${absFilePath}：字节判定为 UNKNOWN（非合法 UTF-8，且无法通过候选编码 ` +
+    return rejectWrite(
+      rule, "unknown", verdict,
+      `拒绝写入 ${absFilePath}：字节判定为 UNKNOWN（非合法 UTF-8，且无法通过候选编码 ` +
         `${(rule.autoCandidates || []).join("/")} 无损回环）。请确认文件编码后在 ` +
         `"${CONFIG_FILENAME}" 中添加 {"pattern":"<glob>","encoding":"<编码>","force":true}。`,
       warnings,
-      transcoding: false,
-    };
+    );
   }
 
   // Bytes that round-trip under more than one encoding family cannot be told apart; new non-ASCII
   // content would be encoded in a possibly wrong codec and silently mix encodings inside the file.
   if (verdict.crossFamilyAmbiguous && rule.adaptive && /[^\x00-\x7f]/.test(content)) {
-    return {
-      encoding: null,
-      rule,
-      kind: "unknown",
-      verdict,
-      addBom: "",
-      reject:
-        `拒写 ${absFilePath}：字节同时可按多个编码家族无损往返（${verdict.candidates.join("、")}），无法确定真实编码；` +
+    return rejectWrite(
+      rule, "unknown", verdict,
+      `拒写 ${absFilePath}：字节同时可按多个编码家族无损往返（${verdict.candidates.join("、")}），无法确定真实编码；` +
         `写入含非 ASCII 的内容可能造成混合编码。纯 ASCII 内容可以安全写入；其他内容请在 ${CONFIG_FILENAME} 中为该路径声明 "encoding"。`,
       warnings,
-      transcoding: false,
-    };
+    );
   }
 
   // Keep existing UTF-8 files as UTF-8 unless force: true or protectUtf8: false is set.
@@ -346,20 +311,14 @@ export async function resolveWritePlan(
     }
   }
   if (verdict.kind === "cjk" && !rule.force && !exactRoundTrip(raw!, encoding)) {
-    return {
-      encoding: null,
-      rule,
-      kind: verdict.kind,
-      verdict,
-      addBom: "",
-      reject:
-        `拒写 ${absFilePath}：磁盘字节判定为 ${verdict.encoding}，目标写编码 ${encoding}` +
+    return rejectWrite(
+      rule, verdict.kind, verdict,
+      `拒写 ${absFilePath}：磁盘字节判定为 ${verdict.encoding}，目标写编码 ${encoding}` +
         `${rule.matchedPattern ? `（来自 override "${rule.matchedPattern}"）` : `（来自 ${rule.configDir} 配置）`}无法无损表示原文件字节（逐字节回环不相等）。` +
         `建议：${isGBEncoding(encoding) && encoding.toUpperCase() !== "GB18030" ? "将 writeEncoding 改为 GB18030（GBK 超集，原 GBK 字节不变）" : `将该 override 的 encoding 改为 ${verdict.encoding}`}；` +
         `若需强制转换，请在该 pattern 上设置 "force": true。`,
       warnings,
-      transcoding: false,
-    };
+    );
   }
   let baselineEncoding: string;
   if (verdict.kind !== "config") baselineEncoding = verdict.encoding;

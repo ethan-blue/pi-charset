@@ -9,23 +9,34 @@
 // as scripts and deliberately absent here.
 import iconv from "iconv-lite";
 
-function decodeRange(firstLead: number, lastLead: number, firstTrail: number, lastTrail: number, lastLeadTrailEnd: number, encoding: string): Set<string> {
-  const out = new Set<string>();
+function decodeRange(firstLead: number, lastLead: number, firstTrail: number, lastTrail: number, lastLeadTrailEnd: number, encoding: string): string[] {
+  // Batch all 2-byte pairs into one buffer so iconv.decode runs once per table instead of ~12,000 times at import.
+  const bytes: number[] = [];
   for (let lead = firstLead; lead <= lastLead; lead++) {
     const trailEnd = lead === lastLead ? lastLeadTrailEnd : lastTrail;
     for (let trail = firstTrail; trail <= trailEnd; trail++) {
       if (encoding === "Big5" && trail >= 0x80 && trail <= 0xa0) continue;
-      const ch = iconv.decode(Buffer.from([lead, trail]), encoding);
-      if (ch && !ch.includes("\ufffd")) out.add(ch);
+      bytes.push(lead, trail);
     }
+  }
+  const out: string[] = [];
+  for (const ch of iconv.decode(Buffer.from(bytes), encoding)) {
+    if (ch !== "\ufffd") out.push(ch);
   }
   return out;
 }
 
-export const COMMON_HAN: ReadonlySet<string> = new Set([
-  ...decodeRange(0xb0, 0xd7, 0xa1, 0xfe, 0xf9, "GB2312"),
-  ...decodeRange(0xa4, 0xc6, 0x40, 0xfe, 0x7e, "Big5"),
-]);
+let _commonHan: ReadonlySet<string> | null = null;
+/** Lazily built set of common GB2312 Level-1 + Big5 Han characters; zero cost for pure UTF-8/ASCII files. */
+export function getCommonHan(): ReadonlySet<string> {
+  if (!_commonHan) {
+    _commonHan = new Set([
+      ...decodeRange(0xb0, 0xd7, 0xa1, 0xfe, 0xf9, "GB2312"),
+      ...decodeRange(0xa4, 0xc6, 0x40, 0xfe, 0x7e, "Big5"),
+    ]);
+  }
+  return _commonHan;
+}
 
 export const TOP_HAN: ReadonlySet<string> = new Set(Array.from(
   // Frequent simplified characters: function words, pronouns, time, common verbs and nouns.

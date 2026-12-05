@@ -1,18 +1,15 @@
 // Conditional system prompt injection: injects ENCODING_NOTE only when a configuration file applies to the current working tree.
 import { findNearestConfig, CONFIG_FILENAME } from "./config";
-import { existsSync, promises as fsp } from "node:fs";
+import { promises as fsp } from "node:fs";
 import * as path from "node:path";
 
-export const ENCODING_NOTE = `Encoding (a \`${CONFIG_FILENAME}\` applies here): \`read\`/\`write\`/\`edit\`/\`grep\` convert per file by deterministic byte classification — no guessing, no subprocess.
-Existing files keep their own on-disk encoding; UTF-8 files are protected from being down-converted; a character the target encoding cannot represent fails loudly instead of turning into \`?\`. Never \`iconv\` a file or re-save it as UTF-8.
-If a read reports \`[encoding: UNKNOWN]\` or a write is refused: stop and ask the user which encoding is correct — do not guess and do not convert by hand.`;
+export const ENCODING_NOTE = `Encoding (\`${CONFIG_FILENAME}\`): file tools use deterministic byte classification. Existing encodings are preserved, UTF-8 files are protected, unencodable text fails loudly (never \`iconv\`). On \`[encoding: UNKNOWN]\` or refusal, stop and ask the user.`;
 
 const SCAN_SKIP_DIRS = new Set(["node_modules", ".git", ".svn", ".hg", "target", "build", "dist", ".next"]);
 const SCAN_MAX_DIRS = 400;
 
 export async function configAppliesTo(cwd: string): Promise<boolean> {
   if (await findNearestConfig(cwd)) return true;
-  if (existsSync(path.join(cwd, CONFIG_FILENAME))) return true;
   let visited = 0;
   const stack: Array<{ dir: string; depth: number }> = [{ dir: cwd, depth: 0 }];
   while (stack.length && visited < SCAN_MAX_DIRS) {

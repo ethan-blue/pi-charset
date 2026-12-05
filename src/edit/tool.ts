@@ -1,16 +1,19 @@
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { Type } from "typebox";
 import { Box, Spacer, Text } from "@earendil-works/pi-tui";
 import { createEditToolDefinition, generateDiffString, generateUnifiedPatch, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
-  checkEditAbort, prepareEdit, commitPlanLocked, withPathLock, type ReadScope,
+  checkEditAbort, prepareEditWithPlan, commitPlanLocked, withPathLock, type ReadScope,
 } from "../operations";
 import { renderEditPreview, type PreviewState } from "../edit-preview";
-import type { PlannedText } from "./plan";
+import { planEdits, planWholeFile, type EditReplacement, type PlannedText } from "./plan";
+import { formatUpdatedHashlines, planHashlineEdits, type HashlineOp } from "./hashline";
+import { planPatchEdits } from "./patch";
 import { EditError, lineAt } from "./diagnostics";
 
-function resolveEditPath(input: string, cwd: string): string {
+export function resolveEditPath(input: string, cwd: string): string {
   let file = input.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").replace(/^@/, "");
   if (process.platform === "win32") {
     const drive = file.includes("\\") ? null : file.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
@@ -27,7 +30,200 @@ function resolveEditPath(input: string, cwd: string): string {
 
 const MAX_PREVIEWS = 8;
 const DISPLAY_LIMIT = 32 * 1024;
+const DIFF_CONTEXT = 4;
+const WINDOW_PAD = 6;
+const WINDOW_THRESHOLD = 16 * 1024;
 const normalize = (text: string) => text.replace(/\r\n/g, "\n");
+
+function countNewlines(text: string, from = 0, to = text.length): number {
+  let n = 0;
+  for (let p = text.indexOf("\n", from); p !== -1 && p < to; p = text.indexOf("\n", p + 1)) n++;
+  return n;
+}
+
+interface DiffWindow {
+  oldStartLine: number; // 1-based inclusive
+  oldEndLine: number;   // 1-based inclusive
+  newStartLine: number; // 1-based inclusive
+  charStart: number;
+  charEnd: number;
+  reachesEof: boolean;
+  ranges: PlannedText["ranges"][number][];
+}
+
+/**
+ * Locate line-aligned windows around `plan.ranges` in a single zero-copy scan of `plan.before`.
+ * Uses O(WINDOW_PAD) memory regardless of file size.
+ */
+function locateWindows(plan: PlannedText): { windows: DiffWindow[]; maxLines: number } {
+  const src = plan.before;
+  const len = src.length;
+  const ranges = plan.ranges;
+
+  // Ring buffer storing the char start offset of the last (WINDOW_PAD + 1) lines.
+  const keep = WINDOW_PAD + 1;
+  const recentStarts: number[] = [0];
+  let curLine = 1;
+  let lineStart = 0;
+
+  const advanceTo = (targetOffset: number) => {
+    while (lineStart <= targetOffset) {
+      const nl = src.indexOf("\n", lineStart);
+      if (nl === -1 || nl >= targetOffset) break;
+      lineStart = nl + 1;
+      curLine++;
+      recentStarts.push(lineStart);
+      if (recentStarts.length > keep) recentStarts.shift();
+    }
+  };
+
+  const advanceLines = (count: number): { endOffset: number; endLine: number; eof: boolean } => {
+    let rem = count;
+    let p = lineStart;
+    let l = curLine;
+    while (true) {
+      const nl = src.indexOf("\n", p);
+      if (nl === -1) return { endOffset: len, endLine: l, eof: true };
+      if (rem === 0) return { endOffset: nl + 1, endLine: l, eof: nl + 1 === len };
+      p = nl + 1;
+      l++;
+      rem--;
+    }
+  };
+
+  const rawWindows: Omit<DiffWindow, "newStartLine">[] = [];
+  for (const r of ranges) {
+    advanceTo(r.start);
+    const backIdx = Math.max(0, recentStarts.length - 1 - WINDOW_PAD);
+    const backSteps = recentStarts.length - 1 - backIdx;
+    const wStartLine = curLine - backSteps;
+    const wCharStart = recentStarts[backIdx];
+
+    // If range ends right after a newline, the affected old line is the line containing r.end (or the preceding line if r.end === r.start).
+    advanceTo(r.end);
+    const tail = advanceLines(WINDOW_PAD);
+    const prev = rawWindows[rawWindows.length - 1];
+    // Merge windows whose untouched gap would be small enough to share context or touch in Diff.diffLines.
+    if (prev && wStartLine <= prev.oldEndLine + DIFF_CONTEXT * 2 + 2) {
+      prev.oldEndLine = Math.max(prev.oldEndLine, tail.endLine);
+      prev.charEnd = Math.max(prev.charEnd, tail.endOffset);
+      prev.reachesEof = prev.reachesEof || tail.eof;
+      prev.ranges.push(r);
+    } else {
+      rawWindows.push({
+        oldStartLine: wStartLine,
+        oldEndLine: tail.endLine,
+        charStart: wCharStart,
+        charEnd: tail.endOffset,
+        reachesEof: tail.eof,
+        ranges: [r],
+      });
+    }
+  }
+
+  // Finish counting newlines to get exact total line counts for both before and after.
+  const remainingNewlines = countNewlines(src, lineStart, len);
+  const totalBeforeLines = curLine + remainingNewlines;
+  let lineDelta = 0;
+  const windows: DiffWindow[] = [];
+  for (const w of rawWindows) {
+    windows.push({ ...w, newStartLine: w.oldStartLine + lineDelta });
+    for (const r of w.ranges) {
+      lineDelta += countNewlines(r.text) - countNewlines(src, r.start, r.end);
+    }
+  }
+  const totalAfterLines = totalBeforeLines + lineDelta;
+  return { windows, maxLines: Math.max(totalBeforeLines, totalAfterLines) };
+}
+
+/**
+ * Build diff and unified patch over only the changed windows of `plan`, producing output identical to
+ * full-file `generateDiffString` + `generateUnifiedPatch` while avoiding O(file) copies and Myers diffs.
+ */
+export function buildWindowedEditDiff(file: string, plan: PlannedText) {
+  const { windows, maxLines } = locateWindows(plan);
+  const targetWidth = String(maxLines).length;
+  const diffParts: string[] = [];
+  const patchHunks: string[] = [];
+  let firstChangedLine: number | undefined;
+  let prevEndedWithEllipsis = false;
+  let lastEmittedReachesEof = false;
+
+  for (let wi = 0; wi < windows.length; wi++) {
+    const w = windows[wi];
+    const oldRaw = plan.before.slice(w.charStart, w.charEnd);
+    const newChunks: string[] = [];
+    let pos = w.charStart;
+    for (const r of w.ranges) {
+      newChunks.push(plan.before.slice(pos, r.start), r.text);
+      pos = r.end;
+    }
+    newChunks.push(plan.before.slice(pos, w.charEnd));
+    const oldWin = normalize(oldRaw);
+    const newWin = normalize(newChunks.join(""));
+    if (oldWin === newWin) continue;
+    lastEmittedReachesEof = w.reachesEof;
+
+    const oldOff = w.oldStartLine - 1;
+    const newOff = w.newStartLine - 1;
+    const winDiff = generateDiffString(oldWin, newWin, DIFF_CONTEXT);
+    if (winDiff.firstChangedLine !== undefined && firstChangedLine === undefined) {
+      firstChangedLine = winDiff.firstChangedLine + newOff;
+    }
+
+    if (winDiff.diff) {
+      const lines = winDiff.diff.split("\n");
+      const hasLeadingEllipsis = /^\s+\.\.\.$/.test(lines[0]);
+      const hasTrailingEllipsis = /^\s+\.\.\.$/.test(lines[lines.length - 1]);
+      if (diffParts.length === 0) {
+        if (w.oldStartLine > 1 && !hasLeadingEllipsis) {
+          diffParts.push(` ${"".padStart(targetWidth, " ")} ...`);
+        }
+      } else if (!prevEndedWithEllipsis && !hasLeadingEllipsis) {
+        diffParts.push(` ${"".padStart(targetWidth, " ")} ...`);
+      } else if (prevEndedWithEllipsis && hasLeadingEllipsis) {
+        lines.shift();
+      }
+      for (const line of lines) {
+        if (/^\s+\.\.\.$/.test(line)) {
+          diffParts.push(` ${"".padStart(targetWidth, " ")} ...`);
+          continue;
+        }
+        const m = /^([ +-])(\s*\d+) (.*)$/.exec(line);
+        if (!m) {
+          diffParts.push(line);
+          continue;
+        }
+        const sign = m[1];
+        const num = Number(m[2].trim()) + (sign === "+" ? newOff : oldOff);
+        diffParts.push(`${sign}${String(num).padStart(targetWidth, " ")} ${m[3]}`);
+      }
+      prevEndedWithEllipsis = hasTrailingEllipsis;
+    }
+
+    const winPatch = generateUnifiedPatch(file, oldWin, newWin, DIFF_CONTEXT);
+    const headerEnd = winPatch.indexOf("@@");
+    if (headerEnd !== -1) {
+      const body = winPatch.slice(headerEnd).replace(
+        /^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@/gm,
+        (_, a, aCount = "", b, bCount = "") => `@@ -${Number(a) + oldOff}${aCount} +${Number(b) + newOff}${bCount} @@`,
+      );
+      patchHunks.push(body);
+    }
+  }
+
+  if (diffParts.length > 0 && !lastEmittedReachesEof && !prevEndedWithEllipsis) {
+    diffParts.push(` ${"".padStart(targetWidth, " ")} ...`);
+  }
+
+  const diff = diffParts.join("\n");
+  const patch = patchHunks.length ? `--- ${file}\n+++ ${file}\n${patchHunks.join("")}` : "";
+  return {
+    diff: diff.length <= DISPLAY_LIMIT ? diff : "Diff omitted: exceeds display limit.",
+    patch: patch.length <= DISPLAY_LIMIT ? patch : "",
+    firstChangedLine,
+  };
+}
 
 export function buildEditDiff(file: string, plan: PlannedText) {
   if (!plan.changed) return { diff: "", patch: "", firstChangedLine: undefined };
@@ -35,6 +231,9 @@ export function buildEditDiff(file: string, plan: PlannedText) {
   if (touched > DISPLAY_LIMIT) {
     return { diff: "Diff omitted: edited text exceeds display limit.", patch: "",
       firstChangedLine: lineAt(plan.before, plan.ranges[0].start) };
+  }
+  if (plan.before.length > WINDOW_THRESHOLD) {
+    return buildWindowedEditDiff(file, plan);
   }
   const before = normalize(plan.before);
   const after = normalize(plan.after);
@@ -47,27 +246,102 @@ export function buildEditDiff(file: string, plan: PlannedText) {
   };
 }
 
+const hashlineOpSchema = Type.Object({
+  op: Type.String({ enum: ["replace", "delete", "insert_after", "insert_before"] }),
+  start: Type.Optional(Type.String()),
+  end: Type.Optional(Type.String()),
+  anchor: Type.Optional(Type.String()),
+  content: Type.Optional(Type.String()),
+});
+
+export const charsetEditSchema = Type.Object({
+  path: Type.String(),
+  edits: Type.Optional(
+    Type.Array(
+      Type.Object({
+        oldText: Type.String(),
+        newText: Type.String(),
+      }),
+      { description: "Exact unique Search/Replace" },
+    ),
+  ),
+  hashlines: Type.Optional(Type.Array(hashlineOpSchema, { description: "<line>:<2-hex> line edits" })),
+  patch: Type.Optional(Type.String({ description: "Unified/Codex/Aider patch" })),
+  wholeFile: Type.Optional(Type.String({ description: "Full replacement" })),
+});
+
+export interface CharsetEditInput {
+  path: string;
+  edits?: EditReplacement[];
+  hashlines?: HashlineOp[];
+  patch?: string;
+  wholeFile?: string;
+}
+
+type EditMode = "edits" | "hashlines" | "patch" | "wholeFile";
+
+function selectPlanner(input: CharsetEditInput): { mode: EditMode; plan: (before: string) => PlannedText } {
+  const modes: EditMode[] = [];
+  if (input.edits !== undefined) modes.push("edits");
+  if (input.hashlines !== undefined) modes.push("hashlines");
+  if (input.patch !== undefined) modes.push("patch");
+  if (input.wholeFile !== undefined) modes.push("wholeFile");
+  if (modes.length === 0) {
+    throw new EditError("INVALID_INPUT", "Provide exactly one of edits (Search/Replace), hashlines, patch, or wholeFile.");
+  }
+  if (modes.length > 1) {
+    throw new EditError("INVALID_INPUT", `Only one edit mode may be provided per call (got ${modes.join(", ")}).`);
+  }
+  const mode = modes[0];
+  if (mode === "edits") return { mode, plan: (before) => planEdits(before, input.edits!) };
+  if (mode === "hashlines") return { mode, plan: (before) => planHashlineEdits(before, input.hashlines!) };
+  if (mode === "patch") return { mode, plan: (before) => planPatchEdits(before, input.patch!) };
+  return { mode, plan: (before) => planWholeFile(before, input.wholeFile!) };
+}
+
+function hasEditPayload(args: CharsetEditInput | undefined): boolean {
+  if (!args) return false;
+  return (
+    (Array.isArray(args.edits) && args.edits.length > 0) ||
+    (Array.isArray(args.hashlines) && args.hashlines.length > 0) ||
+    (typeof args.patch === "string" && args.patch.length > 0) ||
+    typeof args.wholeFile === "string"
+  );
+}
+
 export function createCharsetEditDefinition(cwd: string, scope: ReadScope) {
   const host = createEditToolDefinition(cwd);
-  type Input = Parameters<typeof host.execute>[1];
-  function prepare(input: unknown): Input {
+  function prepare(input: unknown): CharsetEditInput {
     const copy = input && typeof input === "object" ? { ...input } as Record<string, unknown> : input;
     if (copy && typeof copy === "object" && "file_path" in copy && !("path" in copy)) {
       Object.assign(copy, { path: copy.file_path });
     }
-    return (host.prepareArguments?.(copy) ?? copy) as Input;
+    // Only delegate to host.prepareArguments for legacy Search/Replace payloads so new modes are preserved verbatim.
+    if (copy && typeof copy === "object" && !("hashlines" in copy) && !("patch" in copy) && !("wholeFile" in copy)) {
+      return (host.prepareArguments?.(copy) ?? copy) as CharsetEditInput;
+    }
+    return copy as CharsetEditInput;
   }
-  async function compute(absolutePath: string, input: Input) {
-    const prepared = await prepareEdit(absolutePath, input.edits, scope);
-    return { prepared, ...buildEditDiff(input.path, prepared.plan) };
+  async function compute(absolutePath: string, input: CharsetEditInput) {
+    const { mode, plan } = selectPlanner(input);
+    const prepared = await prepareEditWithPlan(absolutePath, plan, scope);
+    return { mode, prepared, ...buildEditDiff(input.path, prepared.plan) };
   }
   type PreviewEntry = { key: string; epoch: number; result: ReturnType<typeof compute> };
   const previews = new Map<string, PreviewEntry>();
   const executed = new WeakSet<object>();
-  const keyFor = (absolutePath: string, input: Input) => JSON.stringify([absolutePath, input.edits]);
+  // OMP-inspired Noop-Loop Guard: detects repeated identical no-op edits against the same file version.
+  const lastNoop = new Map<string, { key: string; version: string }>();
+  const keyFor = (absolutePath: string, input: CharsetEditInput) =>
+    JSON.stringify([absolutePath, input.edits, input.hashlines, input.patch, input.wholeFile]);
   return {
     ...host,
-    prepareArguments: prepare,
+    description:
+      "Edit one file (pick one mode): hashlines (preferred with <line>:<2-hex> anchors; returns updated anchors), edits (exact unique Search/Replace), patch (unified/Codex/Aider), or wholeFile.",
+    promptSnippet: "Edit one file (hashlines, edits[], patch, wholeFile)",
+    promptGuidelines: undefined,
+    parameters: charsetEditSchema as unknown as typeof host.parameters,
+    prepareArguments: prepare as unknown as typeof host.prepareArguments,
     async execute(toolCallId, input, signal, _onUpdate, context) {
       checkEditAbort(signal);
       const args = prepare(input);
@@ -82,15 +356,39 @@ export function createCharsetEditDefinition(cwd: string, scope: ReadScope) {
         if (scope.epoch !== epoch || (cached?.key === key && cached.epoch !== epoch)) {
           throw new EditError("STALE_PLAN", "Session changed before execution; start a new edit.");
         }
-        const { prepared, diff, patch, firstChangedLine } = cached?.key === key
+        const { mode, prepared, diff, patch, firstChangedLine } = cached?.key === key
           ? await cached.result : await compute(target, args);
         await commitPlanLocked(prepared, scope, epoch, signal);
         const status = prepared.plan.changed ? "applied" : "unchanged";
+        const prevNoop = lastNoop.get(prepared.snapshot.key);
+        let noopLoop = false;
+        if (status === "applied") {
+          lastNoop.delete(prepared.snapshot.key);
+        } else {
+          noopLoop = prevNoop?.key === key && prevNoop.version === prepared.snapshot.version;
+          lastNoop.set(prepared.snapshot.key, { key, version: prepared.snapshot.version });
+        }
+        let replyText: string;
+        if (status === "applied") {
+          if (mode === "hashlines") {
+            const upd = formatUpdatedHashlines(prepared.plan);
+            const delta = upd.lineDelta ? `, Δ${upd.lineDelta > 0 ? "+" : ""}${upd.lineDelta} lines` : "";
+            const header = `Updated ${args.path} (${prepared.plan.ranges.length} block(s)${delta}).`;
+            const body = upd.lines.length
+              ? `\n${upd.lines.join("\n")}${upd.omitted ? `\n... (+${upd.omitted} more lines)` : ""}`
+              : "";
+            replyText = header + body;
+          } else {
+            replyText = `Successfully replaced ${prepared.plan.ranges.length} block(s) in ${args.path}.`;
+          }
+        } else if (noopLoop) {
+          replyText = `[NOOP_LOOP] Repeated identical no-op edit on ${args.path}; file already matches this state. Re-read or change your edit.`;
+        } else {
+          replyText = `No changes needed in ${args.path}; file was not rewritten.`;
+        }
         return {
-          content: [{ type: "text", text: status === "applied"
-            ? `Successfully replaced ${prepared.plan.ranges.length} block(s) in ${args.path}.`
-            : `No changes needed in ${args.path}; file was not rewritten.` }],
-          details: { diff, patch, firstChangedLine, status, editCount: prepared.plan.ranges.length },
+          content: [{ type: "text", text: replyText }],
+          details: { diff, patch, firstChangedLine, status, mode, noopLoop, editCount: prepared.plan.ranges.length },
         };
       });
     },
@@ -100,7 +398,7 @@ export function createCharsetEditDefinition(cwd: string, scope: ReadScope) {
       if (typeof args?.path === "string") {
         try { target = resolveEditPath(args.path, context.cwd || cwd); } catch { /* Execute reports invalid paths. */ }
       }
-      const key = target && Array.isArray(args.edits) && args.edits.length > 0 ? keyFor(target, args) : undefined;
+      const key = target && hasEditPayload(args) ? keyFor(target, args) : undefined;
       return renderEditPreview(args?.path, key, async () => {
         if (executed.has(context.state) || !context.toolCallId ||
           (!previews.has(context.toolCallId) && previews.size >= MAX_PREVIEWS)) return {};
