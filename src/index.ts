@@ -24,6 +24,7 @@ import { clearClassifyCache, containsNul } from "./encoding/classify";
 import { detectSupportedImageMimeType } from "./encoding/mime";
 import { readPiShellSettings } from "./pi-settings";
 import { makeTranscodingShellOperations, _resetOsEncodingCache } from "./shell";
+import { evaluateShellGuard } from "./shell-guard";
 import { systemNoteFor } from "./sysnote";
 import { clearEncodingNotes, drainEncodingNotes, drainShellNotes, pushEncodingNote, notesToSuffix } from "./notify";
 import { runCharsetInit, runCharsetScan, PRESET_TEMPLATES } from "./scaffold";
@@ -275,6 +276,23 @@ export default function (pi: ExtensionAPI) {
     const note = await noteOnce();
     if (!note) return undefined;
     return { systemPrompt: event.systemPrompt + "\n\n" + note };
+  });
+
+  pi.on("tool_call", async (event, ctx) => {
+    if (event.toolName !== "bash" && event.toolName !== "powershell") return undefined;
+    const input = (event.input ?? {}) as Record<string, unknown>;
+    const command = typeof input.command === "string" ? input.command : "";
+    if (!command) return undefined;
+    const baseCwd = ctx?.cwd || cwd;
+    const verdict = await evaluateShellGuard(command, baseCwd);
+    if (verdict.action === "block") {
+      ctx?.ui?.notify?.(verdict.reason!, "warning");
+      return { block: true, reason: verdict.reason };
+    }
+    if (verdict.action === "warn" && verdict.reason) {
+      ctx?.ui?.notify?.(verdict.reason, "warning");
+    }
+    return undefined;
   });
 
   pi.on("tool_result", async (event, ctx) => {

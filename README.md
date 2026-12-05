@@ -19,7 +19,7 @@ English | [简体中文](./README.zh-CN.md)
 
 For an existing GBK project, run `/charset-init --dry-run` (or `/charset-init embedded-c --dry-run`) inside Pi to review the suggested rules before generating `.pi-charset.json`. Keep `unmappable: "error"` and `verifyWrite: true`: characters that GBK cannot represent should stop a write rather than turn into `?`.
 
-Use Pi's `read`, `edit`, and `write` tools for source changes. Shell redirection and external formatters bypass this extension. After installation, run `/charset-status`, edit a small tracked file, and inspect the diff in your usual editor before wider use.
+Use Pi's `read`, `edit`, `apply_patch`, and `write` tools for source changes. By default (`"shellGuard": "block"` when `.pi-charset.json` applies, or automatically in zero-config non-UTF-8 directories), `pi-charset` also hooks Pi's `tool_call` event to block accidental shell bypasses (`python -c` file writes/`chardet`, `iconv`, `dos2unix`, `sed -i`, `perl -pi`, `node -e writeFile*`, PowerShell `Set-Content`/`Out-File`/`[IO.File]::WriteAll*`, and source redirects) before execution, steering the agent back to encoding-safe tools (set `"shellGuard": "warn"` or `"off"` to relax). After installation, run `/charset-status`, edit a small tracked file, and inspect the diff in your usual editor before wider use.
 
 Byte detection is not proof of an encoding: GBK and GB18030 overlap, and some bytes also decode under other encodings. For a project that requires GBK, declare GBK explicitly instead of relying on inference, especially for new or ASCII-only files. This extension prevents new encoding damage; it cannot reconstruct text that was already saved as question marks or mojibake.
 

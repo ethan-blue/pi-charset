@@ -38,6 +38,7 @@ async function resolveConfigPath(dir: string): Promise<{ path: string; stamp: Fi
 export type ReadStrategy = "auto" | "config";
 export type UnmappableStrategy = "error" | "escape" | "drop-to-gb18030";
 export type NewFileLineEnding = "CRLF" | "LF";
+export type ShellGuardMode = "block" | "warn" | "off";
 
 function normalizeNewFileLineEnding(raw: unknown, where: string, warnings: string[]): NewFileLineEnding | undefined {
   if (raw === undefined) return undefined;
@@ -76,6 +77,8 @@ export interface EncodingConfig {
   autoCommit?: boolean;
   /** Opt-in: annotate text lines returned by read with `<line>:<2-hex>|` Hashline anchors. */
   hashlines?: boolean;
+  /** Guard bash/powershell against encoding-corrupting file writes (python -c, iconv, sed -i, Set-Content, redirects). Default: "block". */
+  shellGuard?: ShellGuardMode;
   newFileLineEnding?: NewFileLineEnding;
   overrides?: OverrideRule[];
 }
@@ -130,6 +133,7 @@ interface ConfigDefaults {
   bashFileDump: boolean;
   autoCommit: boolean;
   hashlines: boolean;
+  shellGuard: ShellGuardMode;
 }
 
 const DEFAULTS: ConfigDefaults = {
@@ -143,6 +147,7 @@ const DEFAULTS: ConfigDefaults = {
   bashFileDump: true,
   autoCommit: false,
   hashlines: false,
+  shellGuard: "block",
 };
 
 const NARROW_CJK_ORDER = ["GBK", "Big5", "Shift_JIS", "EUC-KR", "EUC-JP", "GB18030"] as const;
@@ -612,6 +617,14 @@ function validateConfig(parsed: Record<string, unknown>, where: string): { confi
     warnings.push(`${where}: hashlines 只接受 true/false，收到 ${JSON.stringify(parsed.hashlines)}，按 false 处理`);
   }
   merged.hashlines = parsed.hashlines === true;
+  if (parsed.shellGuard === undefined) {
+    merged.shellGuard = DEFAULTS.shellGuard;
+  } else if (parsed.shellGuard === "block" || parsed.shellGuard === "warn" || parsed.shellGuard === "off") {
+    merged.shellGuard = parsed.shellGuard;
+  } else {
+    warnings.push(`${where}: shellGuard 只接受 "block"/"warn"/"off"，收到 ${JSON.stringify(parsed.shellGuard)}，已回退为 "block"`);
+    merged.shellGuard = "block";
+  }
   merged.newFileLineEnding = normalizeNewFileLineEnding(parsed.newFileLineEnding, where, warnings);
   if (parsed.bashFileDump === undefined) merged.bashFileDump = DEFAULTS.bashFileDump;
   else if (typeof parsed.bashFileDump !== "boolean") {

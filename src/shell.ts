@@ -1,7 +1,7 @@
 // Shell output transcoding wrapper for bash and powershell tools (registered only when transcodeBash is enabled).
 import { execFile, execFileSync } from "node:child_process";
 import * as path from "node:path";
-import type { ShellTranscodeRule } from "./config";
+import { shellRuleFor, type ShellTranscodeRule } from "./config";
 import { createOutputTranscoder, type TranscodeStats } from "./encoding/stream-transcode";
 import { resolveReadPlan } from "./resolve";
 import { pushShellNote } from "./notify";
@@ -111,7 +111,12 @@ export function _resetOsEncodingCache(): void {
   osEncodingPromise = null;
 }
 
-const DUMP_CMDS = new Set(["type", "cat", "more", "less", "head", "tail", "get-content"]);
+const DUMP_CMDS = new Set(["type", "cat", "more", "less", "head", "tail", "get-content", "gc"]);
+const DUMP_VALUE_FLAGS = new Set([
+  "-n", "-c", "--lines", "--bytes",
+  "-encoding", "-totalcount", "-tail", "-head", "-readcount", "-delimiter", "-filter", "-include", "-exclude",
+]);
+const DUMP_PATH_FLAGS = new Set(["-path", "-literalpath"]);
 
 /** Extract the target file path from a single-file dump command (returns null for wildcards, redirects, or multiple files). */
 export function dumpCommandPath(command: string): string | null {
@@ -125,8 +130,27 @@ export function dumpCommandPath(command: string): string | null {
     const cmd = toks[0].toLowerCase().replace(/\.exe$/, "");
     if (!DUMP_CMDS.has(cmd)) continue;
     const args = toks.slice(1);
-    const paths = args.filter((a) => !a.startsWith("-") && !/^\d+$/.test(a) && a !== ">" && a !== ">>");
-    if (paths.length !== 1) continue;
+    const paths: string[] = [];
+    let hasRedirect = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      const low = a.toLowerCase();
+      if (a === ">" || a === ">>" || a.startsWith(">")) {
+        hasRedirect = true;
+        break;
+      }
+      if (DUMP_PATH_FLAGS.has(low)) {
+        if (i + 1 < args.length) paths.push(args[++i]);
+        continue;
+      }
+      if (DUMP_VALUE_FLAGS.has(low)) {
+        i++; // skip option value (e.g. -Encoding Default, -n 20)
+        continue;
+      }
+      if (a.startsWith("-") || /^\d+$/.test(a)) continue;
+      paths.push(a);
+    }
+    if (hasRedirect || paths.length !== 1) continue;
     const p = paths[0];
     if (/[*?\[\]]/.test(p)) continue;
     return p;
@@ -151,12 +175,14 @@ export async function fileDumpEncodingForCommand(command: string, cwd: string): 
 export function makeTranscodingShellOperations(base: ShellOperationsLike, rule: ShellTranscodeRule): ShellOperationsLike {
   return {
     exec: async (command, cwd, options) => {
-      const explicit = typeof rule.mode === "string" && rule.mode !== "auto" ? rule.mode : null;
-      const preferred = (rule.fileDump ? await fileDumpEncodingForCommand(command, cwd) : null) ?? explicit;
-      const fallback = rule.sourceEncoding ?? (await osConsoleEncodingAsync());
+      // Refresh shell rule per working directory so subdirectory overrides and live config edits take effect without restart.
+      const active = shellRuleFor(cwd) ?? rule;
+      const explicit = typeof active.mode === "string" && active.mode !== "auto" ? active.mode : null;
+      const preferred = (active.fileDump ? await fileDumpEncodingForCommand(command, cwd) : null) ?? explicit;
+      const fallback = active.sourceEncoding ?? (await osConsoleEncodingAsync());
       const t = createOutputTranscoder({
-        candidates: rule.autoCandidates,
-        priorityEncoding: rule.sourceEncoding,
+        candidates: active.autoCandidates,
+        priorityEncoding: active.sourceEncoding,
         fallbackEncoding: fallback,
         preferredEncoding: preferred,
       });

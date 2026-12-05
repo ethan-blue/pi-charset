@@ -22,6 +22,7 @@
 
 ### 新增
 
+- 新增 `shellGuard`（`"block"` | `"warn"` | `"off"`，有 `.pi-charset.json` 或零配置命中非 UTF-8 文件/目录时默认 `"block"`），通过 Pi `tool_call` 钩子在命令执行前拦截绕过编码门禁的 Shell 写入与转码（`python -c` 写盘/`chardet`、`iconv`/`dos2unix`、`sed -i`/`perl -pi`、`node -e writeFile*`、PowerShell `Set-Content`/`Out-File`/`[IO.File]::WriteAll*` 及源码重定向），同时放行正常编译、测试、git 与只读脚本。
 - `edit` 工具支持四种编码安全编辑模式（`edits` Search/Replace、`hashlines` 内容哈希行锚定配合改后新锚点回传、OMP 锚点方言、回显前缀吸收、漂移感知 `HASH_MISMATCH` 自纠与 `NOOP_LOOP` 护栏、`patch` 兼容 unified diff / Codex 块 / Aider `SEARCH/REPLACE` 块、以及 `wholeFile` 整文件替换），并新增多文件 `apply_patch` 工具（支持 Codex `*** Begin Patch` 含 `*** Hashline File:`、Aider 多文件 `SEARCH/REPLACE` 与 `diff --git`），具备全有或全无预检、有序多路径无死锁加锁与含新增/删除文件的 `/charset-undo` 撤销能力。
 - 低 Token 视图：`read` 新增 `outline: true`（结构化符号大纲 + `<行号>:<2位hex>|` 锚点，支持多行函数/方法签名、嵌套结构与 C++ 类构造函数，覆盖 C/C++/TS/JS/Python/Java/Go/Rust/SQL/Proto/Lua/Ruby/Elixir/CMake/CSS/Markdown/配置，并免疫多行/嵌套注释、JS/TS 模板字符串、Go/Rust/C++ 原始字符串、Java 文本块、Python 文档字符串与 Markdown 代码围栏）与 `ranges: [[起, 止], ...]`（单次多片段读取，大文件定位与抽读节省 **17×–42×** Token）；`grep` 新增 `filesOnly: true`（文件与命中计数发现模式）与 `hashlines: true`（搜索直连编辑）。
 - `/charset-undo`：有界（32 MiB）会话内撤销，支持多文件 `apply_patch` 整批原子撤销（有序多路径加锁，含 `lstat`/可写性/哈希全有或全无预检，完整覆盖更新/新增/删除/重命名），支持 `list`、`b<批次号>` / `batch:<批次号>`、`#<序号>` 与 `<路径>`（不遮蔽名为 `b1`/`12` 的普通文件），并拦截外部修改与乱序撤销。
@@ -29,6 +30,7 @@
 
 ### 修复
 
+- 修复流式 Shell 转码在前 64 KiB 纯 ASCII 输出后锁死透传导致后续 GBK 编译报错乱码，以及带 BOM 的 UTF-16LE/BE 输出被误按 GB18030 解码的问题；修复 `src/shell.ts` 对 PowerShell `Get-Content` 带值参数的识别并支持按子目录动态刷新 Shell 规则；同步升级 `tools/scan-encoding.mjs` 的损坏 BOM/UTF-32/UTF-16 校验、UTF-16 行尾识别与 CJK 跨家族消歧，避免 `/charset-init` 将 Shift_JIS/Big5/EUC-KR 工程误生成为 GBK。
 - 统一 `classify`、`config`、`siblingInference` 与 `grep` 的缓存失效证据模型（`src/encoding/file-stamp.ts`：`dev`/`ino`/`size`/`mtimeMs`/`ctimeMs`），外部修改/删除 `.pi-charset.json` 时自动递增 `configGeneration()` 并清理兄弟推断；`write`/`edit`/`apply_patch`/`undo` 共用 `invalidatePathCaches` 跨缓存失效路径；将兄弟推断、`rg` 探测、`read`/`/charset-status` 配置读取与 Windows `chcp` 探测移至异步非阻塞热路径；多文件 `grep` 冷命中在 16 MiB 有界缓存内复用已读字节（每文件仅读盘一次）；合并去重 `HASH_MISMATCH` 重叠上下文行与编辑输入校验。
 - 修复同一文件多次写入后 `/charset-undo <路径>` 误选中最早记录导致撤销失败的问题，修复 `/charset-undo #<序号>` 误按路径撤销最新记录的问题，将会话撤销日志内存上限定为 32 MiB（仅保留 `afterSha1`/`afterBytes` 不再双倍滞留大缓冲，并整批淘汰过期批次），按仓库串行化 `autoCommit` 并为 `apply_patch` 合并单次原子提交以消除 `.git/index.lock` 竞态，在单文件 `edit(patch)` 中显式拒绝 `*** Move to:`，在 `apply_patch` 中途失败时明确列出已落盘文件与回退批次号，并为 `apply_patch` 补齐 Pi TUI 预览与结果渲染。
 - 对齐带 UTF-8 BOM 文件在 `read(outline)`、`read(hashlines)`、`read(ranges)`、`grep(hashlines)` 与 `edit(hashlines)` 中的第 1 行哈希与大纲识别，写回时完整保留磁盘 BOM。

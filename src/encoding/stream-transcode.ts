@@ -100,6 +100,14 @@ export function createOutputTranscoder(opts: OutputTranscoderOptions): OutputTra
         return false;
       }
     }
+    // Pure ASCII is a common subset of UTF-8 and every legacy CJK encoding: before EOF, stream ASCII
+    // chunks through immediately without locking the stream into passthrough, so non-ASCII GBK errors
+    // arriving after 64 KB of English build logs still classify and transcode accurately.
+    if (v.kind === "ascii" && !isEof) {
+      stats.outBytes += all.length;
+      outBufs.push(all);
+      return true;
+    }
     decided = true;
     stats.verdict = v;
     if (v.kind === "utf8" || v.kind === "utf8-bom" || v.kind === "ascii") {
@@ -116,7 +124,10 @@ export function createOutputTranscoder(opts: OutputTranscoderOptions): OutputTra
     }
     let enc: string | null = null;
     let basis = "";
-    if (opts.preferredEncoding && !isUtf8Valid(sample)) {
+    if (v.kind === "utf16le" || v.kind === "utf16be") {
+      enc = v.encoding;
+      basis = `检测到 ${enc} BOM`;
+    } else if (opts.preferredEncoding && !isUtf8Valid(sample)) {
       enc = opts.preferredEncoding;
       basis = `按显式指定的 ${enc} 转码`;
     } else if (v.kind === "cjk") {
@@ -189,6 +200,13 @@ export function createOutputTranscoder(opts: OutputTranscoderOptions): OutputTra
         const all = pending.length ? Buffer.concat(pending, pendingLen) : Buffer.alloc(0);
         pending = [];
         pendingLen = 0;
+        if (all.length === 0 && stats.inBytes > 0) {
+          // Earlier pure-ASCII chunks were already streamed out; mark stream as passthrough instead of empty.
+          decided = true;
+          stats.mode = "passthrough";
+          stats.basis = "输出为合法 UTF-8，原样透传";
+          return Buffer.alloc(0);
+        }
         decide(all, true);
         return Buffer.concat(outBufs);
       }

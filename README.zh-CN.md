@@ -19,7 +19,7 @@
 
 已有 GBK 工程，建议先在 Pi 中运行 `/charset-init --dry-run`（或嵌入式 C 工程运行 `/charset-init embedded-c --dry-run`），确认建议的目录规则后再生成 `.pi-charset.json`。保留 `unmappable: "error"` 和 `verifyWrite: true`：GBK 放不下的字符应该报错，而不是静默变成问号。
 
-修改源码时使用 Pi 的 `read`、`edit`、`write` 工具。Shell 重定向和外部格式化工具不经过本扩展。安装后先用 `/charset-status` 查看状态，试改一个已纳入版本管理的小文件，再用常用编辑器核对差异。
+修改源码时使用 Pi 的 `read`、`edit`、`apply_patch` 与 `write` 工具。默认开启的 **`shellGuard` 防绕过护栏**（存在 `.pi-charset.json` 或零配置命中非 UTF-8 文件/目录时自动生效）会在 Pi 的 `tool_call` 阶段直接拦截模型自发调用的 `python -c` 写盘/`chardet`、`iconv`、`dos2unix`、`sed -i`、`perl -pi`、`node -e writeFile*`、PowerShell `Set-Content`/`Out-File`/`[IO.File]::WriteAll*` 及源码重定向，把修改强制导回编码安全工具（可在 `.pi-charset.json` 设 `"shellGuard": "warn"` 或 `"off"` 放宽）。安装后先用 `/charset-status` 查看状态，试改一个已纳入版本管理的小文件，再用常用编辑器核对差异。
 
 字节判定不能证明文件的原始编码。GBK 与 GB18030 存在重叠，同一串字节也可能符合其他编码；工程明确要求 GBK 时，应显式配置 GBK，尤其是新建文件和纯 ASCII 文件。本扩展用于防止新增乱码，不能恢复已经保存为问号或错误文本的原始内容。
 

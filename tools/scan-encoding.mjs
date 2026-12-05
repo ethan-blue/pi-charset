@@ -11,6 +11,7 @@
 //   node tools/scan-encoding.mjs <root> --init [--force] [--dry-run]
 import fs from "node:fs";
 import path from "node:path";
+import { isAscii, isUtf8 } from "node:buffer";
 import iconv from "iconv-lite";
 
 const argv = process.argv.slice(2);
@@ -76,27 +77,157 @@ const CANDIDATES = ["GB18030", "GBK", "GB2312", "Big5", "Shift_JIS", "EUC-KR", "
 // When no project declaration exists, pick the narrowest encoding covering all observed files (skipping GB2312).
 const FAMILY_ORDER = ["GBK", "Big5", "Shift_JIS", "EUC-KR", "EUC-JP", "GB18030"];
 
-const startsWith = (b, sig) => sig.every((x, i) => b[i] === x);
+const startsWith = (b, sig) => b.length >= sig.length && sig.every((x, i) => b[i] === x);
 const hasNul = (b, limit = 8192) => b.subarray(0, Math.min(b.length, limit)).includes(0);
-const isAllAscii = (b) => { for (let i = 0; i < b.length; i++) if (b[i] > 0x7f) return false; return true; };
-function isValidUtf8(b) { try { new TextDecoder("utf-8", { fatal: true }).decode(b); return true; } catch { return false; } }
 const roundTrips = (b, e) => { try { return Buffer.compare(iconv.encode(iconv.decode(b, e), e), b) === 0; } catch { return false; } };
 
-function classify(b) {
-  if (b.length === 0) return { kind: "empty", enc: "UTF-8", pass: [] };
-  if (startsWith(b, [0xef, 0xbb, 0xbf])) return { kind: "utf8-bom", enc: "UTF-8", pass: [] };
-  if (startsWith(b, [0xff, 0xfe])) return { kind: "utf16le", enc: "UTF-16LE", pass: [] };
-  if (startsWith(b, [0xfe, 0xff])) return { kind: "utf16be", enc: "UTF-16BE", pass: [] };
-  if (hasNul(b)) return { kind: "binary", enc: "BINARY", pass: [] };
-  if (isAllAscii(b)) return { kind: "ascii", enc: "UTF-8", pass: [] };
-  if (isValidUtf8(b)) return { kind: "utf8", enc: "UTF-8", pass: [] };
-  const pass = CANDIDATES.filter((e) => roundTrips(b, e) && !iconv.decode(b, e).includes("\ufffd"));
-  if (pass.length === 0) return { kind: "unknown", enc: "UNKNOWN", pass: [] };
-  return { kind: "cjk", enc: pass[0], pass };
+function isValidUtf16Body(body, littleEndian) {
+  if (body.length % 2 !== 0) return false;
+  for (let i = 0; i < body.length; i += 2) {
+    const u = littleEndian ? body[i] | (body[i + 1] << 8) : (body[i] << 8) | body[i + 1];
+    if (u >= 0xd800 && u <= 0xdbff) {
+      if (i + 2 >= body.length) return false;
+      const v = littleEndian ? body[i + 2] | (body[i + 3] << 8) : (body[i + 2] << 8) | body[i + 3];
+      if (v < 0xdc00 || v > 0xdfff) return false;
+      i += 2;
+    } else if (u >= 0xdc00 && u <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
 }
 
-const lineEndingOf = (b) => {
+// Lazily derived GB2312 level-1 & Big5 common Han sets matching src/encoding/common-scripts.ts so
+// /charset-init never mis-scaffolds Big5, Shift_JIS, or EUC-KR repositories as GBK.
+let _commonSets = null;
+function commonSets() {
+  if (_commonSets) return _commonSets;
+  const gbBytes = [];
+  for (let lead = 0xb0; lead <= 0xd7; lead++) {
+    const maxTrail = lead === 0xd7 ? 0xf9 : 0xfe;
+    for (let trail = 0xa1; trail <= maxTrail; trail++) gbBytes.push(lead, trail);
+  }
+  const big5Bytes = [];
+  for (let lead = 0xa4; lead <= 0xc6; lead++) {
+    const maxTrail = lead === 0xc6 ? 0x7e : 0xfe;
+    for (let trail = 0x40; trail <= maxTrail; trail++) {
+      if (trail === 0x7f || (trail >= 0x7f && trail <= 0xa0)) continue;
+      big5Bytes.push(lead, trail);
+    }
+  }
+  const toSet = (text) => {
+    const s = new Set();
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      if (cp >= 0x4e00 && cp <= 0x9fff) s.add(cp);
+    }
+    return s;
+  };
+  const gbCommon = toSet(iconv.decode(Buffer.from(gbBytes), "GBK"));
+  const big5Common = toSet(iconv.decode(Buffer.from(big5Bytes), "Big5"));
+  _commonSets = { gbCommon, big5Common };
+  return _commonSets;
+}
+
+function familyOf(enc) {
+  if (enc === "GB18030" || enc === "GBK" || enc === "GB2312") return "gb";
+  if (enc === "Big5") return "big5";
+  if (enc === "Shift_JIS" || enc === "EUC-JP") return "jp";
+  if (enc === "EUC-KR") return "kr";
+  return enc;
+}
+
+function scoreDecodedSample(text, fam) {
+  const { gbCommon, big5Common } = commonSets();
+  let han = 0, commonHan = 0, kana = 0, hangul = 0, bad = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0);
+    if (cp <= 0x7f) continue;
+    if (cp === 0xfffd || (cp >= 0xe000 && cp <= 0xf8ff) || cp < 0x20) { bad += 4; continue; }
+    if (cp >= 0x3040 && cp <= 0x30ff) { kana++; continue; }
+    if (cp >= 0xac00 && cp <= 0xd7a3) { hangul++; continue; }
+    if (cp >= 0x4e00 && cp <= 0x9fff) {
+      han++;
+      if ((fam === "gb" && gbCommon.has(cp)) || (fam === "big5" && big5Common.has(cp))) commonHan++;
+      else if (fam === "jp" && (gbCommon.has(cp) || big5Common.has(cp))) commonHan++;
+    }
+  }
+  if (fam === "jp") return kana * 4 + commonHan * 1.5 - (han - commonHan) * 2 - bad * 3;
+  if (fam === "kr") return hangul * 3 + commonHan - (han - commonHan) * 2 - bad * 3;
+  return commonHan * 2 - (han - commonHan) * 2 - kana * 1.5 - hangul * 2 - bad * 3;
+}
+
+function pickBestCandidate(b, pass) {
+  const fams = new Set(pass.map(familyOf));
+  if (fams.size <= 1) return { enc: pass[0], familyWinner: null };
+  let firstNonAscii = 0;
+  while (firstNonAscii < b.length && b[firstNonAscii] <= 0x7f) firstNonAscii++;
+  const sample = b.subarray(firstNonAscii, Math.min(b.length, firstNonAscii + 8192));
+  let bestFam = null;
+  let bestScore = -Infinity;
+  let secondScore = -Infinity;
+  for (const fam of fams) {
+    const rep = pass.find((e) => familyOf(e) === fam);
+    const sc = scoreDecodedSample(iconv.decode(sample, rep), fam);
+    if (sc > bestScore) {
+      secondScore = bestScore;
+      bestScore = sc;
+      bestFam = fam;
+    } else if (sc > secondScore) {
+      secondScore = sc;
+    }
+  }
+  if (bestFam && bestScore > 0 && bestScore - secondScore >= 4) {
+    const chosen = FAMILY_ORDER.find((e) => familyOf(e) === bestFam && pass.includes(e)) ?? pass.find((e) => familyOf(e) === bestFam);
+    return { enc: chosen ?? pass[0], familyWinner: chosen ?? pass[0] };
+  }
+  return { enc: pass[0], familyWinner: null };
+}
+
+function classify(b) {
+  if (b.length === 0) return { kind: "empty", enc: "UTF-8", pass: [], familyWinner: null };
+  if (startsWith(b, [0x00, 0x00, 0xfe, 0xff]) || startsWith(b, [0xff, 0xfe, 0x00, 0x00])) {
+    return { kind: "binary", enc: "BINARY", pass: [], familyWinner: null };
+  }
+  if (startsWith(b, [0xef, 0xbb, 0xbf])) {
+    return isUtf8(b.subarray(3))
+      ? { kind: "utf8-bom", enc: "UTF-8", pass: [], familyWinner: null }
+      : { kind: "unknown", enc: "UNKNOWN", pass: [], familyWinner: null };
+  }
+  if (startsWith(b, [0xff, 0xfe])) {
+    return isValidUtf16Body(b.subarray(2), true)
+      ? { kind: "utf16le", enc: "UTF-16LE", pass: [], familyWinner: null }
+      : { kind: "unknown", enc: "UNKNOWN", pass: [], familyWinner: null };
+  }
+  if (startsWith(b, [0xfe, 0xff])) {
+    return isValidUtf16Body(b.subarray(2), false)
+      ? { kind: "utf16be", enc: "UTF-16BE", pass: [], familyWinner: null }
+      : { kind: "unknown", enc: "UNKNOWN", pass: [], familyWinner: null };
+  }
+  if (hasNul(b)) return { kind: "binary", enc: "BINARY", pass: [], familyWinner: null };
+  if (isAscii(b)) return { kind: "ascii", enc: "UTF-8", pass: [], familyWinner: null };
+  if (isUtf8(b)) return { kind: "utf8", enc: "UTF-8", pass: [], familyWinner: null };
+  const pass = CANDIDATES.filter((e) => roundTrips(b, e) && !iconv.decode(b, e).includes("\ufffd"));
+  if (pass.length === 0) return { kind: "unknown", enc: "UNKNOWN", pass: [], familyWinner: null };
+  const { enc, familyWinner } = pickBestCandidate(b, pass);
+  return { kind: "cjk", enc, pass, familyWinner };
+}
+
+const lineEndingOf = (b, kind = "") => {
   let crlf = 0, lf = 0;
+  if (kind === "utf16le" || kind === "utf16be") {
+    const le = kind === "utf16le";
+    const limit = Math.min(b.length, 262144);
+    for (let i = 2; i + 1 < limit; i += 2) {
+      const u = le ? b[i] | (b[i + 1] << 8) : (b[i] << 8) | b[i + 1];
+      if (u === 0x0d && i + 3 < limit) {
+        const next = le ? b[i + 2] | (b[i + 3] << 8) : (b[i + 2] << 8) | b[i + 3];
+        if (next === 0x0a) { crlf++; i += 2; continue; }
+      }
+      if (u === 0x0a) lf++;
+    }
+    return crlf === 0 && lf === 0 ? "none" : crlf === 0 ? "LF" : lf === 0 ? "CRLF" : crlf >= lf ? "CRLF*" : "LF*";
+  }
   const n = Math.min(b.length, 262144);
   for (let i = 0; i < n; i++) {
     if (b[i] === 0x0d && b[i + 1] === 0x0a) { crlf++; i++; }
@@ -131,9 +262,10 @@ function bump(ext, key) {
     if (st.size > maxBytes) { bump(ext, "oversize"); anomalies.oversize.push([p, st.size]); continue; }
     const b = fs.readFileSync(p);
     const c = classify(b);
+    const eol = lineEndingOf(b, c.kind);
     bump(ext, c.kind);
-    bump(ext, `eol:${lineEndingOf(b)}`);
-    if (c.kind !== "ascii") bump(ext, `eol-nonascii:${lineEndingOf(b)}`);
+    bump(ext, `eol:${eol}`);
+    if (c.kind !== "ascii") bump(ext, `eol-nonascii:${eol}`);
     scanned++;
     let fffd = 0;
     if (c.kind !== "binary" && c.kind !== "unknown" && c.kind !== "ascii") {
@@ -148,7 +280,7 @@ function bump(ext, key) {
     const rel = path.relative(root, p).replace(/\\/g, "/");
     // Exclude the configuration file itself (its header comments mention U+FFFD and mojibake examples).
     if (fffd && !/(^|\/)\.pi-charset\.json(\.|$)/.test(rel)) damaged.push([rel, c.kind, fffd]);
-    rows.push({ rel, ext, kind: c.kind, enc: c.enc, pass: c.pass.join("|"), size: st.size, eol: lineEndingOf(b), fffd });
+    rows.push({ rel, ext, kind: c.kind, enc: c.enc, familyWinner: c.familyWinner, pass: c.pass.join("|"), size: st.size, eol, fffd });
     if (c.kind === "unknown") anomalies.unknown.push([rel, st.size]);
     if (c.kind === "cjk" && c.pass.length > 1) {
       const only18030 = c.pass.length === 1 && c.pass[0] === "GB18030" ? false : !c.pass.includes("GBK") && c.pass.includes("GB18030");
@@ -393,10 +525,18 @@ function initFromProfile() {
   const declTop = [...declVotes.entries()].sort((a, b) => b[1] - a[1])[0];
 
   let legacy, basis;
-  const narrowest = FAMILY_ORDER.find((e) => cjkRows.length > 0 && cjkRows.every((r) => r.pass.split("|").includes(e)));
+  const familyVotes = new Map();
+  for (const r of cjkRows) {
+    if (r.familyWinner) familyVotes.set(r.familyWinner, (familyVotes.get(r.familyWinner) || 0) + 1);
+  }
+  const dominantFamily = [...familyVotes.entries()].sort((a, b) => b[1] - a[1])[0];
+  const preferredOrder = dominantFamily
+    ? [dominantFamily[0], ...FAMILY_ORDER.filter((e) => e !== dominantFamily[0])]
+    : FAMILY_ORDER;
+  const narrowest = preferredOrder.find((e) => cjkRows.length > 0 && cjkRows.every((r) => r.pass.split("|").includes(e)));
   const tooNarrow = new Map();
   if (narrowest) {
-    for (const e of FAMILY_ORDER) {
+    for (const e of preferredOrder) {
       if (e === narrowest) break;
       tooNarrow.set(e, cjkRows.filter((r) => !r.pass.split("|").includes(e)).length);
     }
