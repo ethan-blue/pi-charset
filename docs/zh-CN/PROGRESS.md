@@ -39,7 +39,7 @@
 | T01 宿主与契约 | 锁文件固定宿主版本，基线 SHA 已记录。兼容测试断言实际运行的 Pi 版本，并通过真实加载器加载扩展。 |
 | T02–T03 规划与预览 | 共享计划在同一快照中定位唯一、不交叠的区间。预览与执行测试覆盖陈旧计划和参数变化。 |
 | T04–T06 观察、提交与诊断 | 会话基线、文件身份复核及原子替换有冲突与故障注入测试。新增逐字节测试，确认会被判成二进制的编辑结果在写前拒绝，并验证 JSON 转义后的诊断摘录仍满足字节预算。恢复错误码见编辑契约。 |
-| T07 正确性与宿主集成 | Windows 11 / Node 24.18.0 上，Pi 0.84.0、1.4.0、1.7.0 与全局安装的 1.8.0 均通过 `npm run verify`；`aa5c30b` 上各宿主 333 项通过、6 项跳过。原生共享锁测试已执行。跳过项为两项 POSIX 测试和四项按需基准。`aa5c30b` 的[托管 CI](https://github.com/ethan-blue/pi-charset/actions/runs/47458908959) 七个 job 全部通过：`ubuntu-latest` 在 Node 22、24 与 Pi 0.84.0、1.4.0、1.7.0 下每个 job 334 项通过、5 项跳过，POSIX 权限位与符号链接用例已执行；`windows-latest` 在 Node 22、24 与 Pi 1.4.0、1.7.0 下每个 job 333 项通过、6 项跳过。新增两种 UTF-16 BOM 搜索与裸 CR 行号用例。 |
+| T07 正确性与宿主集成 | Windows 11 / Node 24.18.0 上，Pi 0.84.0、1.4.0、1.7.0 与全局安装的 1.8.0 均通过 `npm run verify`；`ab27a68` 上各宿主 354 项通过、6 项跳过。原生共享锁测试已执行。跳过项为两项 POSIX 测试和四项按需基准。`ab27a68` 的[托管 CI](https://github.com/ethan-blue/pi-charset/actions/runs/47492178717) 七个 job 全部通过：`ubuntu-latest` 在 Node 22、24 与 Pi 0.84.0、1.4.0、1.7.0 下每个 job 354 项通过、6 项跳过，POSIX 权限位与符号链接用例已执行；`windows-latest` 在 Node 22、24 与 Pi 1.4.0、1.7.0 下每个 job 354 项通过、6 项跳过。新增两种 UTF-16 BOM 搜索与裸 CR 行号用例。 |
 | T08 性能与打包 | 以实际打包清单校验相对链接；在干净目录离线安装真实 tarball 后，Pi 1.4.0 RPC 返回全部三个 charset 命令。使用模拟 GitHub CLI 检查了稳定版和预发布在创建与更新时的参数。成对模型任务对照见 [MODEL-EVAL.md](./MODEL-EVAL.md)。 |
 
 成对模型任务对照在一棵天然混有 GBK 与 UTF-8 文件的真实中文竞赛工程上运行了 720 次无头 Pi 会话（[MODEL-EVAL.md](./MODEL-EVAL.md)）：360 次以 `glm-5.3-flash` 覆盖三个语料变体，另 360 次为思考等级、`glm-5.4` 与带配置 `.pi-charset.json` 的补充。主实验 360 次中，原生臂 180 次通过 87 次，静默破坏 81 个文件；pi-charset 180/180 通过，token 少 65%，在 UTF-8 文件上没有可测开销，也没有连带修改。补充实验在每个设置下都重现了同样的分化。负责人自己的生产语料未经测试，以该竞赛语料代替。候选版没有远程发布标签，负责人已决定不发布。Raw splice、Hashline、patch 输入和多文件事务均在本候选版范围之外。
@@ -91,6 +91,8 @@
 同一次运行的搜索探针。Ubuntu：60 个 GBK 文件的首次搜索 207–210 ms，热态 44–54 ms（Linux 上冷分类成本同样是 4–5 倍），7 MB 文件深处单命中 141 ms，密集上下文 5–25 ms，错趟正则首次 35 ms / 热态 17 ms，2048 文件目录树字面量 14 / 12 ms、正则 35 / 36 ms，仓库样本 grep 17.5 / 5.7 ms、read 3.6 ms、edit 6.1 ms。托管 Windows：冷态 262–300 ms 对热态 99–140 ms，深处单命中 170 ms，密集 45–74 ms，目录树字面量 74 / 73 ms、正则 225 / 218 ms。Linux 正是计划书所说的快速回归环境；Windows 数字与本机 Altior 数据在 runner 噪声内一致。
 
 **第二次托管运行**（`aa5c30b` 上的 [47458909915](https://github.com/ethan-blue/pi-charset/actions/runs/47458909915)，审计轮次之后；原始样本在 `test/perf/results/hosted-<os>-bench-round2.json`）。编辑基准在两个 runner 上均为 36 格中 0 格超出 +20% p95 预算，零失败：快照里的判定复用去掉了多余的候选往返，之前的 10 KiB 尾部随之消失。GBK 1 MiB 20 处编辑：Ubuntu 308 → 91 ms，托管 Windows 344 → 115 ms。Ubuntu 读取探针：传统编码文件冷缓存 12.9 ms，16 个 GBK 兄弟中的 ASCII 文件冷缓存 28.9 ms、目录缓存命中 0.75 ms，读取加一次编辑 52 ms；托管 Windows 为 14.8 / 38.3 / 1.8 / 60 ms。60 个 GBK 文件中的标识符搜索，冷分类器：Ubuntu 11 ms、Windows 58 ms，这就是 ripgrep 的扫描时间。2048 文件目录树上限为 1 的正则查询只启动一个 rg 子进程：Ubuntu 10 ms、Windows 81 ms，而第一次运行里三个子进程约 380–400 ms。
+
+**第三次托管运行**（`ab27a68` 上的 [47492422939](https://github.com/ethan-blue/pi-charset/actions/runs/47492422939)，可靠性轮次之后；`hosted-<os>-bench-round3.json`）。家族判定给每个命中文件增加五次 8 KB 样本解码，编辑路径不受影响：GBK 1 MiB 20 处编辑 Ubuntu 244 → 74 ms，托管 Windows 271 → 97 ms；Ubuntu 36 格 0 超预算，Windows 1 格（`GB18030:100:1` +25%，该格在第一轮的针对性复测中为 −26%）。读取探针冷缓存 11 ms，目录缓存命中 0.3 / 1.4 ms；标识符搜索 Ubuntu 7 ms、Windows 46 ms；60 文件冷字面量搜索 246 / 318 ms，第二轮为 258 / 358 ms，多出的解码在 runner 噪声之内。
 
 ## 高密度 grep 交接 · 2026-12-02
 
