@@ -477,7 +477,7 @@ describe("session undo journal", () => {
     if (partial.ok) throw new Error("unreachable");
     expect(partial.reason).toContain("已撤销 c.txt");
     expect(partial.entries).toHaveLength(1);
-    expect(realpathSync(partial.entries![0].entry.absPath)).toBe(realpathSync(c));
+    expect(realpathSync.native(partial.entries![0].entry.absPath)).toBe(realpathSync.native(c));
     // c.txt was reverted and removed from journal; b.txt and a.txt remain undoable!
     expect(readFileSync(c, "utf8")).toBe("c1\n");
     expect(readFileSync(b, "utf8")).toBe("b2\n");
