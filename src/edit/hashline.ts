@@ -377,7 +377,22 @@ export function formatUpdatedHashlines(plan: PlannedText, maxLines = 20, maxChar
     lineDelta += newNls - oldNls;
     charDelta += r.text.length - (r.end - r.start);
 
-    if (r.text.length === 0) continue; // pure deletion has no new line body to anchor
+    if (r.text.length === 0) {
+      // Pure line deletion removes the line completely; only replacing a line body with "" keeps an empty line to anchor.
+      if (oldNls > 0 || (r.start === 0 && r.end === plan.before.length)) continue;
+      advanceTo(newStart);
+      if (!emitted.has(scanLine) && scanLine >= 1) {
+        emitted.add(scanLine);
+        const tag = `${scanLine}:${lineHash("")}|`;
+        if (out.length < maxLines && chars + tag.length + 1 <= maxChars) {
+          out.push(tag);
+          chars += tag.length + 1;
+        } else {
+          omitted++;
+        }
+      }
+      continue;
+    }
 
     advanceTo(newStart);
     let ls = scanPos;

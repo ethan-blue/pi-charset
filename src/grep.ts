@@ -22,6 +22,7 @@ import { classifyFileWithRaw } from "./encoding/classify";
 import { sameFileStamp, type FileStamp } from "./encoding/file-stamp";
 import { canEncodeAll, decodeToUtf8, isSingleByteEncoding, isStatefulEncoding, normalizeEncoding } from "./encoding/converter";
 import { lineHash } from "./edit/hashline";
+import { resolveEditPath } from "./edit/tool";
 
 export const grepSchema = Type.Object({
   pattern: Type.String(),
@@ -386,7 +387,12 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
   const rg = await findRgAsync();
   if (!rg) return null;
 
-  const searchPath = path.resolve(rootAbs, input.path || ".");
+  let searchPath: string;
+  try {
+    searchPath = resolveEditPath(input.path || ".", rootAbs);
+  } catch {
+    return null;
+  }
   let isDir = true;
   try {
     isDir = (await stat(searchPath)).isDirectory();
@@ -755,6 +761,7 @@ export function createEncodingGrepDefinition(cwd: string): ToolDefinition<typeof
     description: "Search files across UTF-8/GBK/GB18030/CJK encodings. Use filesOnly=true for discovery, hashlines=true for direct edits.",
     promptSnippet: "Multi-encoding search (supports filesOnly, hashlines)",
     parameters: grepSchema,
+    constrainedSampling: { type: "json_schema", strict: "prefer" },
     async execute(
       toolCallId: string,
       params: GrepInput,

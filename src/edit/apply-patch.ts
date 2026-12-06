@@ -253,9 +253,24 @@ export async function executeApplyPatch(
           }
           await mkdir(path.dirname(item.destAbsPath), { recursive: true });
           await atomicReplace(item.destAbsPath, bytes, null, undefined, signal);
-          const written = await readFile(item.destAbsPath).catch(() => null);
-          if (!written?.equals(bytes)) {
-            throw new EditError("VERIFY_FAILED", `Post-write verification failed for moved destination ${item.moveToDisplay}.`, "unknown");
+          if (snapshot.rule.verifyWrite !== false) {
+            const problem = await verifyWritten(
+              item.destAbsPath,
+              bytes,
+              item.prepared.plan.after,
+              snapshot.encoding,
+              snapshot.rule,
+              snapshot.bomLength,
+              true,
+            );
+            if (problem) {
+              throw new EditError("VERIFY_FAILED", `Post-write verification failed for moved destination ${item.moveToDisplay}: ${problem}`, "unknown");
+            }
+          } else {
+            const written = await readFile(item.destAbsPath).catch(() => null);
+            if (!written?.equals(bytes)) {
+              throw new EditError("VERIFY_FAILED", `Post-write verification failed for moved destination ${item.moveToDisplay}.`, "unknown");
+            }
           }
           await recordWrite(item.destAbsPath, null, bytes, "add", batchId);
           afterWrite(item.destAbsPath, bytes, scope, item.destKey, epoch);
@@ -267,7 +282,13 @@ export async function executeApplyPatch(
           trackCommit(snapshot.rule, item.absPath, item.destAbsPath);
           afterWrite(item.absPath, null, scope, snapshot.key, epoch);
           results.push({ action: "moved", path: item.displayPath, movedTo: item.moveToDisplay, diff: item.diff });
-          summaryLines.push(`R ${item.displayPath} -> ${item.moveToDisplay}`);
+          if (item.isHashline && item.prepared.plan.changed) {
+            const upd = formatUpdatedHashlines(item.prepared.plan, 8, 400);
+            const delta = upd.lineDelta ? ` (Δ${upd.lineDelta > 0 ? "+" : ""}${upd.lineDelta})` : "";
+            summaryLines.push(`R ${item.displayPath} -> ${item.moveToDisplay}${delta}${upd.lines.length ? "\n  " + upd.lines.join("\n  ") : ""}`);
+          } else {
+            summaryLines.push(`R ${item.displayPath} -> ${item.moveToDisplay}`);
+          }
         }
       }
     } catch (error) {
@@ -309,6 +330,8 @@ export function createApplyPatchDefinition(cwd: string, scope: ReadScope): ToolD
       "Atomic pre-validated multi-file patch: Codex (*** Begin Patch with Update/Hashline/Add/Delete/Move), Aider S/R, or unified diff.",
     promptSnippet: "Atomic multi-file patch (Codex/Hashline/Aider/diff)",
     parameters: applyPatchSchema,
+    constrainedSampling: { type: "json_schema", strict: "prefer" },
+    renderShell: "self",
     async execute(_toolCallId, params, signal, _onUpdate, ctx): Promise<AgentToolResult<ApplyPatchDetails>> {
       const res = await executeApplyPatch(ctx?.cwd || cwd, params.patch, scope, signal);
       return {

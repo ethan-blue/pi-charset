@@ -15,7 +15,7 @@ import {
   clearReadBaselines,
 } from "./operations";
 import { createEncodingGrepDefinition } from "./grep";
-import { createCharsetEditDefinition, resolveEditPath } from "./edit/tool";
+import { createCharsetEditDefinition, resolveEditPath, resolveReadPathCompat } from "./edit/tool";
 import { createApplyPatchDefinition } from "./edit/apply-patch";
 import { formatHashlines } from "./edit/hashline";
 import { buildFileOutline, formatLineRanges, type LineRange } from "./read-view";
@@ -38,6 +38,38 @@ const powerShellHost = piHost as typeof piHost & {
 };
 
 type AnyText = { type: "text"; text: string };
+type AnyContentPart = AnyText | { type: "image"; data: string; mimeType: string };
+
+/** Mirror Pi's native `toReadOutput` so programmatic/codemode callers always receive up-to-date `structuredContent`. */
+function toReadStructuredContent(content: readonly AnyContentPart[]): { content: string; images?: { data: string; mimeType: string }[] } {
+  const texts: string[] = [];
+  const images: { data: string; mimeType: string }[] = [];
+  for (const part of content) {
+    if (part.type === "text") texts.push(part.text);
+    else if (part.type === "image") images.push({ data: part.data, mimeType: part.mimeType });
+  }
+  return images.length > 0 ? { content: texts.join("\n"), images } : { content: texts.join("\n") };
+}
+
+function normalizeReadArgs(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object") return raw as undefined;
+  const copy = { ...(raw as Record<string, unknown>) };
+  if ("file_path" in copy && copy.path === undefined) copy.path = copy.file_path;
+  if (typeof copy.ranges === "string") {
+    try {
+      const parsed = JSON.parse(copy.ranges);
+      if (Array.isArray(parsed)) copy.ranges = parsed;
+    } catch { /* Preserve invalid string so normalizeLineRanges reports a clear error. */ }
+  }
+  return copy;
+}
+
+function normalizeWriteArgs(raw: unknown): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== "object") return raw as undefined;
+  const copy = { ...(raw as Record<string, unknown>) };
+  if ("file_path" in copy && copy.path === undefined) copy.path = copy.file_path;
+  return copy;
+}
 
 export default function (pi: ExtensionAPI) {
   const cwd = process.cwd();
@@ -63,6 +95,7 @@ export default function (pi: ExtensionAPI) {
     promptSnippet: "Read files (outline, ranges, hashlines, multi-encoding)",
     promptGuidelines: undefined,
     parameters: readParams as unknown as typeof read.parameters,
+    prepareArguments: normalizeReadArgs as unknown as typeof read.prepareArguments,
     async execute(...args: Parameters<typeof read.execute>) {
       const epoch = scope.epoch;
       let observed: { key: string; version: string } | undefined;
@@ -71,7 +104,7 @@ export default function (pi: ExtensionAPI) {
         (key, version) => { observed = { key, version }; },
         (note) => { if (notes.length < 6 && !notes.includes(note)) notes.push(note); },
       );
-      const rawInput = args[1] as {
+      const rawInput = normalizeReadArgs(args[1]) as {
         path?: string;
         offset?: number;
         limit?: number;
@@ -80,7 +113,7 @@ export default function (pi: ExtensionAPI) {
         hashlines?: boolean;
       } | undefined;
       const baseCwd = args[4]?.cwd || cwd;
-      const absPath = typeof rawInput?.path === "string" ? resolveEditPath(rawInput.path, baseCwd) : null;
+      const absPath = typeof rawInput?.path === "string" ? await resolveReadPathCompat(rawInput.path, baseCwd) : null;
       const cfgHashlines = rawInput?.hashlines !== undefined
         ? rawInput.hashlines
         : (await findNearestConfig(absPath ? path.dirname(absPath) : baseCwd))?.config.hashlines === true;
@@ -89,6 +122,7 @@ export default function (pi: ExtensionAPI) {
       if (absPath && (rawInput?.outline === true || rawInput?.ranges !== undefined)) {
         if (args[2]?.aborted) throw new Error("Operation aborted");
         const buf = await readOps.readFile(absPath);
+        if (args[2]?.aborted) throw new Error("Operation aborted");
         if (!detectSupportedImageMimeType(buf) && !containsNul(buf)) {
           if (!args[2]?.aborted && scope.epoch === epoch && observed) {
             scope.baselines.set(observed.key, observed.version);
@@ -99,20 +133,24 @@ export default function (pi: ExtensionAPI) {
             : formatLineRanges(decoded, rawInput.ranges!, cfgHashlines);
           const suffix = notesToSuffix(notes);
           const text = suffix ? view.text + suffix : view.text;
+          const content = [{ type: "text" as const, text }];
           return {
-            content: [{ type: "text" as const, text }],
+            content,
             details: undefined,
+            structuredContent: toReadStructuredContent(content),
           };
         }
       }
 
       const call = createReadToolDefinition(baseCwd, { operations: readOps });
-      const result = await call.execute(...args);
+      const callArgs = (rawInput !== undefined ? [args[0], rawInput, args[2], args[3], args[4]] : args) as Parameters<typeof read.execute>;
+      const result = await call.execute(...callArgs);
       if (!args[2]?.aborted && scope.epoch === epoch && observed && result.content.some((part) => part.type === "text")) {
         scope.baselines.set(observed.key, observed.version);
       }
       let content = result.content;
-      if (cfgHashlines && content.length > 0 && content[0].type === "text") {
+      const firstLineExceeded = (result.details as { truncation?: { firstLineExceedsLimit?: boolean } } | undefined)?.truncation?.firstLineExceedsLimit === true;
+      if (cfgHashlines && !firstLineExceeded && content.length > 0 && content[0].type === "text") {
         const startLine = rawInput?.offset && rawInput.offset >= 1 ? Math.floor(rawInput.offset) : 1;
         const rawText = content[0].text;
         // Preserve Pi's trailing read footers ("\n\n[Showing lines ...]" or "\n\n[N more lines in file. ...]")
@@ -124,7 +162,12 @@ export default function (pi: ExtensionAPI) {
         content = [{ ...content[0], text: annotated }, ...content.slice(1)];
       }
       const suffix = notesToSuffix(notes);
-      return suffix ? { ...result, content: [...content, { type: "text" as const, text: suffix }] } : { ...result, content };
+      const finalContent = suffix ? [...content, { type: "text" as const, text: suffix }] : content;
+      return {
+        ...result,
+        content: finalContent,
+        structuredContent: toReadStructuredContent(finalContent as AnyContentPart[]),
+      };
     },
   });
   const writeOps = makeWriteOperations(undefined, scope);
@@ -139,10 +182,13 @@ export default function (pi: ExtensionAPI) {
     promptSnippet: "Write a file (encoding-safe)",
     promptGuidelines: undefined,
     parameters: writeParams as unknown as typeof writeDef.parameters,
+    prepareArguments: normalizeWriteArgs as unknown as typeof writeDef.prepareArguments,
     async execute(...args: Parameters<typeof writeDef.execute>) {
+      const normalized = normalizeWriteArgs(args[1]);
       const baseCwd = args[4]?.cwd || cwd;
       const call = baseCwd === cwd ? writeDef : createWriteToolDefinition(baseCwd, { operations: writeOps });
-      return call.execute(...args);
+      const callArgs = (normalized !== undefined ? [args[0], normalized, args[2], args[3], args[4]] : args) as Parameters<typeof writeDef.execute>;
+      return call.execute(...callArgs);
     },
   });
   pi.registerTool(createCharsetEditDefinition(cwd, scope));
@@ -166,11 +212,12 @@ export default function (pi: ExtensionAPI) {
   };
 
   const statusHandler = async (_args: string, ctx: any) => {
-    const found = await findNearestConfig(cwd);
+    const baseCwd = ctx?.cwd || cwd;
+    const found = await findNearestConfig(baseCwd);
     const cfgFile = found ? (found.configPath ?? path.join(found.configDir, CONFIG_FILENAME)) : null;
     const lines = [
       `pi-charset v${PLUGIN_VERSION}（Pi ${VERSION}）`,
-      `cwd: ${cwd}`,
+      `cwd: ${baseCwd}`,
       cfgFile
         ? `配置: ${cfgFile}`
         : `配置: 零配置自适应模式（未放置 ${CONFIG_FILENAME}，按文件字节与同目录上下文自动读写）`,
@@ -179,7 +226,7 @@ export default function (pi: ExtensionAPI) {
     ];
     const journal = journalEntries();
     if (journal.length) {
-      lines.push(`可撤销写入（本会话）: ${journal.length} 条，最近 ${journal.slice(0, 3).map((e) => `${e.batchId !== undefined ? `[B${e.batchId}] ` : ""}#${e.id} ${e.op} ${path.relative(cwd, e.absPath) || e.absPath}`).join("；")}`);
+      lines.push(`可撤销写入（本会话）: ${journal.length} 条，最近 ${journal.slice(0, 3).map((e) => `${e.batchId !== undefined ? `[B${e.batchId}] ` : ""}#${e.id} ${e.op} ${path.relative(baseCwd, e.absPath) || e.absPath}`).join("；")}`);
     }
     if (found?.warnings?.length) lines.push(`配置警告: ${found.warnings.join("；")}`);
     lines.push("说明: 若其它扩展注册了同名文件工具，以 Pi 的扩展加载顺序为准（后注册者生效）。");
@@ -195,7 +242,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("charset-init", {
     description: `生成 ${CONFIG_FILENAME} 配置脚手架（支持自动扫描或模板 ${PRESET_TEMPLATES.join("/")}）`,
     handler: async (args: string, ctx: any) => {
-      const res = await runCharsetInit(cwd, args);
+      const res = await runCharsetInit(ctx?.cwd || cwd, args);
       if (res.wroteFile) resetAllCaches();
       ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
     },
@@ -239,7 +286,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerCommand("charset-scan", {
     description: "扫描当前工程目录的编码与行尾分布（支持 --damaged 排查历史乱码）",
     handler: async (args: string, ctx: any) => {
-      const res = await runCharsetScan(cwd, args);
+      const res = await runCharsetScan(ctx?.cwd || cwd, args);
       ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
     },
   });
@@ -248,9 +295,10 @@ export default function (pi: ExtensionAPI) {
   const shellRule = shellRuleFor(cwd);
   if (shellRule) {
     const shell = readPiShellSettings(cwd);
+    const localBashOps = createLocalBashOperations(shell.shellPath ? { shellPath: shell.shellPath } : undefined);
     pi.registerTool(
       createBashToolDefinition(cwd, {
-        operations: makeTranscodingShellOperations(createLocalBashOperations(), shellRule) as never,
+        operations: makeTranscodingShellOperations(localBashOps, shellRule) as never,
         ...(shell.shellPath ? { shellPath: shell.shellPath } : {}),
         ...(shell.shellCommandPrefix ? { commandPrefix: shell.shellCommandPrefix } : {}),
       }),
@@ -258,6 +306,7 @@ export default function (pi: ExtensionAPI) {
     if (powerShellHost.createPowerShellToolDefinition && powerShellHost.createLocalPowerShellOperations) {
       pi.registerTool(powerShellHost.createPowerShellToolDefinition(cwd, {
         operations: makeTranscodingShellOperations(powerShellHost.createLocalPowerShellOperations(), shellRule) as never,
+        ...(shell.shellCommandPrefix ? { commandPrefix: shell.shellCommandPrefix } : {}),
       }));
     }
     for (const w of shellRule.warnings) pushEncodingNote(cwd, w);

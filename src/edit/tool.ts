@@ -1,9 +1,11 @@
+import { constants } from "node:fs";
+import { access } from "node:fs/promises";
 import { homedir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { Box, Spacer, Text } from "@earendil-works/pi-tui";
-import { createEditToolDefinition, generateDiffString, generateUnifiedPatch, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { createEditToolDefinition, generateDiffString, generateUnifiedPatch, renderDiff, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
   checkEditAbort, prepareEditWithPlan, commitPlanLocked, withPathLock, type ReadScope,
 } from "../operations";
@@ -26,6 +28,26 @@ export function resolveEditPath(input: string, cwd: string): string {
   if (file.startsWith("file://")) file = fileURLToPath(file);
   if (!file.trim()) throw new EditError("INVALID_INPUT", "A file path is required.");
   return path.resolve(cwd, file);
+}
+
+const fileExists = (p: string) => access(p, constants.F_OK).then(() => true, () => false);
+
+/**
+ * Resolve a read path with full parity to Pi's native `resolveReadPathAsync`:
+ * handles `@`, `~`, Unicode spaces, WSL `/mnt/c/`, plus macOS NFD, curly apostrophe, and narrow AM/PM screenshot names.
+ */
+export async function resolveReadPathCompat(input: string, cwd: string): Promise<string> {
+  const resolved = resolveEditPath(input, cwd);
+  if (await fileExists(resolved)) return resolved;
+  const amPmVariant = resolved.replace(/ (AM|PM)\./g, "\u202F$1.");
+  if (amPmVariant !== resolved && await fileExists(amPmVariant)) return amPmVariant;
+  const nfdVariant = resolved.normalize("NFD");
+  if (nfdVariant !== resolved && await fileExists(nfdVariant)) return nfdVariant;
+  const curlyVariant = resolved.replace(/'/g, "\u2019");
+  if (curlyVariant !== resolved && await fileExists(curlyVariant)) return curlyVariant;
+  const nfdCurlyVariant = curlyVariant.normalize("NFD");
+  if (nfdCurlyVariant !== resolved && await fileExists(nfdCurlyVariant)) return nfdCurlyVariant;
+  return resolved;
 }
 
 const MAX_PREVIEWS = 8;
@@ -311,16 +333,35 @@ function hasEditPayload(args: CharsetEditInput | undefined): boolean {
 
 export function createCharsetEditDefinition(cwd: string, scope: ReadScope) {
   const host = createEditToolDefinition(cwd);
-  function prepare(input: unknown): CharsetEditInput {
-    const copy = input && typeof input === "object" ? { ...input } as Record<string, unknown> : input;
-    if (copy && typeof copy === "object" && "file_path" in copy && !("path" in copy)) {
-      Object.assign(copy, { path: copy.file_path });
+  function coerceArrayArg(raw: unknown): unknown {
+    if (typeof raw === "string") {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+        if (parsed && typeof parsed === "object") return [parsed];
+      } catch { /* Preserve invalid string so schema/planner reports a clear error. */ }
+      return raw;
     }
-    // Only delegate to host.prepareArguments for legacy Search/Replace payloads so new modes are preserved verbatim.
-    if (copy && typeof copy === "object" && !("hashlines" in copy) && !("patch" in copy) && !("wholeFile" in copy)) {
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      return [raw];
+    }
+    return raw;
+  }
+
+  function prepare(input: unknown): CharsetEditInput {
+    if (!input || typeof input !== "object") return input as CharsetEditInput;
+    const copy: Record<string, unknown> = { ...(input as Record<string, unknown>) };
+    if ("file_path" in copy && copy.path === undefined) {
+      copy.path = copy.file_path;
+    }
+    if (copy.hashlines !== undefined) {
+      copy.hashlines = coerceArrayArg(copy.hashlines);
+    }
+    // Delegate to host.prepareArguments whenever legacy Search/Replace fields are used (ignoring explicit undefined keys).
+    if (copy.hashlines === undefined && copy.patch === undefined && copy.wholeFile === undefined) {
       return (host.prepareArguments?.(copy) ?? copy) as CharsetEditInput;
     }
-    return copy as CharsetEditInput;
+    return copy as unknown as CharsetEditInput;
   }
   async function compute(absolutePath: string, input: CharsetEditInput) {
     const { mode, plan } = selectPlanner(input);
@@ -330,8 +371,9 @@ export function createCharsetEditDefinition(cwd: string, scope: ReadScope) {
   type PreviewEntry = { key: string; epoch: number; result: ReturnType<typeof compute> };
   const previews = new Map<string, PreviewEntry>();
   const executed = new WeakSet<object>();
-  // OMP-inspired Noop-Loop Guard: detects repeated identical no-op edits against the same file version.
-  const lastNoop = new Map<string, { key: string; version: string }>();
+  // OMP-inspired Noop-Loop Guard: detects repeated identical no-op edits against the same file version & session epoch.
+  const MAX_NOOP_ENTRIES = 256;
+  const lastNoop = new Map<string, { key: string; version: string; epoch: number }>();
   const keyFor = (absolutePath: string, input: CharsetEditInput) =>
     JSON.stringify([absolutePath, input.edits, input.hashlines, input.patch, input.wholeFile]);
   return {
@@ -365,8 +407,12 @@ export function createCharsetEditDefinition(cwd: string, scope: ReadScope) {
         if (status === "applied") {
           lastNoop.delete(prepared.snapshot.key);
         } else {
-          noopLoop = prevNoop?.key === key && prevNoop.version === prepared.snapshot.version;
-          lastNoop.set(prepared.snapshot.key, { key, version: prepared.snapshot.version });
+          noopLoop = prevNoop?.key === key && prevNoop.version === prepared.snapshot.version && prevNoop.epoch === epoch;
+          if (lastNoop.size >= MAX_NOOP_ENTRIES && !lastNoop.has(prepared.snapshot.key)) {
+            const oldest = lastNoop.keys().next().value;
+            if (oldest !== undefined) lastNoop.delete(oldest);
+          }
+          lastNoop.set(prepared.snapshot.key, { key, version: prepared.snapshot.version, epoch });
         }
         let replyText: string;
         if (status === "applied") {
@@ -426,7 +472,15 @@ export function createCharsetEditDefinition(cwd: string, scope: ReadScope) {
       box.addChild(new Text(summary, 0, 0));
       if (!context.isError && context.expanded && result.details?.diff) {
         box.addChild(new Spacer(1));
-        box.addChild(new Text(result.details.diff, 0, 0));
+        const rawArgs = context.args as unknown as { path?: unknown; file_path?: unknown } | undefined;
+        const rawPath = typeof rawArgs?.path === "string"
+          ? rawArgs.path
+          : typeof rawArgs?.file_path === "string"
+            ? rawArgs.file_path
+            : undefined;
+        let rendered = result.details.diff;
+        try { rendered = renderDiff(result.details.diff, { filePath: rawPath }); } catch { /* Plain text fallback outside TUI. */ }
+        box.addChild(new Text(rendered, 0, 0));
       }
       return box;
     },
