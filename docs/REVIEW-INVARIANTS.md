@@ -1,0 +1,23 @@
+# Verified Invariants, Model Checks, and Known Preconditions
+
+This document summarizes the safety/correctness invariants verified by the test suite and explicitly states known preconditions discovered during adversarial review.
+
+## 1. Verified Invariants
+
+| Area | Verification Artifact | Property Checked |
+| :--- | :--- | :--- |
+| Cross-process locking | `test/review-safety-locks.test.ts` | 2 real OS `pi-charset-mcp` processes racing on the same GBK file with identical `expectedVersion`: exactly 1 commits, 1 fails with `STALE_VERSION` (`not_applied`), disk remains valid GBK; lock timeout returns `LOCK_BUSY` without stealing; token-verified release; `LOCK_INVARIANT_FAILED` on recursive/out-of-order locking. |
+| 3-writer concurrency model | `test/review-concurrency-model.test.ts` | Exhaustive finite state-space exploration proves unlocked check-then-rename has reachable double-commit states from `v0`, while cooperative locking has **0 violating states** across all schedules. |
+| Write / unlink safety | `test/review-safety.test.ts` | Non-regular files (directories, symlinks, read-only files, POSIX FIFOs) fail without forging journal entries; `dev/ino` replacement (even with identical bytes) and content drift fail pre-unlink checks. |
+| MCP protocol contract | `test/review-mcp-contract.test.ts` | Queued `notifications/cancelled` aborts queued writes (`CANCELLED`, `not_applied`, 0 disk mutations); `initialize` is never cancelled; duplicate active IDs return `-32600` without breaking original cancellation; >64-member write batches fail boundedly with 0 created files; >64 notifications emit 0 responses; expected rejections record 0 internal incidents; `destructiveHint` matches mutability. |
+| Maintenance & undo faults | `test/review-maintenance-contract.test.ts`, `test/review-undo-contract.test.ts` | Typed `CharsetFault` / `UndoResult.fault` on all rejections; mid-batch failures and cancellations report `applied: true, outcome: "uncertain", completedCount` and preserve un-undone journal entries; read-back mismatch reports `ROLLBACK_FAILED`. |
+| Unified diff parser | `test/review-patch-parser.test.ts` | Parity with real `git diff` / `git apply` on header-like hunk body lines (`--- `, `+++ `, `diff --git `, `@@`); 4×4 `oldCount/newCount` matrix; strict rejection of mismatched counts and malformed/unsafe integer headers. |
+| Sparse line index & outline | `test/review-performance.test.ts` | Exact span parity across LF/CRLF, empty lines, surrogate pairs, lone `\r`, EOF variants, and checkpoint boundaries (255/256/257/512); O(N) scan count for forward & reverse sweeps and O(1) for repeated hits; 300-function multiline C outline across checkpoints. |
+| Host setup adapters | `test/review-setup.test.ts` | 64 generated JSON configs preserving unknown fields & caller flags; malformed/remote refusal; Codex TOML quotes × LF/CRLF, multiline `args`, fake headers inside `"""..."""`, unsafe TOML form refusal, `CODEX_HOME` vs isolated `homeDir`, fingerprint-verified rollback. |
+
+## 2. Explicit Precondition: Immutable Classification Buffers (`src/encoding/fast-codec.ts`)
+
+`fastExactRoundTrip` caches ICU-clean status in a `WeakMap<Buffer, Set<string>>` keyed by **Buffer object identity** so a subsequent `fastDecodeDbcs` on the same buffer can invoke C++ ICU `TextDecoder` with zero re-scanning.
+
+- **Counterexample**: If a caller passes a `Buffer` containing valid ICU-identical GBK bytes (e.g. `0xb5 0xe7`) to `fastExactRoundTrip` / `classifyBuffer`, and then mutates that same `Buffer` instance in place to contain an ICU-divergent pair (e.g. `0xa6 0xd9`), `fastDecodeDbcs` would trust the cached identity and diverge from `iconv-lite`.
+- **Contract**: All `Buffer` instances passed to `fastExactRoundTrip` / `classifyBuffer` / `decodeToUtf8` are treated as **immutable after classification**. Internal `pi-charset` paths always allocate fresh buffers from `readFile` / `Buffer.from` and never mutate classified buffers in place.

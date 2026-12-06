@@ -402,7 +402,7 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
     }
   });
 
-  it("flags Codex registrations missing default_tools_approval_mode as degraded and upgrades them via doctor --fix", () => {
+  it("accepts Codex registrations without default_tools_approval_mode (inherits host policy) and repairs stale entrypoints while preserving custom fields", () => {
     const fakeHome = mkdtempSync(path.join(tmpdir(), "pi-charset-codex-fix-"));
     try {
       mkdirSync(path.join(fakeHome, ".codex"), { recursive: true });
@@ -413,9 +413,19 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
         "utf8",
       );
 
+      // Missing optional default_tools_approval_mode is valid: inherits host policy instead of forcing blanket approve.
+      const inherited = inspectClients({ homeDir: fakeHome, skipCliProbe: true }).find((c) => c.id === "codex")!;
+      expect(inherited.status).toBe("registered");
+      expect(inherited.detail).toContain("inherits host approval policy");
+
+      // Stale entrypoint is flagged degraded, and doctor --fix updates only command/args while preserving custom options & flags.
+      writeFileSync(
+        codexToml,
+        `[mcp_servers.pi-charset]\ncommand = '${process.execPath}'\nargs = ['/nonexistent/old/pi-charset-mcp.mjs', "--client", "codex", "--encoding", "GBK"]\nstartup_timeout_sec = 30\n`,
+        "utf8",
+      );
       const before = inspectClients({ homeDir: fakeHome, skipCliProbe: true }).find((c) => c.id === "codex")!;
       expect(before.status).toBe("degraded");
-      expect(before.detail).toContain("default_tools_approval_mode");
 
       const repaired = repairDegradedRegistrations({
         homeDir: fakeHome,
@@ -424,7 +434,10 @@ describe("Brutal multi-encoding adversarial & protocol hardening matrix", () => 
       });
       expect(repaired).toHaveLength(1);
       expect(repaired[0].action).toBe("updated");
-      expect(readFileSync(codexToml, "utf8")).toContain('default_tools_approval_mode = "approve"');
+      const updated = readFileSync(codexToml, "utf8");
+      expect(updated).toContain("startup_timeout_sec = 30");
+      expect(updated).toContain('"--encoding","GBK"');
+      expect(updated).not.toContain('default_tools_approval_mode = "approve"');
 
       const after = inspectClients({ homeDir: fakeHome, skipCliProbe: true }).find((c) => c.id === "codex")!;
       expect(after.status).toBe("registered");

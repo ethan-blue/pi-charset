@@ -43,6 +43,7 @@ const SUPPORTED_PROTOCOLS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 const DEFAULT_READ_LIMIT = 2000;
 const MAX_READ_BYTES = 50 * 1024;
 const MAX_PENDING_REQUESTS = 64;
+const MAX_PENDING_BYTES = 32 * 1024 * 1024;
 const MAX_CONCURRENT_READS = 8;
 const READ_ONLY_TOOLS = new Set(["charset_read", "charset_grep", "charset_check"]);
 const MCP_INSTRUCTIONS =
@@ -231,7 +232,7 @@ export const MCP_TOOLS = [
     annotations: {
       title: "Write File (Encoding-Safe)",
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: true,
       openWorldHint: false,
     },
@@ -258,7 +259,7 @@ export const MCP_TOOLS = [
     annotations: {
       title: "Edit File (Encoding-Safe)",
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: false,
       openWorldHint: false,
     },
@@ -374,7 +375,7 @@ export const MCP_TOOLS = [
     annotations: {
       title: "Fix Encoding / EOL / Undo",
       readOnlyHint: false,
-      destructiveHint: false,
+      destructiveHint: true,
       idempotentHint: false,
       openWorldHint: false,
     },
@@ -574,7 +575,7 @@ export function createMcpDispatcher(
       const expectedVersion = coerceOptionalString(args, "expectedVersion");
       const absPath = resolveEditPath(pathArg, baseCwd);
       // Parent directory creation happens inside writeFileDetailed ONLY after expectedVersion + Gate 1/3 pass.
-      const outcome = await writeFileDetailed(absPath, args.content, scope, expectedVersion);
+      const outcome = await writeFileDetailed(absPath, args.content, scope, expectedVersion, undefined, signal);
       const suffix = notesToSuffix(drainEncodingNotes(absPath));
       return {
         text: `Successfully wrote ${pathArg} (${outcome.bytesOnDisk}B, ${outcome.encoding}, ${outcome.eol})${suffix}`,
@@ -620,6 +621,16 @@ export function createMcpDispatcher(
       };
       const epoch = scope.epoch;
       return withPathLock(absPath, async () => {
+        if (signal?.aborted) {
+          throw new CharsetFault("[CANCELLED; not_applied] Edit cancelled before execution.", {
+            code: "CANCELLED",
+            category: "conflict",
+            phase: "validate",
+            outcome: "not_applied",
+            retryable: false,
+            actionHint: "Retry the edit if it should still be applied.",
+          });
+        }
         const prepared = await prepareEditWithPlan(absPath, planner, scope, expectedVersion);
         const outcome = await commitPlanLocked(prepared, scope, epoch, signal);
         const suffix = notesToSuffix(drainEncodingNotes(absPath));
@@ -643,7 +654,7 @@ export function createMcpDispatcher(
           text: `Successfully edited ${pathArg} (${prepared.snapshot.encoding}).${diff ? `\n${diff}` : ""}${anchorBlock}${suffix}`,
           structuredContent: { ...outcome, path: absPath, mode, editCount: prepared.plan.ranges.length },
         };
-      });
+      }, { signal });
     }
 
     if (name === "charset_apply_patch") {
@@ -765,11 +776,17 @@ export function createMcpDispatcher(
           );
         }
         const absPath = resolveEditPath(pathArg, baseCwd);
-        const res = await normalizeFileLineEndings(absPath, to, scope, dryRun);
+        const res = await normalizeFileLineEndings(absPath, to, scope, dryRun, undefined, signal);
+        if (!res.ok) {
+          return failTool(
+            res.text,
+            res.fault ?? { code: "INTERNAL", category: "engine", phase: "commit", outcome: "uncertain", retryable: false, actionHint: "Re-read the file to inspect state." },
+            "fix",
+          );
+        }
         return {
           text: res.text,
-          ...(res.ok ? {} : { isError: true }),
-          structuredContent: { ok: res.ok, action, dryRun, applied: !dryRun && Boolean(res.changed), changed: Boolean(res.changed), path: absPath },
+          structuredContent: { ok: true, action, dryRun, applied: !dryRun && Boolean(res.changed), changed: Boolean(res.changed), path: absPath },
         };
       }
       if (action === "convert") {
@@ -781,38 +798,63 @@ export function createMcpDispatcher(
           );
         }
         const absPath = resolveEditPath(pathArg, baseCwd);
-        const res = await convertFileEncoding(absPath, toArg, scope, { bom, dryRun });
+        const res = await convertFileEncoding(absPath, toArg, scope, { bom, dryRun, signal });
+        if (!res.ok) {
+          return failTool(
+            res.text,
+            res.fault ?? { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Check target encoding and file state." },
+            "fix",
+          );
+        }
         return {
           text: res.text,
-          ...(res.ok ? {} : { isError: true }),
-          structuredContent: { ok: res.ok, action, dryRun, applied: !dryRun && Boolean(res.changed), changed: Boolean(res.changed), path: absPath },
+          structuredContent: { ok: true, action, dryRun, applied: !dryRun && Boolean(res.changed), changed: Boolean(res.changed), path: absPath },
         };
       }
       if (action === "auto_fix_eol") {
         const targetAbs = pathArg ? resolveEditPath(pathArg, baseCwd) : null;
-        const res = await autoFixMixedLineEndings(baseCwd, targetAbs, scope, dryRun);
+        const res = await autoFixMixedLineEndings(baseCwd, targetAbs, scope, dryRun, signal);
+        if (!res.ok) {
+          return failTool(
+            res.text,
+            res.fault ?? { code: "INTERNAL", category: "engine", phase: "commit", outcome: "uncertain", retryable: false, actionHint: "Re-read affected files to inspect state." },
+            "fix",
+          );
+        }
         return {
           text: res.text,
-          ...(res.ok ? {} : { isError: true }),
-          structuredContent: { ok: res.ok, action, dryRun, applied: !dryRun && Boolean(res.changed), changed: Boolean(res.changed) },
+          structuredContent: {
+            ok: true,
+            action,
+            dryRun,
+            applied: !dryRun && Boolean(res.changed),
+            changed: Boolean(res.changed),
+            ...(res.completedCount !== undefined ? { completedCount: res.completedCount } : {}),
+            ...(res.batchId !== undefined ? { batchId: res.batchId } : {}),
+          },
         };
       }
       if (action === "undo") {
         const target = targetArg && targetArg.trim() ? targetArg.trim() : undefined;
-        const res = await undoWrite(target, baseCwd, scope, { dryRun });
+        const res = await undoWrite(target, baseCwd, scope, { dryRun, signal });
         if (!res.ok) {
+          const fault: FaultMetadata = res.fault ?? {
+            code: "CONFLICT",
+            category: "conflict",
+            phase: "rollback",
+            outcome: res.entries && res.entries.length > 0 ? "uncertain" : "not_applied",
+            retryable: false,
+            applied: Boolean(res.entries && res.entries.length > 0),
+            ...(res.entries && res.entries.length > 0 ? { completedCount: res.entries.length } : {}),
+            ...(res.batchId !== undefined ? { batchId: res.batchId } : {}),
+            actionHint: "Inspect the file and session journal before retrying undo.",
+          };
+          recordFault(fault, "fix");
           return {
             text: res.reason,
             isError: true,
             structuredContent: {
-              ...toMcpErrorEnvelope({
-                code: "CONFLICT",
-                category: "conflict",
-                phase: "rollback",
-                outcome: "not_applied",
-                retryable: false,
-                actionHint: "Inspect the file and session journal before retrying undo.",
-              }),
+              ...toMcpErrorEnvelope(fault),
               ok: false,
               action: "undo",
               dryRun,
@@ -973,6 +1015,7 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
   let sendChain = Promise.resolve();
   let mutatingChain = Promise.resolve();
   let pendingCount = 0;
+  let pendingBytes = 0;
   let activeReads = 0;
   const readWaiters: Array<() => void> = [];
   const activeReadPromises = new Set<Promise<void>>();
@@ -1042,11 +1085,50 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
     return false;
   };
 
-  const runSingle = async (item: unknown): Promise<JsonRpcResponse | null> => {
-    const id = item && typeof item === "object" ? (item as Record<string, unknown>).id : null;
-    const idKey = typeof id === "string" || typeof id === "number" ? id : null;
-    const controller = idKey !== null ? new AbortController() : undefined;
-    if (idKey !== null && controller) inFlight.set(idKey, controller);
+  const extractIdKey = (item: unknown): string | number | null => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const id = (item as Record<string, unknown>).id;
+    return typeof id === "string" || typeof id === "number" ? id : null;
+  };
+
+  const isNotificationObj = (item: unknown): boolean =>
+    Boolean(item && typeof item === "object" && !Array.isArray(item) && (item as Record<string, unknown>).id === undefined);
+
+  const isInitializeObj = (item: unknown): boolean =>
+    Boolean(item && typeof item === "object" && !Array.isArray(item) && (item as Record<string, unknown>).method === "initialize");
+
+  const runSingle = async (item: unknown, preRegistered?: { idKey: string | number; controller: AbortController }): Promise<JsonRpcResponse | null> => {
+    const idKey = preRegistered?.idKey ?? extractIdKey(item);
+    const controller = preRegistered?.controller;
+    if (controller?.signal.aborted && !isInitializeObj(item)) {
+      if (isNotificationObj(item)) return null;
+      const isToolCall = item && typeof item === "object" && (item as Record<string, unknown>).method === "tools/call";
+      if (isToolCall) {
+        const cancelFault: FaultMetadata = {
+          code: "CANCELLED",
+          category: "conflict",
+          phase: "validate",
+          outcome: "not_applied",
+          retryable: false,
+          applied: false,
+          actionHint: "Request was cancelled while queued; retry if still desired.",
+        };
+        return {
+          jsonrpc: "2.0",
+          id: idKey,
+          result: {
+            content: [{ type: "text", text: "[CANCELLED; not_applied] Request cancelled while queued before execution." }],
+            structuredContent: toMcpErrorEnvelope(cancelFault),
+            isError: true,
+          },
+        };
+      }
+      return {
+        jsonrpc: "2.0",
+        id: idKey,
+        error: { code: -32800, message: "Request cancelled while queued." },
+      };
+    }
     try {
       return await handleRequest(item, controller?.signal);
     } catch (err) {
@@ -1056,11 +1138,14 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
         error: { code: -32603, message: `Internal error: ${err instanceof Error ? err.message : String(err)}` },
       };
     } finally {
-      if (idKey !== null) inFlight.delete(idKey);
+      if (preRegistered && inFlight.get(preRegistered.idKey) === preRegistered.controller) {
+        inFlight.delete(preRegistered.idKey);
+      }
     }
   };
 
   const dispatchRaw = (raw: string) => {
+    const rawBytes = Buffer.byteLength(raw, "utf8");
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -1068,20 +1153,126 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
       void trackTask(send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: `Parse error: ${(e as Error).message}` } }));
       return;
     }
-    // Handle cancellation notifications immediately out-of-band so they can abort an in-flight call.
+    // Handle cancellation notifications immediately out-of-band so they can abort queued or in-flight calls.
     if (cancelIfNotification(parsed)) return;
 
-    if (pendingCount >= MAX_PENDING_REQUESTS) {
-      const idVal =
-        parsed && typeof parsed === "object" && !Array.isArray(parsed) &&
-        (typeof (parsed as Record<string, unknown>).id === "string" || typeof (parsed as Record<string, unknown>).id === "number")
-          ? ((parsed as Record<string, unknown>).id as string | number)
-          : null;
-      void trackTask(send({ jsonrpc: "2.0", id: idVal, error: { code: -32000, message: `Server busy: queue limit (${MAX_PENDING_REQUESTS}) exceeded.` } }));
+    if (Array.isArray(parsed)) {
+      if (parsed.length === 0) {
+        void trackTask(send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: empty batch." } }));
+        return;
+      }
+      // Process out-of-band cancellation notifications inside the batch immediately.
+      const remaining: unknown[] = [];
+      for (const item of parsed) {
+        if (cancelIfNotification(item)) continue;
+        remaining.push(item);
+      }
+      if (remaining.length === 0) return;
+
+      const memberCount = remaining.length;
+      if (memberCount > MAX_PENDING_REQUESTS || pendingCount + memberCount > MAX_PENDING_REQUESTS || pendingBytes + rawBytes > MAX_PENDING_BYTES) {
+        // Notifications receive zero responses even under overload.
+        const nonNotifications = remaining.filter((it) => !isNotificationObj(it));
+        if (nonNotifications.length === 0) return;
+        if (memberCount > MAX_PENDING_REQUESTS) {
+          void trackTask(send({
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32000, message: `Server busy: batch size (${memberCount}) exceeds queue limit (${MAX_PENDING_REQUESTS}).` },
+          }));
+          return;
+        }
+        const rejections: JsonRpcResponse[] = nonNotifications.map((it) => ({
+          jsonrpc: "2.0",
+          id: extractIdKey(it),
+          error: { code: -32000, message: `Server busy: queue limit (${MAX_PENDING_REQUESTS}) exceeded.` },
+        }));
+        void trackTask(send(rejections));
+        return;
+      }
+
+      // Register cancellation controllers at queue entry for every non-initialize request with an ID,
+      // rejecting duplicate active IDs immediately without clobbering existing ownership.
+      const registrations: Array<{ item: unknown; dupError?: JsonRpcResponse; reg?: { idKey: string | number; controller: AbortController } }> = [];
+      for (const item of remaining) {
+        const idKey = extractIdKey(item);
+        if (idKey !== null && !isInitializeObj(item)) {
+          if (inFlight.has(idKey)) {
+            registrations.push({
+              item,
+              dupError: { jsonrpc: "2.0", id: idKey, error: { code: -32600, message: `Invalid Request: duplicate active request id (${String(idKey)}).` } },
+            });
+            continue;
+          }
+          const controller = new AbortController();
+          inFlight.set(idKey, controller);
+          registrations.push({ item, reg: { idKey, controller } });
+        } else {
+          registrations.push({ item });
+        }
+      }
+
+      pendingCount += memberCount;
+      pendingBytes += rawBytes;
+      const waitForReads = [...activeReadPromises];
+      const task = mutatingChain.then(async () => {
+        try {
+          if (waitForReads.length > 0) await Promise.allSettled(waitForReads);
+          const responses: JsonRpcResponse[] = [];
+          for (const entry of registrations) {
+            if (entry.dupError) {
+              responses.push(entry.dupError);
+              continue;
+            }
+            const res = await runSingle(entry.item, entry.reg);
+            if (res) responses.push(res);
+          }
+          if (responses.length > 0) await send(responses);
+        } catch (err) {
+          await send({ jsonrpc: "2.0", id: null, error: { code: -32603, message: `Internal error: ${err instanceof Error ? err.message : String(err)}` } });
+        } finally {
+          for (const entry of registrations) {
+            if (entry.reg && inFlight.get(entry.reg.idKey) === entry.reg.controller) {
+              inFlight.delete(entry.reg.idKey);
+            }
+          }
+          pendingCount -= memberCount;
+          pendingBytes -= rawBytes;
+        }
+      });
+      mutatingChain = task;
+      void trackTask(task);
       return;
     }
 
+    if (pendingCount + 1 > MAX_PENDING_REQUESTS || pendingBytes + rawBytes > MAX_PENDING_BYTES) {
+      if (isNotificationObj(parsed)) return;
+      void trackTask(send({
+        jsonrpc: "2.0",
+        id: extractIdKey(parsed),
+        error: { code: -32000, message: `Server busy: queue limit (${MAX_PENDING_REQUESTS}) exceeded.` },
+      }));
+      return;
+    }
+
+    const idKey = extractIdKey(parsed);
+    let preReg: { idKey: string | number; controller: AbortController } | undefined;
+    if (idKey !== null && !isInitializeObj(parsed)) {
+      if (inFlight.has(idKey)) {
+        void trackTask(send({
+          jsonrpc: "2.0",
+          id: idKey,
+          error: { code: -32600, message: `Invalid Request: duplicate active request id (${String(idKey)}).` },
+        }));
+        return;
+      }
+      const controller = new AbortController();
+      inFlight.set(idKey, controller);
+      preReg = { idKey, controller };
+    }
+
     pendingCount++;
+    pendingBytes += rawBytes;
 
     // Run read-only tool calls & metadata queries concurrently (after initialize and any prior mutations) so multi-file
     // reads/greps do not head-of-line block each other and can be cancelled out-of-band immediately.
@@ -1092,7 +1283,7 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
           await waitForMutations;
           await acquireReadSlot();
           try {
-            const res = await runSingle(parsed);
+            const res = await runSingle(parsed, preReg);
             if (res) await send(res);
           } finally {
             releaseReadSlot();
@@ -1100,7 +1291,9 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
         } catch (err) {
           await send({ jsonrpc: "2.0", id: null, error: { code: -32603, message: `Internal error: ${err instanceof Error ? err.message : String(err)}` } });
         } finally {
+          if (preReg && inFlight.get(preReg.idKey) === preReg.controller) inFlight.delete(preReg.idKey);
           pendingCount--;
+          pendingBytes -= rawBytes;
         }
       })();
       activeReadPromises.add(readPromise);
@@ -1113,26 +1306,14 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
     const task = mutatingChain.then(async () => {
       try {
         if (waitForReads.length > 0) await Promise.allSettled(waitForReads);
-        if (Array.isArray(parsed)) {
-          if (parsed.length === 0) {
-            await send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: empty batch." } });
-            return;
-          }
-          const responses: JsonRpcResponse[] = [];
-          for (const item of parsed) {
-            if (cancelIfNotification(item)) continue;
-            const res = await runSingle(item);
-            if (res) responses.push(res);
-          }
-          if (responses.length > 0) await send(responses);
-          return;
-        }
-        const res = await runSingle(parsed);
+        const res = await runSingle(parsed, preReg);
         if (res) await send(res);
       } catch (err) {
         await send({ jsonrpc: "2.0", id: null, error: { code: -32603, message: `Internal error: ${err instanceof Error ? err.message : String(err)}` } });
       } finally {
+        if (preReg && inFlight.get(preReg.idKey) === preReg.controller) inFlight.delete(preReg.idKey);
         pendingCount--;
+        pendingBytes -= rawBytes;
       }
     });
     mutatingChain = task;

@@ -1,0 +1,46 @@
+# 写入、删除、锁与回滚安全规范
+
+本文档定义 `pi-charset` 所有修改路径（`write`、`edit`、`apply_patch`、`normalize_eol`、`auto_fix_eol`、`convert`、`undo`）的精确安全边界与信任模型。
+
+## 1. 跨进程协作文件锁（`src/file-lock.ts`）
+
+所有写路径均通过 `withCooperativeFileLocks` 按规范化目标路径串行化：
+
+- **规范化锁键**：通过 `realpath` 解析最深已存在祖先目录并拼接剩余路径段，在 Windows 上统一大小写与路径分隔符，确保相对别名、大小写差异与目录符号链接映射到同一把锁。
+- **按用户隔离的锁目录**：锁目录位于当前用户的临时目录下 `<lockRoot>/<sha256(key)>.lock`（可通过 `PI_CHARSET_LOCK_DIR` 覆盖用于测试隔离）。
+- **原子获取**：通过 `mkdir(lockDir)` 原子创建锁目录并写入含随机 token、PID 与时间戳的 `owner.json`。
+- **绝不按时间盲目抢锁**：等待方在超时（默认 10 秒，可通过 `PI_CHARSET_LOCK_TIMEOUT_MS` 调整）后返回 `LOCK_BUSY`（`outcome: "not_applied"`），绝不因锁文件存在时间较长而强行删除。
+- **凭 token 校验释放**：释放锁前必须校验 `owner.json` 中的 token 与本调用完全一致，否则拒绝删除目录。
+- **无死锁有序加锁**：多文件操作（`apply_patch`、`undoBatch`）按严格字典序一次性加锁；通过 `AsyncLocalStorage` 维护持锁栈，禁止递归重入或逆序嵌套加锁（触发 `LOCK_INVARIANT_FAILED`）。
+
+### 明确的信任边界
+
+该锁串行化**同一操作系统用户下的多个协作 `pi-charset` 进程**（Pi、Codex、Antigravity、Claude Code、Cursor 或 CLI）。它**不能**阻止非协作外部编辑器（如记事本、IDE、`git checkout`）的并发写入；针对非协作写入者：
+
+- 落盘前字节复核与 Gate 2 写后校验会检测并发干扰。
+- Gate 2 不一致时绝不盲目覆盖外部修改，而是保留磁盘现状并抛出 `WRITE_VERIFY_FAILED`（`applied: true, verified: false, outcome: "uncertain"`）。
+
+## 2. 非普通文件拦截与删除前二次复核
+
+- `writeEncodedLocked` 与 `atomicReplace` 在读取或替换前检查 `lstat`，拒绝所有非普通文件（符号链接、目录、FIFO 管道、Socket、块/字符设备）及多硬链接文件，且不伪造撤销日志。
+- 所有 `unlink` 路径（`apply_patch` Delete、`apply_patch` Move 删源文件、`undo` 删除新建文件）在删除前均执行 `assertSafeRegularFileForDelete`，重新验证：
+  1. 目标仍为普通单链接可写文件（`isFile() && !isSymbolicLink() && nlink === 1 && (mode & 0o222) !== 0` 且 `access(..., W_OK)` 通过）；
+  2. 记录的 `(dev, ino)` 文件身份未变；
+  3. 当前磁盘字节与预检快照完全一致。
+- `src/journal.ts` 在写入后记录 `afterIdentity`（`dev/ino`）。链式撤销通过原子重命名恢复文件时，会自动将前一条匹配日志的 `afterIdentity` 更新为新 inode，保证连续撤销正常工作的同时，仍能拦截外部“删后重建同内容文件”的替换攻击。
+
+## 3. 多文件部分提交的不确定态报告
+
+POSIX 与 NTFS 均不提供跨多个文件的硬件级原子事务。当 `apply_patch`、`auto_fix_eol` 或 `undoBatch` 在**至少 1 个文件已落盘后**发生错误或取消：
+
+- 返回结构化 `CharsetFault` / `UndoResult.fault`，明确标注 `applied: true`、`verified: false`、`committed: false`、`outcome: "uncertain"`、`completedCount` 与 `batchId`。
+- 尚未撤销的日志条目保持完整，便于调用方核对磁盘状态后继续处理。
+
+## 4. MCP 协议与安装器安全
+
+- **取消与准入控制**：`startMcpStdioServer` 在入队瞬间即登记 `AbortController`（永不取消 `initialize`），将 `signal` 透传到所有写/改/维护/撤销路径；拒绝重复活跃请求 ID（`-32600`）且不覆盖原请求取消权；按 batch 成员数（`<= 64`）与总字节数（`<= 32 MiB`）限流，超限通知零响应。
+- **工具注解准确性**：写/改/补丁/修复工具均声明 `destructiveHint: true`；只读工具声明 `readOnlyHint: true, destructiveHint: false`。
+- **宿主安装器（`src/setup/adapters.ts`）**：
+  - JSON 配置合并仅更新 `command`/`args`，完整保留未知字段（`env`/`cwd`/`timeout`/权限/附加参数），拒绝畸形或远程 URL 配置项。
+  - Codex TOML 外科式更新仅修改 `command`/`args`，默认继承宿主审批策略（不再自动注入 `default_tools_approval_mode = "approve"`），正确跳过三引号多行字符串并尊重 `CODEX_HOME`，拒绝重复/内联/点号键/远程 URL 写法。
+  - 回滚前校验安装后指纹（JSON 条目 SHA-256 / Codex 文件 SHA-256），若安装后文件被人工修改则拒绝覆盖。

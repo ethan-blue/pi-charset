@@ -36,6 +36,7 @@ export type MultiFilePatchOp =
     };
 
 const UNIFIED_HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:\s*(.*))?$/;
+const UNIFIED_LIKE_HUNK_RE = /^@@\s+-\S+\s+\+\S+\s+@@/;
 const CODEX_HUNK_RE = /^@@(?:\s+(.*))?$/;
 const CODEX_BEGIN_RE = /^\*{3}\s*Begin Patch(?:\s*\*{3})?\s*$/;
 const CODEX_END_RE = /^\*{3}\s*End Patch(?:\s*\*{3})?\s*$/;
@@ -86,6 +87,9 @@ function parseHunkLines(lines: readonly string[], startIndex: number, stopAt: (l
   while (i < lines.length && !stopAt(lines[i])) {
     const line = lines[i];
     const uMatch = UNIFIED_HUNK_RE.exec(line);
+    if (!uMatch && UNIFIED_LIKE_HUNK_RE.test(line)) {
+      throw new EditError("INVALID_INPUT", `Malformed unified hunk header at patch line ${i + 1}: ${JSON.stringify(line.slice(0, 80))}.`);
+    }
     const cMatch = !uMatch ? CODEX_HUNK_RE.exec(line) : null;
     if (!uMatch && !cMatch) {
       // Skip optional unified file headers (`diff --git`, `index`, `---`, `+++`) before first hunk.
@@ -99,9 +103,28 @@ function parseHunkLines(lines: readonly string[], startIndex: number, stopAt: (l
       }
       throw new EditError("INVALID_INPUT", `Expected hunk header "@@" at patch line ${i + 1}, got ${JSON.stringify(line.slice(0, 80))}.`);
     }
+    const hunkHeaderLine = i + 1;
     const oldStart = uMatch ? Number(uMatch[1]) : undefined;
     const oldCount = uMatch ? (uMatch[2] !== undefined ? Number(uMatch[2]) : 1) : undefined;
+    const newStart = uMatch ? Number(uMatch[3]) : undefined;
     const newCount = uMatch ? (uMatch[4] !== undefined ? Number(uMatch[4]) : 1) : undefined;
+    if (uMatch) {
+      if (
+        !Number.isSafeInteger(oldStart) ||
+        !Number.isSafeInteger(oldCount) ||
+        !Number.isSafeInteger(newStart) ||
+        !Number.isSafeInteger(newCount) ||
+        oldStart! < 0 ||
+        oldCount! < 0 ||
+        newStart! < 0 ||
+        newCount! < 0 ||
+        (oldStart === 0 && oldCount! > 0) ||
+        (newStart === 0 && newCount! > 0)
+      ) {
+        throw new EditError("INVALID_INPUT", `Invalid unified hunk range at patch line ${hunkHeaderLine}: ${JSON.stringify(line.slice(0, 80))}.`);
+      }
+    }
+    const isUnified = oldCount !== undefined && newCount !== undefined;
     const header = (uMatch ? uMatch[5] : cMatch?.[1])?.trim() || undefined;
     i++;
 
@@ -112,20 +135,45 @@ function parseHunkLines(lines: readonly string[], startIndex: number, stopAt: (l
     let atEndOfFile = false;
     let lastKind: " " | "-" | "+" | null = null;
 
-    while (i < lines.length && !stopAt(lines[i])) {
+    while (i < lines.length) {
       const cur = lines[i];
-      if (UNIFIED_HUNK_RE.test(cur) || CODEX_HUNK_RE.test(cur)) break;
-      if (cur === "*** End of File") {
-        atEndOfFile = true;
-        i++;
-        break;
-      }
+      const needsOld = isUnified && oldLines.length < oldCount!;
+      const needsNew = isUnified && newLines.length < newCount!;
+      const needsMoreUnified = needsOld || needsNew;
+
       if (cur.startsWith("\\ No newline at end of file")) {
         if (lastKind === "-") oldNoNewlineAtEof = true;
         else if (lastKind === "+") newNoNewlineAtEof = true;
         else if (lastKind === " ") { oldNoNewlineAtEof = true; newNoNewlineAtEof = true; }
         i++;
         continue;
+      }
+
+      if (isUnified && !needsMoreUnified) {
+        if (stopAt(cur) || UNIFIED_HUNK_RE.test(cur) || UNIFIED_LIKE_HUNK_RE.test(cur) || CODEX_HUNK_RE.test(cur)) {
+          break;
+        }
+        if (cur === "") {
+          i++;
+          break;
+        }
+        throw new EditError(
+          "INVALID_INPUT",
+          `Unified hunk at patch line ${hunkHeaderLine} exceeds declared counts (-${oldCount}/+${newCount}) at line ${i + 1}.`,
+        );
+      }
+
+      if (!isUnified && stopAt(cur)) break;
+      // While a unified hunk still needs old/new lines, `--- ...` and `+++ ...` are body deletions/additions,
+      // not new file headers; only non-body structural markers (`diff --git `, `*** ...`, `@@`) terminate early.
+      if (isUnified && stopAt(cur) && !cur.startsWith("-") && !cur.startsWith("+") && !cur.startsWith(" ")) {
+        break;
+      }
+      if (UNIFIED_HUNK_RE.test(cur) || UNIFIED_LIKE_HUNK_RE.test(cur) || CODEX_HUNK_RE.test(cur)) break;
+      if (cur === "*** End of File") {
+        atEndOfFile = true;
+        i++;
+        break;
       }
       if (cur.startsWith(" ")) {
         const body = cur.slice(1);
@@ -142,10 +190,15 @@ function parseHunkLines(lines: readonly string[], startIndex: number, stopAt: (l
         lastKind = "+";
         i++;
       } else if (cur === "") {
-        const needsMoreUnified =
-          oldCount !== undefined && newCount !== undefined && (oldLines.length < oldCount || newLines.length < newCount);
         // Trailing blank line at end of patch text or empty context line inside unified diff.
-        if (!needsMoreUnified && (i === lines.length - 1 || stopAt(lines[i + 1]) || UNIFIED_HUNK_RE.test(lines[i + 1]) || CODEX_HUNK_RE.test(lines[i + 1]))) {
+        if (
+          !needsMoreUnified &&
+          (i === lines.length - 1 ||
+            stopAt(lines[i + 1]) ||
+            UNIFIED_HUNK_RE.test(lines[i + 1]) ||
+            UNIFIED_LIKE_HUNK_RE.test(lines[i + 1]) ||
+            CODEX_HUNK_RE.test(lines[i + 1]))
+        ) {
           i++;
           break;
         }
@@ -158,6 +211,12 @@ function parseHunkLines(lines: readonly string[], startIndex: number, stopAt: (l
       }
     }
 
+    if (isUnified && (oldLines.length !== oldCount || newLines.length !== newCount)) {
+      throw new EditError(
+        "INVALID_INPUT",
+        `Unified hunk at patch line ${hunkHeaderLine} declared -${oldCount}/+${newCount} lines, but body had -${oldLines.length}/+${newLines.length}.`,
+      );
+    }
     if (oldLines.length === 0 && newLines.length === 0) {
       throw new EditError("INVALID_INPUT", "Empty patch hunk is not allowed.");
     }

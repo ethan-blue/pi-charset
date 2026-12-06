@@ -4,6 +4,7 @@ import { lstat, mkdir, readFile, unlink } from "node:fs/promises";
 import * as path from "node:path";
 import {
   afterWrite,
+  assertSafeRegularFileForDelete,
   atomicReplace,
   canonicalKey,
   checkEditAbort,
@@ -17,6 +18,7 @@ import {
   type PreparedEdit,
   type ReadScope,
 } from "../operations";
+import { CharsetFault, isCharsetFault } from "../faults";
 import { allocateBatchId, autoCommitBatch, recordWrite } from "../journal";
 import type { ResolvedConfig } from "../config";
 import { drainEncodingNotes, notesToSuffix, pushEncodingNote } from "../notify";
@@ -209,8 +211,8 @@ export async function executeApplyPatch(
           results.push({ action: "added", path: item.displayPath });
           summaryLines.push(`A ${item.displayPath}`);
         } else if (item.kind === "delete") {
-          const cur = await readFile(item.absPath).catch(() => null);
-          if (!cur?.equals(item.snapshot.raw)) throw new EditError("STALE_PLAN", `Target file changed before deletion: ${item.displayPath}`);
+          await assertSafeRegularFileForDelete(item.absPath, item.snapshot.raw, item.snapshot.identity);
+          checkEditAbort(signal);
           await unlink(item.absPath);
           await recordWrite(item.absPath, item.snapshot.raw, null, "delete", batchId);
           committedLabels.push(`D ${item.displayPath}`);
@@ -220,8 +222,7 @@ export async function executeApplyPatch(
           summaryLines.push(`D ${item.displayPath}`);
         } else {
           const { snapshot, bytes } = item.prepared;
-          const curSrc = await readFile(item.absPath).catch(() => null);
-          if (!curSrc?.equals(snapshot.raw)) throw new EditError("STALE_PLAN", `Source file changed before move: ${item.displayPath}`);
+          await assertSafeRegularFileForDelete(item.absPath, snapshot.raw, snapshot.identity);
           await mkdir(path.dirname(item.destAbsPath), { recursive: true });
           await atomicReplace(item.destAbsPath, bytes, null, undefined, signal);
           if (snapshot.rule.verifyWrite !== false) {
@@ -235,25 +236,17 @@ export async function executeApplyPatch(
           afterWrite(item.destAbsPath, bytes, scope, item.destKey, epoch);
           const destLabelIdx = committedLabels.length;
           committedLabels.push(`A ${item.moveToDisplay}`);
-          // Re-verify source identity and exact bytes immediately before unlinking so an external edit
-          // that landed while writing the destination is never silently deleted.
-          const srcStatBeforeUnlink = await lstat(item.absPath).catch(() => null);
-          const srcBytesBeforeUnlink =
-            srcStatBeforeUnlink &&
-            srcStatBeforeUnlink.isFile() &&
-            !srcStatBeforeUnlink.isSymbolicLink() &&
-            srcStatBeforeUnlink.nlink === 1 &&
-            srcStatBeforeUnlink.dev === snapshot.identity.dev &&
-            srcStatBeforeUnlink.ino === snapshot.identity.ino
-              ? await readFile(item.absPath).catch(() => null)
-              : null;
-          if (!srcBytesBeforeUnlink?.equals(snapshot.raw)) {
+          // Re-verify source identity, regular-file type, permissions, and exact bytes immediately before unlinking.
+          try {
+            await assertSafeRegularFileForDelete(item.absPath, snapshot.raw, snapshot.identity);
+          } catch {
             throw new EditError(
               "STALE_PLAN",
               `Source file changed externally during move; preserved modified source ${item.displayPath} without deleting it.`,
               "unknown",
             );
           }
+          checkEditAbort(signal);
           await unlink(item.absPath);
           await recordWrite(item.absPath, snapshot.raw, null, "delete", batchId);
           committedLabels[destLabelIdx] = `R ${item.displayPath} -> ${item.moveToDisplay}`;
@@ -272,8 +265,27 @@ export async function executeApplyPatch(
     } catch (error) {
       if (committedLabels.length > 0) {
         const baseMsg = error instanceof Error ? error.message : String(error);
-        const code = error instanceof EditError ? error.code : "COMMIT_UNKNOWN";
-        throw new EditError(code, `Partial commit (${committedLabels.join(", ")} already written; use /charset-undo b${batchId} to revert): ${baseMsg}`, "unknown");
+        const faultCode = isCharsetFault(error)
+          ? error.code
+          : error instanceof EditError
+            ? error.toFaultMetadata().code
+            : "WRITE_FAILED";
+        throw new CharsetFault(
+          `Partial commit (${committedLabels.length} completed: ${committedLabels.join(", ")}; use /charset-undo b${batchId} to revert): ${baseMsg}`,
+          {
+            code: faultCode,
+            category: faultCode === "CANCELLED" || faultCode === "STALE_VERSION" || faultCode === "STALE_READ" ? "conflict" : "io",
+            phase: "commit",
+            outcome: "uncertain",
+            retryable: false,
+            applied: true,
+            verified: false,
+            committed: false,
+            completedCount: committedLabels.length,
+            batchId,
+            actionHint: `Partial multi-file patch already modified ${committedLabels.length} file(s). Re-read affected files or inspect undo batch b${batchId}; do not blindly replay the whole patch.`,
+          },
+        );
       }
       throw error;
     }
@@ -300,5 +312,5 @@ export async function executeApplyPatch(
         ...(commitRes.error ? { commitError: commitRes.error } : {}),
       },
     };
-  });
+  }, { signal });
 }

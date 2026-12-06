@@ -5,9 +5,10 @@ import { execFile } from "node:child_process";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, readFile, realpath, unlink } from "node:fs/promises";
 import * as path from "node:path";
-import type { ReadScope } from "./operations";
+import type { FileIdentity, ReadScope } from "./operations";
 import { createHash } from "node:crypto";
 import type { ResolvedConfig } from "./config";
+import type { FaultMetadata } from "./faults";
 
 export type JournalOp = "write" | "edit" | "add" | "delete";
 
@@ -25,6 +26,8 @@ export interface JournalEntry {
   readonly afterSha1: string | null;
   /** Byte length after the write; null when deleted. Avoids pinning a second full buffer in heap. */
   readonly afterBytes: number | null;
+  /** Recorded dev/ino identity immediately after writing/creating the file (null when deleted). */
+  afterIdentity?: FileIdentity | null;
   readonly time: number;
 }
 
@@ -83,6 +86,13 @@ export async function recordWrite(
   batchId?: number,
 ): Promise<JournalEntry> {
   const { canonicalKey } = await import("./operations");
+  let afterIdentity: FileIdentity | null = null;
+  if (after !== null) {
+    try {
+      const st = await lstat(absPath, { bigint: true });
+      if (st.isFile() && !st.isSymbolicLink()) afterIdentity = { dev: st.dev, ino: st.ino };
+    } catch { /* non-fatal if stat unavailable */ }
+  }
   const entry: JournalEntry = {
     id: nextId++,
     ...(batchId !== undefined ? { batchId } : {}),
@@ -92,6 +102,7 @@ export async function recordWrite(
     before,
     afterSha1: after ? sha1(after) : null,
     afterBytes: after ? after.length : null,
+    afterIdentity,
     time: Date.now(),
   };
   entries.push(entry);
@@ -123,7 +134,15 @@ export interface UndoneItem {
 
 export type UndoResult =
   | { ok: true; dryRun?: boolean; entry: JournalEntry; action: "restored" | "removed"; entries?: readonly UndoneItem[]; batchId?: number }
-  | { ok: false; dryRun?: boolean; reason: string; entry?: JournalEntry; batchId?: number; entries?: readonly UndoneItem[] };
+  | {
+      ok: false;
+      dryRun?: boolean;
+      reason: string;
+      entry?: JournalEntry;
+      batchId?: number;
+      entries?: readonly UndoneItem[];
+      fault?: FaultMetadata;
+    };
 
 export interface UndoIoSeam {
   readonly atomicReplace?: (absPath: string, bytes: Buffer, expectedPrevRaw?: Buffer | null) => Promise<void>;
@@ -161,9 +180,9 @@ async function verifyEntriesForUndo(
       }
     }
 
-    let lst: Awaited<ReturnType<typeof lstat>> | null = null;
+    let lst: import("node:fs").BigIntStats | null = null;
     try {
-      lst = await lstat(entry.absPath);
+      lst = await lstat(entry.absPath, { bigint: true });
     } catch (e) {
       if ((e as { code?: string })?.code !== "ENOENT") {
         return { ok: false, entry, reason: `无法检查文件状态，未撤销：${entry.absPath}（${(e as Error).message}）` };
@@ -187,15 +206,19 @@ async function verifyEntriesForUndo(
     if (!lst.isFile()) {
       return { ok: false, entry, reason: `路径已不是普通文件，未撤销：${entry.absPath}` };
     }
-    if (lst.nlink > 1) {
+    if (lst.nlink > 1n) {
       return { ok: false, entry, reason: `文件存在 ${lst.nlink} 个硬链接，未撤销：${entry.absPath}` };
     }
-    if (entry.before !== null) {
-      try {
-        await access(entry.absPath, constants.W_OK);
-      } catch {
-        return { ok: false, entry, reason: `文件当前不可写（只读或权限不足），未撤销：${entry.absPath}` };
-      }
+    if ((lst.mode & 0o222n) === 0n) {
+      return { ok: false, entry, reason: `文件当前为只读状态，未撤销：${entry.absPath}` };
+    }
+    try {
+      await access(entry.absPath, constants.W_OK);
+    } catch {
+      return { ok: false, entry, reason: `文件当前不可写（只读或权限不足），未撤销：${entry.absPath}` };
+    }
+    if (entry.afterIdentity && (lst.dev !== BigInt(entry.afterIdentity.dev) || lst.ino !== BigInt(entry.afterIdentity.ino))) {
+      return { ok: false, entry, reason: `文件身份（dev/ino）已被外部替换，未撤销：${entry.absPath}` };
     }
 
     let current: Buffer;
@@ -223,22 +246,86 @@ async function executeUndoEntries(
   batchId?: number,
   io?: UndoIoSeam,
   dryRun = false,
+  signal?: AbortSignal,
 ): Promise<UndoResult> {
   if (targets.length === 0) {
-    return { ok: false, ...(dryRun ? { dryRun: true } : {}), ...(batchId !== undefined ? { batchId } : {}), reason: "本会话还没有可撤销的写入。" };
+    return {
+      ok: false,
+      ...(dryRun ? { dryRun: true } : {}),
+      ...(batchId !== undefined ? { batchId } : {}),
+      reason: "本会话还没有可撤销的写入。",
+      fault: {
+        code: "NOT_FOUND",
+        category: "input",
+        phase: "rollback",
+        outcome: "not_applied",
+        retryable: false,
+        applied: false,
+        actionHint: "No undoable writes exist in this session.",
+      },
+    };
+  }
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      ...(dryRun ? { dryRun: true } : {}),
+      ...(batchId !== undefined ? { batchId } : {}),
+      reason: "[CANCELLED; not_applied] Undo cancelled before lock acquisition.",
+      fault: {
+        code: "CANCELLED",
+        category: "conflict",
+        phase: "rollback",
+        outcome: "not_applied",
+        retryable: false,
+        applied: false,
+        actionHint: "Retry undo if still desired.",
+      },
+    };
   }
   // Lazy imports keep operations.ts free of a cycle back into this module.
   const ops = await import("./operations");
-  const { invalidatePathCaches, rememberObserved, withPathLocks } = ops;
+  const { assertSafeRegularFileForDelete, invalidatePathCaches, rememberObserved, withPathLocks } = ops;
   const doReplace = io?.atomicReplace ?? ops.atomicReplace;
   const doUnlink = io?.unlink ?? unlink;
   const doMkdir = io?.mkdir ?? mkdir;
   const doReadFile = io?.readFile ?? readFile;
 
   return withPathLocks(targets.map((e) => e.absPath), async () => {
+    if (signal?.aborted) {
+      return {
+        ok: false,
+        ...(dryRun ? { dryRun: true } : {}),
+        ...(batchId !== undefined ? { batchId } : {}),
+        reason: "[CANCELLED; not_applied] Undo cancelled before execution.",
+        fault: {
+          code: "CANCELLED",
+          category: "conflict",
+          phase: "rollback",
+          outcome: "not_applied",
+          retryable: false,
+          applied: false,
+          actionHint: "Retry undo if still desired.",
+        },
+      };
+    }
     const check = await verifyEntriesForUndo(targets);
     if (!check.ok) {
-      return { ok: false, ...(dryRun ? { dryRun: true } : {}), entry: check.entry, ...(batchId !== undefined ? { batchId } : {}), reason: check.reason };
+      return {
+        ok: false,
+        ...(dryRun ? { dryRun: true } : {}),
+        entry: check.entry,
+        ...(batchId !== undefined ? { batchId } : {}),
+        reason: check.reason,
+        fault: {
+          code: "CONFLICT",
+          category: "conflict",
+          phase: "rollback",
+          outcome: "not_applied",
+          retryable: false,
+          applied: false,
+          actionHint: "Inspect the file and session journal before retrying undo.",
+        },
+      };
     }
     if (dryRun) {
       const planned: UndoneItem[] = targets.map((entry) => ({
@@ -257,9 +344,38 @@ async function executeUndoEntries(
 
     const done: UndoneItem[] = [];
     for (const entry of targets) {
+      if (signal?.aborted) {
+        const partial = done.length > 0 ? `（已撤销 ${done.length} 项：${done.map((d) => path.basename(d.entry.absPath)).join(", ")}）` : "";
+        return {
+          ok: false,
+          entry,
+          ...(batchId !== undefined ? { batchId } : {}),
+          ...(done.length > 0 ? { entries: done } : {}),
+          reason: `[CANCELLED] 撤销已取消${partial}。`,
+          fault: {
+            code: "CANCELLED",
+            category: "conflict",
+            phase: "rollback",
+            outcome: done.length > 0 ? "uncertain" : "not_applied",
+            retryable: false,
+            applied: done.length > 0,
+            verified: false,
+            committed: false,
+            ...(done.length > 0 ? { completedCount: done.length } : {}),
+            ...(batchId !== undefined ? { batchId } : {}),
+            actionHint: done.length > 0
+              ? "Partial undo already ran before cancellation; inspect disk and remaining journal entries before retrying."
+              : "Retry undo if still desired.",
+          },
+        };
+      }
       const current = check.snapshots.get(entry.id) ?? null;
       try {
         if (entry.before === null) {
+          // Last-moment regular-file identity & exact-byte check immediately before unlinking created file.
+          if (current !== null) {
+            await assertSafeRegularFileForDelete(entry.absPath, current, entry.afterIdentity ?? undefined);
+          }
           await doUnlink(entry.absPath);
         } else {
           await doMkdir(path.dirname(entry.absPath), { recursive: true });
@@ -275,6 +391,19 @@ async function executeUndoEntries(
           ...(batchId !== undefined ? { batchId } : {}),
           ...(done.length > 0 ? { entries: done } : {}),
           reason: `恢复失败${partial}，磁盘状态未确认，请手动检查：${(error as Error).message}`,
+          fault: {
+            code: "ROLLBACK_FAILED",
+            category: "io",
+            phase: "rollback",
+            outcome: done.length > 0 ? "uncertain" : "not_applied",
+            retryable: false,
+            applied: done.length > 0,
+            verified: false,
+            committed: false,
+            ...(done.length > 0 ? { completedCount: done.length } : {}),
+            ...(batchId !== undefined ? { batchId } : {}),
+            actionHint: "Inspect affected files and remaining journal entries before retrying.",
+          },
         };
       }
       const after = entry.before === null ? null : await doReadFile(entry.absPath).catch(() => null);
@@ -287,6 +416,19 @@ async function executeUndoEntries(
           ...(batchId !== undefined ? { batchId } : {}),
           ...(done.length > 0 ? { entries: done } : {}),
           reason: `恢复后回读与写入前的内容不一致${partial}，请手动检查：${entry.absPath}`,
+          fault: {
+            code: "ROLLBACK_FAILED",
+            category: "engine",
+            phase: "verify",
+            outcome: "uncertain",
+            retryable: false,
+            applied: true,
+            verified: false,
+            committed: false,
+            completedCount: done.length,
+            ...(batchId !== undefined ? { batchId } : {}),
+            actionHint: "Read-back mismatch after undo replacement; inspect disk state manually.",
+          },
         };
       }
       // Keep caches and observed version in step with disk so the next read/edit/grep sees the restored state.
@@ -295,6 +437,19 @@ async function executeUndoEntries(
       else scope.baselines.delete(entry.key);
       const idx = entries.indexOf(entry);
       if (idx !== -1) removeEntryAt(idx);
+      if (entry.before !== null) {
+        // Atomic replacement allocates a fresh inode; refresh the immediately preceding journal entry's
+        // expected identity so chained session undos succeed while external unlink+recreate is still rejected.
+        const prev = findNewest((e) => e.key === entry.key);
+        if (prev && prev.afterSha1 === sha1(entry.before)) {
+          try {
+            const st = await lstat(entry.absPath, { bigint: true });
+            prev.afterIdentity = st.isFile() ? { dev: st.dev, ino: st.ino } : null;
+          } catch {
+            prev.afterIdentity = null;
+          }
+        }
+      }
       done.push({ entry, action: entry.before === null ? "removed" : "restored" });
     }
 
@@ -305,26 +460,55 @@ async function executeUndoEntries(
       entries: done,
       ...(batchId !== undefined ? { batchId } : {}),
     };
-  });
+  }, { signal });
 }
 
 /** Atomically revert (or dry-run preview) every file operation belonging to one multi-file apply_patch batch. */
-export async function undoBatch(batchId: number, scope: ReadScope, io?: UndoIoSeam, dryRun = false): Promise<UndoResult> {
+export async function undoBatch(batchId: number, scope: ReadScope, io?: UndoIoSeam, dryRun = false, signal?: AbortSignal): Promise<UndoResult> {
   const batchEntries: JournalEntry[] = [];
   for (let i = entries.length - 1; i >= 0; i--) {
     if (entries[i].batchId === batchId) batchEntries.push(entries[i]);
   }
   if (batchEntries.length === 0) {
-    return { ok: false, ...(dryRun ? { dryRun: true } : {}), batchId, reason: `没有找到批次 B${batchId} 的写入记录。` };
+    return {
+      ok: false,
+      ...(dryRun ? { dryRun: true } : {}),
+      batchId,
+      reason: `没有找到批次 B${batchId} 的写入记录。`,
+      fault: {
+        code: "NOT_FOUND",
+        category: "input",
+        phase: "rollback",
+        outcome: "not_applied",
+        retryable: false,
+        applied: false,
+        actionHint: "Check available batch IDs before retrying undo.",
+      },
+    };
   }
-  return executeUndoEntries(batchEntries, scope, batchId, io, dryRun);
+  return executeUndoEntries(batchEntries, scope, batchId, io, dryRun, signal);
 }
 
 /** Revert (or dry-run preview) a specific journal entry by its exact sequence ID. */
-export async function undoById(id: number, scope: ReadScope, io?: UndoIoSeam, dryRun = false): Promise<UndoResult> {
+export async function undoById(id: number, scope: ReadScope, io?: UndoIoSeam, dryRun = false, signal?: AbortSignal): Promise<UndoResult> {
   const entry = entries.find((e) => e.id === id);
-  if (!entry) return { ok: false, ...(dryRun ? { dryRun: true } : {}), reason: `没有序号为 ${id} 的写入记录。` };
-  return executeUndoEntries([entry], scope, undefined, io, dryRun);
+  if (!entry) {
+    return {
+      ok: false,
+      ...(dryRun ? { dryRun: true } : {}),
+      reason: `没有序号为 ${id} 的写入记录。`,
+      fault: {
+        code: "NOT_FOUND",
+        category: "input",
+        phase: "rollback",
+        outcome: "not_applied",
+        retryable: false,
+        applied: false,
+        actionHint: "Check available journal IDs before retrying undo.",
+      },
+    };
+  }
+  return executeUndoEntries([entry], scope, undefined, io, dryRun, signal);
 }
 
 async function findNewestByPath(target: string, cwd: string): Promise<JournalEntry | undefined> {
@@ -347,33 +531,62 @@ export async function undoWrite(
   target: string | undefined,
   cwd: string,
   scope: ReadScope,
-  opts?: { dryRun?: boolean },
+  opts?: { dryRun?: boolean; signal?: AbortSignal },
 ): Promise<UndoResult> {
   const dryRun = opts?.dryRun === true;
+  const signal = opts?.signal;
   if (!target) {
     const newest = entries.at(-1);
-    if (!newest) return { ok: false, ...(dryRun ? { dryRun: true } : {}), reason: "本会话还没有可撤销的写入。" };
-    if (newest.batchId !== undefined) return undoBatch(newest.batchId, scope, undefined, dryRun);
-    return executeUndoEntries([newest], scope, undefined, undefined, dryRun);
+    if (!newest) {
+      return {
+        ok: false,
+        ...(dryRun ? { dryRun: true } : {}),
+        reason: "本会话还没有可撤销的写入。",
+        fault: {
+          code: "NOT_FOUND",
+          category: "input",
+          phase: "rollback",
+          outcome: "not_applied",
+          retryable: false,
+          applied: false,
+          actionHint: "No undoable writes exist in this session.",
+        },
+      };
+    }
+    if (newest.batchId !== undefined) return undoBatch(newest.batchId, scope, undefined, dryRun, signal);
+    return executeUndoEntries([newest], scope, undefined, undefined, dryRun, signal);
   }
   const explicitBatch = /^batch:(\d+)$/i.exec(target);
-  if (explicitBatch) return undoBatch(Number(explicitBatch[1]), scope, undefined, dryRun);
+  if (explicitBatch) return undoBatch(Number(explicitBatch[1]), scope, undefined, dryRun, signal);
 
   const byHashId = /^#(\d+)$/.exec(target);
-  if (byHashId) return undoById(Number(byHashId[1]), scope, undefined, dryRun);
+  if (byHashId) return undoById(Number(byHashId[1]), scope, undefined, dryRun, signal);
 
   // Prefer an exact journaled file path before shorthand `b<id>` / bare `<id>` so files literally named
   // `b1` or `12` are never shadowed (explicit `batch:<id>` and `#<id>` always target IDs directly).
   const pathEntry = await findNewestByPath(target, cwd);
-  if (pathEntry) return executeUndoEntries([pathEntry], scope, undefined, undefined, dryRun);
+  if (pathEntry) return executeUndoEntries([pathEntry], scope, undefined, undefined, dryRun, signal);
 
   const shortBatch = /^b(\d+)$/i.exec(target);
-  if (shortBatch) return undoBatch(Number(shortBatch[1]), scope, undefined, dryRun);
+  if (shortBatch) return undoBatch(Number(shortBatch[1]), scope, undefined, dryRun, signal);
 
   const bareId = /^(\d+)$/.exec(target);
-  if (bareId) return undoById(Number(bareId[1]), scope, undefined, dryRun);
+  if (bareId) return undoById(Number(bareId[1]), scope, undefined, dryRun, signal);
 
-  return { ok: false, ...(dryRun ? { dryRun: true } : {}), reason: `没有找到对 ${target} 的写入记录。` };
+  return {
+    ok: false,
+    ...(dryRun ? { dryRun: true } : {}),
+    reason: `没有找到对 ${target} 的写入记录。`,
+    fault: {
+      code: "NOT_FOUND",
+      category: "input",
+      phase: "rollback",
+      outcome: "not_applied",
+      retryable: false,
+      applied: false,
+      actionHint: "Check the path or undo ID and retry.",
+    },
+  };
 }
 
 const workTreeDirs = new Map<string, boolean>();

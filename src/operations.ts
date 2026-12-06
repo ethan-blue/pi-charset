@@ -46,6 +46,7 @@ import iconv from "iconv-lite";
 import { planEdits, type EditReplacement, type PlannedText } from "./edit/plan";
 import { EditError } from "./edit/diagnostics";
 import { CharsetFault } from "./faults";
+import { canonicalLockPath, withCooperativeFileLocks } from "./file-lock";
 import { pushEncodingNote } from "./notify";
 import { autoCommit, recordWrite } from "./journal";
 import {
@@ -103,11 +104,7 @@ export function clearReadBaselines(scope = defaultReadScope): void {
 }
 
 async function canonicalTarget(absPath: string): Promise<string> {
-  try {
-    return path.join(await realpath(path.dirname(absPath)), path.basename(absPath));
-  } catch {
-    return path.resolve(absPath);
-  }
+  return canonicalLockPath(absPath);
 }
 const baselineKey = async (absPath: string) => normalizePathKey(await canonicalTarget(absPath));
 const sha1 = (buf: Buffer) => createHash("sha1").update(buf).digest("hex");
@@ -616,9 +613,10 @@ export async function writeFileDetailed(
   scope = defaultReadScope,
   expectedVersion?: string,
   seam: WriteSeam = defaultWriteSeam,
+  signal?: AbortSignal,
 ): Promise<WriteOutcome> {
   const epoch = scope.epoch;
-  return withPathLock(absPath, () => writeEncodedLocked(absPath, utf8content, seam, scope, epoch, expectedVersion));
+  return withPathLock(absPath, () => writeEncodedLocked(absPath, utf8content, seam, scope, epoch, expectedVersion, signal), { signal });
 }
 
 async function writeEncoded(absPath: string, utf8content: string, seam: WriteSeam = defaultWriteSeam, scope = defaultReadScope): Promise<void> {
@@ -633,7 +631,27 @@ async function writeEncodedLocked(
   scope: ReadScope,
   epoch: number,
   expectedVersion?: string,
+  signal?: AbortSignal,
 ): Promise<WriteOutcome> {
+  checkEditAbort(signal);
+  // Reject non-regular files (symlinks, FIFOs, sockets, directories, devices) before reading to avoid blocking or overwriting special files.
+  try {
+    const lst = await lstat(absPath);
+    if (lst.isSymbolicLink()) throw symlinkError(absPath);
+    if (!lst.isFile()) {
+      throw new CharsetFault(`[UNSUPPORTED_FILE; not_applied] Refused to write non-regular file: ${absPath}`, {
+        code: "UNSUPPORTED_FILE",
+        category: "policy",
+        phase: "validate",
+        outcome: "not_applied",
+        retryable: false,
+        actionHint: "Only regular text files may be written.",
+      });
+    }
+    if (lst.nlink > 1) throw hardLinkError(absPath, lst.nlink);
+  } catch (e) {
+    if (!isNotFound(e)) throw e;
+  }
   // Single pre-write disk read shared across plan resolution, line-ending detection, and SHA-1 baseline check.
   const prevRaw = await readExistingOrNull(absPath);
   const key = await baselineKey(absPath);
@@ -723,10 +741,15 @@ async function writeEncodedLocked(
 
   const verify = plan.rule?.verifyWrite !== false;
   const existed = prevRaw !== null;
+  checkEditAbort(signal);
   try {
-    // Ensure parent directory exists ONLY after all validation gates (expectedVersion, Gate 3, Gate 1, STALE_READ) pass.
+    // Ensure parent directory exists ONLY after all validation gates (expectedVersion, Gate 3, Gate 1, STALE_READ, abort) pass.
     if (!existed) await mkdir(path.dirname(absPath), { recursive: true });
-    await seam.writeBytes(absPath, bytes, prevRaw);
+    if (seam === defaultWriteSeam) {
+      await atomicReplace(absPath, bytes, prevRaw, undefined, signal);
+    } else {
+      await seam.writeBytes(absPath, bytes, prevRaw);
+    }
   } catch (e) {
     if (e instanceof CharsetFault || e instanceof EditError) throw e;
     throw new CharsetFault(
@@ -767,7 +790,7 @@ async function writeEncodedLocked(
           phase: "verify",
           outcome: "uncertain",
           retryable: false,
-          applied: false,
+          applied: true,
           verified: false,
           committed: false,
           actionHint: "Re-read the file to inspect on-disk bytes; nothing was auto-committed.",
@@ -923,14 +946,22 @@ export async function atomicReplace(
   try {
     const lst = await lstat(absPath);
     if (lst.isSymbolicLink()) throw symlinkError(absPath);
-    // The write path reports this before the replacement; the check stays here for any other caller.
-    if (lst.isFile() && lst.nlink > 1) throw hardLinkError(absPath, lst.nlink);
-    if (lst.isFile()) {
-      // POSIX rename checks directory permissions, not the destination's write
-      // bit. Respect the existing file's access policy before replacing it.
-      await access(absPath, constants.W_OK);
-      existingMode = lst.mode;
+    if (!lst.isFile()) {
+      throw new CharsetFault(`[UNSUPPORTED_FILE; not_applied] Refused to replace non-regular file: ${absPath}`, {
+        code: "UNSUPPORTED_FILE",
+        category: "policy",
+        phase: "validate",
+        outcome: "not_applied",
+        retryable: false,
+        actionHint: "Only regular text files may be replaced.",
+      });
     }
+    // The write path reports this before the replacement; the check stays here for any other caller.
+    if (lst.nlink > 1) throw hardLinkError(absPath, lst.nlink);
+    // POSIX rename checks directory permissions, not the destination's write
+    // bit. Respect the existing file's access policy before replacing it.
+    await access(absPath, constants.W_OK);
+    existingMode = lst.mode;
   } catch (e) {
     if (!isNotFound(e)) throw e;
   }
@@ -958,8 +989,11 @@ export async function atomicReplace(
     }
 
     for (let i = 0; ; i++) {
-      // Recheck on every attempt, including after a Windows lock retry. This is
-      // conflict detection, not a cross-process compare-and-swap guarantee.
+      // Recheck on every attempt, including after a Windows lock retry.
+      const testPauseMs = Number(process.env.PI_CHARSET_TEST_PAUSE_BEFORE_RENAME_MS);
+      if (i === 0 && Number.isFinite(testPauseMs) && testPauseMs > 0) {
+        await sleep(Math.min(testPauseMs, 5000));
+      }
       await beforeRename?.();
       if (expectedPrevRaw !== undefined) {
         const current = await readExistingOrNull(absPath);
@@ -968,7 +1002,14 @@ export async function atomicReplace(
           : current === null || !current.equals(expectedPrevRaw);
         if (mismatch) {
           const message = `拒写 ${absPath}：落盘前复核发现文件已被外部进程修改或删除。请重新读取确认后再操作。`;
-          throw beforeRename ? new EditError("STALE_PLAN", message) : new Error(message);
+          throw beforeRename ? new EditError("STALE_PLAN", message) : new CharsetFault(message, {
+            code: "STALE_VERSION",
+            category: "conflict",
+            phase: "validate",
+            outcome: "not_applied",
+            retryable: true,
+            actionHint: "Re-read the file before retrying.",
+          });
         }
       }
       checkEditAbort(signal);
@@ -987,25 +1028,51 @@ export async function atomicReplace(
   }
 }
 
-const pathLocks = new Map<string, Promise<void>>();
-
-function runWithLockKey<T>(k: string, fn: () => Promise<T>): Promise<T> {
-  const tail = pathLocks.get(k) ?? Promise.resolve();
-  const run = tail.then(fn, fn);
-  const guard = run.then(() => undefined, () => undefined);
-  pathLocks.set(k, guard);
-  return run.finally(() => {
-    if (pathLocks.get(k) === guard) pathLocks.delete(k);
-  });
+/** Serialize in-process and same-user cross-process operations targeting the same canonical path. */
+export async function withPathLock<T>(
+  absPath: string,
+  fn: () => Promise<T>,
+  opts?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<T> {
+  return withCooperativeFileLocks([absPath], fn, opts);
 }
 
-/** Serialize async operations targeting the same file path (case-folded on Windows, case-sensitive on POSIX). */
-export async function withPathLock<T>(absPath: string, fn: () => Promise<T>): Promise<T> {
-  return runWithLockKey(await baselineKey(absPath), fn);
-}
+export type FileIdentity = { readonly dev: number | bigint; readonly ino: number | bigint };
+const sameIdentity = (a: FileIdentity, b: FileIdentity) =>
+  BigInt(a.dev) === BigInt(b.dev) && BigInt(a.ino) === BigInt(b.ino);
 
-type FileIdentity = { readonly dev: number; readonly ino: number };
-const sameIdentity = (a: FileIdentity, b: FileIdentity) => a.dev === b.dev && a.ino === b.ino;
+/**
+ * Shared last-moment pre-unlink verification (used by patch delete, patch move, and undo of created files).
+ * Verifies regular-file type, single link, writable permissions, optional dev/ino identity (64-bit BigInt safe for NTFS),
+ * and exact bytes immediately before unlinking so externally replaced files (even with identical bytes) are preserved.
+ */
+export async function assertSafeRegularFileForDelete(
+  absPath: string,
+  expectedBytes: Buffer,
+  expectedIdentity?: FileIdentity,
+): Promise<void> {
+  let st: import("node:fs").BigIntStats;
+  try {
+    st = await lstat(absPath, { bigint: true });
+  } catch (e) {
+    throw new EditError("STALE_PLAN", `Target file missing or unreadable before delete: ${absPath} (${(e as Error).message})`);
+  }
+  if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1n || (st.mode & 0o222n) === 0n) {
+    throw new EditError("UNSUPPORTED_FILE", `Refused to delete non-regular, linked, or read-only target: ${absPath}`);
+  }
+  try {
+    await access(absPath, constants.W_OK);
+  } catch {
+    throw new EditError("UNSUPPORTED_FILE", `Target file is not writable before delete: ${absPath}`);
+  }
+  if (expectedIdentity && !sameIdentity(expectedIdentity, { dev: st.dev, ino: st.ino })) {
+    throw new EditError("STALE_PLAN", `Target file identity (dev/ino) changed externally before delete: ${absPath}`);
+  }
+  const actual = await readFile(absPath).catch(() => null);
+  if (!actual || !actual.equals(expectedBytes)) {
+    throw new EditError("STALE_PLAN", `Target file bytes changed externally before delete: ${absPath}`);
+  }
+}
 
 export interface FileSnapshot {
   readonly absPath: string;
@@ -1068,17 +1135,17 @@ export async function loadSnapshot(absPath: string, scope: ReadScope, expectedVe
     ) {
       cachedHit = candidate;
       raw = candidate.raw;
-      identity = { dev: curStamp.dev, ino: curStamp.ino };
+      identity = { dev: initial.dev, ino: initial.ino };
     } else {
       const fh = await open(resolved, "r");
       try {
-        const before = await fh.stat();
-        if (Number(initial.dev) !== before.dev || Number(initial.ino) !== before.ino) {
+        const before = await fh.stat({ bigint: true });
+        if (initial.dev !== before.dev || initial.ino !== before.ino) {
           throw new EditError("STALE_PLAN", "File identity changed during snapshot.");
         }
         raw = await fh.readFile();
-        const after = await fh.stat();
-        if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) {
+        const after = await fh.stat({ bigint: true });
+        if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) {
           throw new EditError("STALE_PLAN", "File changed during snapshot.");
         }
         identity = { dev: after.dev, ino: after.ino };
@@ -1167,13 +1234,13 @@ export async function loadSnapshot(absPath: string, scope: ReadScope, expectedVe
   };
 }
 
-/** Acquire path locks in deterministic lexicographical canonical-key order to prevent deadlocks. */
-export async function withPathLocks<T>(absPaths: readonly string[], fn: () => Promise<T>): Promise<T> {
-  if (absPaths.length === 1) return withPathLock(absPaths[0], fn);
-  const keys = [...new Set(await Promise.all(absPaths.map(baselineKey)))].sort((a, b) => a.localeCompare(b));
-  const acquire = (idx: number): Promise<T> =>
-    idx >= keys.length ? fn() : runWithLockKey(keys[idx], () => acquire(idx + 1));
-  return acquire(0);
+/** Acquire in-process and same-user cross-process locks in deterministic sorted canonical-key order to prevent deadlocks. */
+export async function withPathLocks<T>(
+  absPaths: readonly string[],
+  fn: () => Promise<T>,
+  opts?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<T> {
+  return withCooperativeFileLocks(absPaths, fn, opts);
 }
 
 export async function prepareEditWithPlan(
@@ -1317,9 +1384,17 @@ export async function commitPlanLocked(
   const guard = async () => {
     checkEditAbort(signal);
     checkEpochAndConfig();
-    const [current, currentRule] = await Promise.all([lstat(abs).catch(() => null), effectiveRuleFor(abs, s.raw, true)]);
+    const [current, currentRule] = await Promise.all([lstat(abs, { bigint: true }).catch(() => null), effectiveRuleFor(abs, s.raw, true)]);
     if (!current || !sameIdentity(s.identity, current)) throw new EditError("STALE_PLAN", "Target file identity changed.");
-    assertEditableFile(current, abs);
+    assertEditableFile(
+      {
+        isFile: () => current.isFile(),
+        isSymbolicLink: () => current.isSymbolicLink(),
+        nlink: Number(current.nlink),
+        mode: Number(current.mode),
+      } as Stats,
+      abs,
+    );
     if (!sameResolvedRule(currentRule, s.rule)) {
       throw new EditError("STALE_PLAN", "Encoding configuration changed during edit.");
     }

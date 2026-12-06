@@ -70,6 +70,8 @@ export interface FaultMetadata {
   readonly applied?: boolean;
   readonly verified?: boolean;
   readonly committed?: boolean;
+  readonly completedCount?: number;
+  readonly batchId?: number;
   readonly encoding?: string;
   readonly eol?: string;
   readonly fileBytes?: number;
@@ -101,6 +103,8 @@ export interface McpErrorEnvelope {
   readonly committed: boolean;
   readonly outcome: FaultOutcome;
   readonly actionHint: string;
+  readonly completedCount?: number;
+  readonly batchId?: number;
 }
 
 export class CharsetFault extends Error {
@@ -125,21 +129,7 @@ export class CharsetFault extends Error {
   }
 
   toMcpEnvelope(): McpErrorEnvelope {
-    const f = this.fault;
-    return {
-      status: "failed",
-      error: {
-        code: f.code,
-        category: f.category,
-        phase: f.phase,
-        retryable: f.retryable,
-      },
-      applied: f.applied ?? false,
-      verified: f.verified ?? false,
-      committed: f.committed ?? false,
-      outcome: f.outcome,
-      actionHint: f.actionHint,
-    };
+    return toMcpErrorEnvelope(this.fault);
   }
 }
 
@@ -161,5 +151,7 @@ export function toMcpErrorEnvelope(fault: FaultMetadata): McpErrorEnvelope {
     committed: fault.committed ?? false,
     outcome: fault.outcome,
     actionHint: fault.actionHint,
+    ...(fault.completedCount !== undefined ? { completedCount: fault.completedCount } : {}),
+    ...(fault.batchId !== undefined ? { batchId: fault.batchId } : {}),
   };
 }

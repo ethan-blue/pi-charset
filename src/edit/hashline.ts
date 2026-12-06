@@ -42,19 +42,26 @@ export interface LineSpan {
   readonly hasEol: boolean;
 }
 
-/** One checkpoint per 256 lines; sequential lookups continue from the last boundary. */
+/**
+ * Sparse line index with one checkpoint per 256 lines, bidirectional scanning from the nearest anchor
+ * (cursor, preceding checkpoint, next checkpoint, or EOF), and an O(1) last-span cache.
+ * Sequential forward, sequential reverse, repeated, and small lookahead lookups all run in O(1) scans per access;
+ * arbitrary random access scans at most 128 newlines.
+ */
 export class SourceLines {
   readonly length: number;
   private readonly checkpoints: number[] = [];
   private cursorLine = 0;
   private cursorOffset = 0;
+  private lastSpan: LineSpan | null = null;
+  private scanOps = 0;
   private readonly source: string;
 
   constructor(source: string) {
     this.source = source;
     let count = 0;
     for (let pos = 0; pos < source.length;) {
-      if (count % 256 === 0) this.checkpoints.push(pos);
+      if ((count & 255) === 0) this.checkpoints.push(pos);
       count++;
       const nl = source.indexOf("\n", pos);
       if (nl === -1) break;
@@ -63,28 +70,105 @@ export class SourceLines {
     this.length = count;
   }
 
+  /** Number of newline boundary scans performed by lookups since construction (diagnostic/test metric). */
+  get scanCount(): number {
+    return this.scanOps;
+  }
+
+  private nextEnd(lineIdx: number, lineStart: number): number {
+    if (lineIdx + 1 >= this.length) return this.source.length;
+    this.scanOps++;
+    const nl = this.source.indexOf("\n", lineStart);
+    return nl === -1 ? this.source.length : nl + 1;
+  }
+
+  private prevStart(nextLine: number, nextOffset: number): number {
+    if (nextLine <= 1) return 0;
+    this.scanOps++;
+    const searchFrom =
+      nextLine === this.length && this.source.charCodeAt(nextOffset - 1) !== 10
+        ? nextOffset - 1
+        : nextOffset - 2;
+    return this.source.lastIndexOf("\n", searchFrom) + 1;
+  }
+
   private start(index: number): number {
+    if (index === 0) {
+      this.cursorLine = 0;
+      this.cursorOffset = 0;
+      return 0;
+    }
     if (index === this.length) return this.source.length;
-    const block = Math.floor(index / 256);
-    if (this.cursorLine > index || this.cursorLine < block * 256) {
-      this.cursorLine = block * 256;
-      this.cursorOffset = this.checkpoints[block];
+    if ((index & 255) === 0) {
+      const off = this.checkpoints[index >>> 8];
+      this.cursorLine = index;
+      this.cursorOffset = off;
+      return off;
     }
-    while (this.cursorLine < index) {
-      this.cursorOffset = this.source.indexOf("\n", this.cursorOffset) + 1;
-      this.cursorLine++;
+
+    const block = index >>> 8;
+    let bestLine = block * 256;
+    let bestOff = this.checkpoints[block];
+    let bestDist = index - bestLine;
+
+    const hiLine = block + 1 < this.checkpoints.length ? (block + 1) * 256 : this.length;
+    const hiOff = block + 1 < this.checkpoints.length ? this.checkpoints[block + 1] : this.source.length;
+    const hiDist = hiLine - index;
+    if (hiDist < bestDist) {
+      bestLine = hiLine;
+      bestOff = hiOff;
+      bestDist = hiDist;
     }
-    return this.cursorOffset;
+
+    const curDist = Math.abs(index - this.cursorLine);
+    if (curDist < bestDist) {
+      bestLine = this.cursorLine;
+      bestOff = this.cursorOffset;
+    }
+
+    while (bestLine < index) {
+      bestOff = this.nextEnd(bestLine, bestOff);
+      bestLine++;
+    }
+    while (bestLine > index) {
+      bestOff = this.prevStart(bestLine, bestOff);
+      bestLine--;
+    }
+
+    this.cursorLine = index;
+    this.cursorOffset = bestOff;
+    return bestOff;
   }
 
   at(index: number): LineSpan {
     if (!Number.isInteger(index) || index < 0 || index >= this.length) throw new RangeError("Line index out of bounds.");
-    const start = this.start(index);
-    const fullEnd = this.start(index + 1);
-    const hasEol = this.source.charCodeAt(fullEnd - 1) === 10;
+    if (this.lastSpan !== null && this.lastSpan.line === index + 1) {
+      return this.lastSpan;
+    }
+
+    let start: number;
+    let fullEnd: number;
+    if (this.lastSpan !== null && this.lastSpan.line === index) {
+      start = this.lastSpan.fullEnd;
+      fullEnd = this.nextEnd(index, start);
+      this.cursorLine = index;
+      this.cursorOffset = start;
+    } else if (this.lastSpan !== null && this.lastSpan.line === index + 2) {
+      fullEnd = this.lastSpan.start;
+      start = this.prevStart(index + 1, fullEnd);
+      this.cursorLine = index;
+      this.cursorOffset = start;
+    } else {
+      start = this.start(index);
+      fullEnd = this.nextEnd(index, start);
+    }
+
+    const hasEol = fullEnd > start && this.source.charCodeAt(fullEnd - 1) === 10;
     let bodyEnd = hasEol ? fullEnd - 1 : fullEnd;
     if (hasEol && bodyEnd > start && this.source.charCodeAt(bodyEnd - 1) === 13) bodyEnd--;
-    return { line: index + 1, start, bodyEnd, fullEnd, hasEol };
+    const span: LineSpan = { line: index + 1, start, bodyEnd, fullEnd, hasEol };
+    this.lastSpan = span;
+    return span;
   }
 
   body(index: number): string {

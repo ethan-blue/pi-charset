@@ -16,12 +16,14 @@ import {
 } from "./encoding/converter";
 import { detectLineEndingKind, dominantLineEndingStyle, restoreLineEndings, type LineEndingStyle } from "./encoding/line-endings";
 import { detectSupportedImageMimeType } from "./encoding/mime";
+import { CharsetFault, isCharsetFault, type FaultMetadata } from "./faults";
 import { allocateBatchId, recordWrite } from "./journal";
 import {
   afterWrite,
   atomicReplace,
   bomBytesFor,
   canonicalKey,
+  checkEditAbort,
   leadingBomLength,
   verifyWritten,
   withPathLock,
@@ -35,6 +37,9 @@ export interface MaintenanceResult {
   readonly ok: boolean;
   readonly text: string;
   readonly changed?: boolean;
+  readonly fault?: FaultMetadata;
+  readonly completedCount?: number;
+  readonly batchId?: number;
 }
 
 /** Produce a full `git check-ignore -v` style explanation of how pi-charset reads and writes `absPath`. */
@@ -86,15 +91,39 @@ export async function explainFileEncoding(absPath: string, cwd: string): Promise
 
 async function loadEditableTarget(absPath: string): Promise<{ raw: Buffer; encoding: string; bomLen: number; rule: Awaited<ReturnType<typeof resolveReadPlan>>["rule"]; verdict: Awaited<ReturnType<typeof resolveReadPlan>>["verdict"] }> {
   const lst = await lstat(absPath);
-  if (lst.isSymbolicLink()) throw new Error(`[SYMLINK_REFUSED; not_applied] Refused to modify symbolic link: ${absPath}`);
-  if (!lst.isFile()) throw new Error(`[UNSUPPORTED_FILE; not_applied] Not a regular file: ${absPath}`);
-  if (lst.nlink > 1) throw new Error(`[HARDLINK_REFUSED; not_applied] Refused to modify hard-linked file (${lst.nlink} links): ${absPath}`);
+  if (lst.isSymbolicLink()) {
+    throw new CharsetFault(`[SYMLINK_REFUSED; not_applied] Refused to modify symbolic link: ${absPath}`, {
+      code: "UNSUPPORTED_FILE", category: "policy", phase: "validate", outcome: "not_applied", retryable: false,
+      actionHint: "Modify the real target file directly instead of a symbolic link.",
+    });
+  }
+  if (!lst.isFile()) {
+    throw new CharsetFault(`[UNSUPPORTED_FILE; not_applied] Not a regular file: ${absPath}`, {
+      code: "UNSUPPORTED_FILE", category: "policy", phase: "validate", outcome: "not_applied", retryable: false,
+      actionHint: "Only regular text files can be modified.",
+    });
+  }
+  if (lst.nlink > 1) {
+    throw new CharsetFault(`[HARDLINK_REFUSED; not_applied] Refused to modify hard-linked file (${lst.nlink} links): ${absPath}`, {
+      code: "UNSUPPORTED_FILE", category: "policy", phase: "validate", outcome: "not_applied", retryable: false,
+      actionHint: "Unlink extra hard links before replacing the file.",
+    });
+  }
   await access(absPath, constants.R_OK | constants.W_OK);
   const raw = await readFile(absPath);
-  if (detectSupportedImageMimeType(raw)) throw new Error(`[UNSUPPORTED_FILE; not_applied] Binary image file cannot be modified: ${absPath}`);
+  if (detectSupportedImageMimeType(raw)) {
+    throw new CharsetFault(`[UNSUPPORTED_FILE; not_applied] Binary image file cannot be modified: ${absPath}`, {
+      code: "BINARY_FILE", category: "policy", phase: "detect", outcome: "not_applied", retryable: false,
+      actionHint: "Binary/image files are refused by text tools.", fileBytes: raw.length,
+    });
+  }
   const plan = await resolveReadPlan(absPath, raw, true);
   if (plan.verdict.kind === "binary" || plan.verdict.kind === "unknown") {
-    throw new Error(`[GATE3_REJECTED; not_applied] Refused to modify ${plan.verdict.kind.toUpperCase()} file: ${absPath}`);
+    throw new CharsetFault(`[GATE3_REJECTED; not_applied] Refused to modify ${plan.verdict.kind.toUpperCase()} file: ${absPath}`, {
+      code: plan.verdict.kind === "binary" ? "BINARY_FILE" : "UNKNOWN_ENCODING",
+      category: "policy", phase: "detect", outcome: "not_applied", retryable: false,
+      actionHint: "Inspect the file with charset_check before attempting conversion.", fileBytes: raw.length,
+    });
   }
   const encoding = plan.verdict.kind === "ascii"
     ? normalizeEncoding(plan.rule.writeEncoding || plan.rule.sourceEncoding)
@@ -113,12 +142,21 @@ async function commitMaintenanceWrite(
   scope: ReadScope,
   epoch: number,
   batchId?: number,
+  signal?: AbortSignal,
 ): Promise<void> {
-  await atomicReplace(absPath, out, raw);
+  checkEditAbort(signal);
+  await atomicReplace(absPath, out, raw, undefined, signal);
   await recordWrite(absPath, raw, out, "write", batchId);
   if (rule.verifyWrite !== false) {
     const problem = await verifyWritten(absPath, out, expectedText, encoding, rule, bomLen, true);
-    if (problem) throw new Error(`[GATE2_VERIFY_FAILED; unknown] Post-write check failed: ${problem}`);
+    if (problem) {
+      throw new CharsetFault(`[GATE2_VERIFY_FAILED; unknown] Post-write check failed: ${problem}`, {
+        code: "WRITE_VERIFY_FAILED", category: "engine", phase: "verify", outcome: "uncertain",
+        retryable: false, applied: true, verified: false, committed: false,
+        actionHint: "Re-read the file to verify on-disk bytes; disk was not rolled back.",
+        encoding, fileBytes: out.length,
+      });
+    }
   }
   afterWrite(absPath, out, scope, await canonicalKey(absPath), epoch);
 }
@@ -133,8 +171,11 @@ export async function normalizeFileLineEndings(
   scope: ReadScope,
   dryRun = false,
   batchId?: number,
+  signal?: AbortSignal,
 ): Promise<MaintenanceResult> {
+  checkEditAbort(signal);
   return withPathLock(absPath, async () => {
+    checkEditAbort(signal);
     const epoch = scope.epoch;
     const { raw, encoding, bomLen, rule, verdict } = await loadEditableTarget(absPath);
     const currentEol = detectLineEndingKind(raw, verdict.encoding);
@@ -146,7 +187,10 @@ export async function normalizeFileLineEndings(
     const normalized = restoreLineEndings(text, style);
     const encodedBody = encoding === "UTF-8" ? Buffer.from(normalized, "utf8") : encodeFromUtf8(normalized, encoding);
     if (decodeToUtf8(encodedBody, encoding) !== normalized) {
-      throw new Error(`[GATE1_UNMAPPABLE; not_applied] Round-trip check failed for ${encoding} during EOL normalization.`);
+      throw new CharsetFault(`[GATE1_UNMAPPABLE; not_applied] Round-trip check failed for ${encoding} during EOL normalization.`, {
+        code: "UNMAPPABLE", category: "policy", phase: "encode", outcome: "not_applied", retryable: false,
+        actionHint: "Check unmappable characters or convert to UTF-8/GB18030 first.", encoding,
+      });
     }
     const out = bomLen ? Buffer.concat([raw.subarray(0, bomLen), encodedBody]) : encodedBody;
     if (dryRun) {
@@ -156,13 +200,13 @@ export async function normalizeFileLineEndings(
         text: `[dry-run] Would normalize ${absPath} EOL: ${currentEol} -> ${style} (${encoding}, ${raw.length}B -> ${out.length}B).`,
       };
     }
-    await commitMaintenanceWrite(absPath, raw, out, normalized, encoding, rule, bomLen, scope, epoch, batchId);
+    await commitMaintenanceWrite(absPath, raw, out, normalized, encoding, rule, bomLen, scope, epoch, batchId, signal);
     return {
       ok: true,
       changed: true,
       text: `Normalized ${absPath} line endings: ${currentEol} -> ${style} (${encoding}, ${raw.length}B -> ${out.length}B; /charset-undo available).`,
     };
-  });
+  }, { signal });
 }
 
 const HEALTH_SKIP_DIRS = new Set([".git", ".svn", ".hg", "node_modules", "dist", "build", "target", ".next", "out"]);
@@ -265,7 +309,9 @@ export async function autoFixMixedLineEndings(
   targetAbs: string | null,
   scope: ReadScope,
   dryRun = false,
+  signal?: AbortSignal,
 ): Promise<MaintenanceResult> {
+  checkEditAbort(signal);
   const isEn = resolveLocale((await findNearestConfig(cwd))?.config.locale) === "en";
   const candidates: string[] = targetAbs ? [targetAbs] : [];
   if (!targetAbs) collectWorkspaceFiles(cwd, candidates);
@@ -287,9 +333,34 @@ export async function autoFixMixedLineEndings(
 
   const batchId = toFix.length > 1 && !dryRun ? allocateBatchId() : undefined;
   const fixed: string[] = [];
-  for (const item of toFix) {
-    const res = await normalizeFileLineEndings(item.abs, item.style, scope, dryRun, batchId);
-    if (res.changed) fixed.push(`${path.relative(cwd, item.abs).replace(/\\/g, "/")} -> ${item.style}`);
+  try {
+    for (const item of toFix) {
+      checkEditAbort(signal);
+      const res = await normalizeFileLineEndings(item.abs, item.style, scope, dryRun, batchId, signal);
+      if (res.changed) fixed.push(`${path.relative(cwd, item.abs).replace(/\\/g, "/")} -> ${item.style}`);
+    }
+  } catch (err) {
+    if (fixed.length > 0 && !dryRun) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const faultCode = isCharsetFault(err) ? err.code : "WRITE_FAILED";
+      throw new CharsetFault(
+        `Partial auto_fix_eol (${fixed.length} completed: ${fixed.join(", ")}): ${msg}`,
+        {
+          code: faultCode,
+          category: faultCode === "CANCELLED" ? "conflict" : "io",
+          phase: "commit",
+          outcome: "uncertain",
+          retryable: false,
+          applied: true,
+          verified: false,
+          committed: false,
+          completedCount: fixed.length,
+          ...(batchId !== undefined ? { batchId } : {}),
+          actionHint: `Partial EOL normalization modified ${fixed.length} file(s). Inspect disk state or undo completed entries before retrying.`,
+        },
+      );
+    }
+    throw err;
   }
   if (dryRun) {
     return {
@@ -303,6 +374,8 @@ export async function autoFixMixedLineEndings(
   return {
     ok: true,
     changed: fixed.length > 0,
+    completedCount: fixed.length,
+    ...(batchId !== undefined ? { batchId } : {}),
     text: isEn
       ? `Fixed ${fixed.length} mixed-EOL file(s) (original encoding & BOM preserved; /charset-undo reverts):\n  ${fixed.join("\n  ")}`
       : `已一键修复 ${fixed.length} 个混合换行文件（原编码与 BOM 不变，可 /charset-undo 撤回）：\n  ${fixed.join("\n  ")}`,
@@ -317,27 +390,51 @@ export async function convertFileEncoding(
   absPath: string,
   targetLabel: string,
   scope: ReadScope,
-  opts?: { bom?: boolean; dryRun?: boolean },
+  opts?: { bom?: boolean; dryRun?: boolean; signal?: AbortSignal },
 ): Promise<MaintenanceResult> {
+  checkEditAbort(opts?.signal);
   if (!isSupportedEncoding(targetLabel)) {
-    return { ok: false, text: `Unsupported target encoding: "${targetLabel}".` };
+    return {
+      ok: false,
+      text: `[INVALID_INPUT; not_applied] Unsupported target encoding: "${targetLabel}".`,
+      fault: {
+        code: "INVALID_INPUT",
+        category: "input",
+        phase: "validate",
+        outcome: "not_applied",
+        retryable: false,
+        applied: false,
+        actionHint: "Pass a supported encoding such as UTF-8, GBK, GB18030, Big5, Shift_JIS, EUC-KR, UTF-16LE, or UTF-16BE.",
+      },
+    };
   }
   const targetEncoding = normalizeEncoding(targetLabel);
   return withPathLock(absPath, async () => {
+    checkEditAbort(opts?.signal);
     const epoch = scope.epoch;
     const { raw, encoding: srcEncoding, bomLen: srcBomLen, rule, verdict } = await loadEditableTarget(absPath);
     const currentEol = detectLineEndingKind(raw, verdict.encoding);
     if (currentEol === "MIXED") {
-      throw new Error(
+      throw new CharsetFault(
         `[MIXED_EOL; not_applied] Refused to convert ${absPath}: file has mixed CRLF/LF. Run /charset-normalize-eol first.`,
+        {
+          code: "MIXED_EOL", category: "policy", phase: "validate", outcome: "not_applied", retryable: false,
+          actionHint: "Normalize line endings via charset_fix(action='normalize_eol') before converting encoding.",
+          eol: "MIXED",
+        },
       );
     }
     const bodyRaw = srcBomLen ? raw.subarray(srcBomLen) : raw;
     const text = decodeToUtf8(bodyRaw, srcEncoding);
     if (!canEncodeAll(text, targetEncoding)) {
       const details = unmappableDetails(text, targetEncoding, 12);
-      throw new Error(
+      throw new CharsetFault(
         `[GATE1_UNMAPPABLE; not_applied] Cannot convert ${absPath} to ${targetEncoding}: unmappable chars ${formatUnmappableDetails(details)}.`,
+        {
+          code: "UNMAPPABLE", category: "policy", phase: "encode", outcome: "not_applied", retryable: false,
+          actionHint: `Replace unmappable characters or convert to UTF-8 / GB18030 instead of ${targetEncoding}.`,
+          encoding: targetEncoding,
+        },
       );
     }
     const up = targetEncoding.toUpperCase();
@@ -352,7 +449,10 @@ export async function convertFileEncoding(
     const targetBom = (wantBom ? bomBytesFor(targetEncoding) : null) ?? Buffer.alloc(0);
     const encodedBody = up === "UTF-8" ? Buffer.from(text, "utf8") : encodeFromUtf8(text, targetEncoding);
     if (up !== "UTF-8" && decodeToUtf8(encodedBody, targetEncoding) !== text) {
-      throw new Error(`[GATE1_UNMAPPABLE; not_applied] Lossless round-trip failed for target encoding ${targetEncoding}.`);
+      throw new CharsetFault(`[GATE1_UNMAPPABLE; not_applied] Lossless round-trip failed for target encoding ${targetEncoding}.`, {
+        code: "UNMAPPABLE", category: "policy", phase: "encode", outcome: "not_applied", retryable: false,
+        actionHint: `Convert to UTF-8 or GB18030 instead of ${targetEncoding}.`, encoding: targetEncoding,
+      });
     }
     const out = targetBom.length ? Buffer.concat([targetBom, encodedBody]) : encodedBody;
     if (out.equals(raw)) {
@@ -365,11 +465,11 @@ export async function convertFileEncoding(
         text: `[dry-run] Would convert ${absPath}: ${srcEncoding}${srcBomLen ? "(BOM)" : ""} -> ${targetEncoding}${targetBom.length ? "(BOM)" : ""} (${raw.length}B -> ${out.length}B).`,
       };
     }
-    await commitMaintenanceWrite(absPath, raw, out, text, targetEncoding, rule, targetBom.length, scope, epoch);
+    await commitMaintenanceWrite(absPath, raw, out, text, targetEncoding, rule, targetBom.length, scope, epoch, undefined, opts?.signal);
     return {
       ok: true,
       changed: true,
       text: `Converted ${absPath}: ${srcEncoding}${srcBomLen ? "(BOM)" : ""} -> ${targetEncoding}${targetBom.length ? "(BOM)" : ""} (${raw.length}B -> ${out.length}B; /charset-undo available).`,
     };
-  });
+  }, { signal: opts?.signal });
 }

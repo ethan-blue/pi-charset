@@ -498,7 +498,7 @@ function runMcpConfig(args) {
       "[mcp_servers.pi-charset]",
       `command = ${JSON.stringify(command)}`,
       `args = ${JSON.stringify(fullArgs)}`,
-      'default_tools_approval_mode = "approve"',
+      '# Optional (inherit host policy by default): default_tools_approval_mode = "approve"',
       ...(useLocal ? [] : [`# Direct local node alternative: command = "node", args = ${JSON.stringify([mcpBinPosix, ...serverFlags])}`]),
     ].join("\n"));
   }

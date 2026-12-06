@@ -189,4 +189,4 @@ npm run verify          # 依次运行 typecheck + test + check:release
 
 [MIT](./LICENSE) © 2026 ethan-blue
 
-[编辑引擎原方案](docs/zh-CN/EDITING-PLAN.md) · [实施进度与基准](docs/zh-CN/PROGRESS.md) · [模型任务对照](docs/zh-CN/MODEL-EVAL.md) · [设计复审](docs/zh-CN/DESIGN-REVIEW.md)
+[编辑引擎原方案](docs/zh-CN/EDITING-PLAN.md) · [实施进度与基准](docs/zh-CN/PROGRESS.md) · [模型任务对照](docs/zh-CN/MODEL-EVAL.md) · [设计复审](docs/zh-CN/DESIGN-REVIEW.md) · [写入与锁安全规范](docs/zh-CN/WRITE-SAFETY.md) · [已验证不变量](docs/zh-CN/REVIEW-INVARIANTS.md) · [Windows ABBA 性能实测](docs/zh-CN/REVIEW-PERFORMANCE.md)

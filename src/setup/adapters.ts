@@ -2,10 +2,11 @@
 // Uses permanent absolute Node + MCP entrypoints (no npx cache flakiness, no shell interpolation, no network on startup)
 // and strictly distinguishes registered vs handshake_verified vs degraded states.
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import iconv from "iconv-lite";
 import { PLUGIN_VERSION } from "../version";
 
@@ -136,14 +137,59 @@ function atomicWriteText(targetPath: string, content: string): void {
   }
 }
 
-function buildMcpArgs(mcpEntryPath: string, client: HostClientId, opts: SetupOptions): string[] {
+function buildMcpArgs(mcpEntryPath: string, client: HostClientId, opts: SetupOptions, prevArgs?: readonly string[]): string[] {
   const args = [mcpEntryPath, "--client", client];
+  // When repairing/updating an existing registration without explicit caller flag overrides, preserve existing encoding/project flags.
+  const preserved: string[] = [];
+  if (Array.isArray(prevArgs) && prevArgs.length > 1) {
+    const hasExplicit =
+      opts.encoding !== undefined ||
+      opts.eol !== undefined ||
+      opts.preferLegacy !== undefined ||
+      opts.hashlines !== undefined ||
+      opts.autoCommit !== undefined;
+    for (let i = 1; i < prevArgs.length; i++) {
+      const tok = prevArgs[i];
+      if (tok === "--client") { i++; continue; }
+      if (tok === "--cwd" && i + 1 < prevArgs.length) {
+        preserved.push(tok, prevArgs[++i]);
+        continue;
+      }
+      if (!hasExplicit) {
+        if ((tok === "--encoding" || tok === "--eol") && i + 1 < prevArgs.length) {
+          preserved.push(tok, prevArgs[++i]);
+        } else if (tok === "--prefer-legacy" || tok === "--hashlines" || tok === "--auto-commit") {
+          preserved.push(tok);
+        }
+      }
+    }
+  }
+  args.push(...preserved);
   if (opts.encoding) args.push("--encoding", opts.encoding);
   if (opts.eol) args.push("--eol", opts.eol);
   if (opts.preferLegacy) args.push("--prefer-legacy");
   if (opts.hashlines) args.push("--hashlines");
   if (opts.autoCommit) args.push("--auto-commit");
   return args;
+}
+
+function sha256Text(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function canonicalJsonHash(value: unknown): string {
+  const sortObj = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(sortObj);
+    if (v && typeof v === "object") {
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+        out[k] = sortObj((v as Record<string, unknown>)[k]);
+      }
+      return out;
+    }
+    return v;
+  };
+  return sha256Text(JSON.stringify(sortObj(value)));
 }
 
 function sameStringArray(a: readonly string[] | undefined, b: readonly string[]): boolean {
@@ -165,12 +211,24 @@ function isRunnableEntrypoint(command: string | undefined, args: readonly string
 interface JsonMcpRecord {
   command?: string;
   args?: string[];
+  url?: string;
+  serverUrl?: string;
+  httpUrl?: string;
+  transport?: string;
   defaultToolsApprovalMode?: string;
+  [key: string]: unknown;
+}
+
+function isRemoteMcpObject(entry: Record<string, unknown>): boolean {
+  if (typeof entry.url === "string" || typeof entry.serverUrl === "string" || typeof entry.httpUrl === "string") return true;
+  if (typeof entry.transport === "string" && entry.transport.toLowerCase() !== "stdio") return true;
+  return false;
 }
 
 function readJsonMcpEntry(configPath: string): {
   exists: boolean;
   parseError?: string;
+  malformedEntryError?: string;
   root?: Record<string, unknown>;
   entry?: JsonMcpRecord;
 } {
@@ -186,25 +244,43 @@ function readJsonMcpEntry(configPath: string): {
     if (servers !== undefined && (typeof servers !== "object" || servers === null || Array.isArray(servers))) {
       return { exists: true, parseError: `"mcpServers" is not an object` };
     }
-    const entry = (servers as Record<string, unknown> | undefined)?.["pi-charset"] as JsonMcpRecord | undefined;
+    const rawEntry = (servers as Record<string, unknown> | undefined)?.["pi-charset"];
+    if (rawEntry !== undefined && (typeof rawEntry !== "object" || rawEntry === null || Array.isArray(rawEntry))) {
+      return { exists: true, root, malformedEntryError: `Existing mcpServers["pi-charset"] is malformed (expected object)` };
+    }
+    const entry = rawEntry as JsonMcpRecord | undefined;
+    if (entry && isRemoteMcpObject(entry)) {
+      return { exists: true, root, entry, malformedEntryError: `Existing mcpServers["pi-charset"] uses a remote transport; refusing to overwrite with local stdio` };
+    }
     return { exists: true, root, entry };
   } catch (e) {
     return { exists: true, parseError: (e as Error).message };
   }
 }
 
-function saveBackup(backupRoot: string, id: HostClientId, previous: unknown): void {
-  fs.mkdirSync(backupRoot, { recursive: true, mode: 0o700 });
-  const file = path.join(backupRoot, `${id}.json`);
-  atomicWriteText(file, JSON.stringify({ id, savedAt: new Date().toISOString(), previous }, null, 2) + "\n");
+interface SetupBackupRecord {
+  readonly id: HostClientId;
+  readonly kind: "json" | "toml";
+  readonly savedAt: string;
+  readonly previous?: unknown;
+  readonly postEntryHash?: string | null;
+  readonly existedBefore?: boolean;
+  readonly rawBeforeBase64?: string;
+  readonly postFileSha256?: string;
 }
 
-function readBackup(backupRoot: string, id: HostClientId): { found: boolean; previous?: unknown } {
+function saveBackupRecord(backupRoot: string, record: SetupBackupRecord): void {
+  fs.mkdirSync(backupRoot, { recursive: true, mode: 0o700 });
+  const file = path.join(backupRoot, `${record.id}.json`);
+  atomicWriteText(file, JSON.stringify(record, null, 2) + "\n");
+}
+
+function readBackupRecord(backupRoot: string, id: HostClientId): { found: boolean; record?: SetupBackupRecord } {
   const file = path.join(backupRoot, `${id}.json`);
   if (!fs.existsSync(file)) return { found: false };
   try {
-    const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-    return { found: true, previous: parsed.previous };
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as SetupBackupRecord;
+    return { found: true, record: parsed };
   } catch {
     return { found: false };
   }
@@ -221,20 +297,29 @@ function updateJsonMcpConfig(
   if (cur.parseError) {
     return { action: "failed", detail: `Refused to modify invalid JSON at ${configPath}: ${cur.parseError}` };
   }
+  if (cur.malformedEntryError) {
+    return { action: "failed", detail: `Refused to modify ${configPath}: ${cur.malformedEntryError}` };
+  }
   const root: Record<string, unknown> = cur.root ? { ...cur.root } : {};
   const servers: Record<string, unknown> =
     root.mcpServers && typeof root.mcpServers === "object" && !Array.isArray(root.mcpServers)
       ? { ...(root.mcpServers as Record<string, unknown>) }
       : {};
-  const prev = servers["pi-charset"] as JsonMcpRecord | undefined;
+  const prev = cur.entry;
 
   if (desired === null) {
     if (!prev) return { action: "unchanged", detail: `Not registered in ${configPath}` };
     if (dryRun) return { action: "uninstalled", detail: `[dry-run] Would remove pi-charset from ${configPath}` };
-    saveBackup(backupRoot, id, prev);
     delete servers["pi-charset"];
     root.mcpServers = servers;
     atomicWriteText(configPath, JSON.stringify(root, null, 2) + "\n");
+    saveBackupRecord(backupRoot, {
+      id,
+      kind: "json",
+      savedAt: new Date().toISOString(),
+      previous: prev,
+      postEntryHash: null,
+    });
     return { action: "uninstalled", detail: `Removed pi-charset from ${configPath} (other MCP servers preserved)` };
   }
 
@@ -245,37 +330,171 @@ function updateJsonMcpConfig(
   if (dryRun) {
     return { action, detail: `[dry-run] Would ${action === "updated" ? "update" : "add"} pi-charset in ${configPath}` };
   }
-  saveBackup(backupRoot, id, prev ?? null);
-  servers["pi-charset"] = { command: desired.command, args: desired.args };
+  // Preserve ALL existing user settings on the pi-charset server entry (env, cwd, disabledTools, timeout, approval, unknown keys).
+  const nextEntry: Record<string, unknown> = prev ? { ...prev, command: desired.command, args: desired.args } : { command: desired.command, args: desired.args };
+  servers["pi-charset"] = nextEntry;
   root.mcpServers = servers;
   atomicWriteText(configPath, JSON.stringify(root, null, 2) + "\n");
-  return { action, detail: `${action === "updated" ? "Updated" : "Registered"} pi-charset in ${configPath}` };
+  saveBackupRecord(backupRoot, {
+    id,
+    kind: "json",
+    savedAt: new Date().toISOString(),
+    previous: prev ?? null,
+    postEntryHash: canonicalJsonHash(nextEntry),
+  });
+  return { action, detail: `${action === "updated" ? "Updated" : "Registered"} pi-charset in ${configPath} (existing options preserved)` };
 }
 
-// --- Codex TOML helpers (~/.codex/config.toml) ---
-// Scoped surgical section edit affecting ONLY `[mcp_servers.pi-charset]` / `[mcp_servers."pi-charset"]`,
-// preserving all comments, formatting, and third-party TOML sections verbatim.
+function rollbackJsonMcpConfig(
+  id: HostClientId,
+  configPath: string,
+  backupRoot: string,
+  dryRun: boolean,
+): { action: SetupActionResult["action"]; status: AdapterStatus; detail: string } {
+  const bak = readBackupRecord(backupRoot, id);
+  if (!bak.found || !bak.record) {
+    return { action: "skipped", status: "unregistered", detail: `No setup backup found for ${id}` };
+  }
+  const cur = readJsonMcpEntry(configPath);
+  if (cur.parseError) {
+    return { action: "failed", status: "degraded", detail: `Refused rollback on invalid JSON at ${configPath}: ${cur.parseError}` };
+  }
+  const curHash = cur.entry !== undefined ? canonicalJsonHash(cur.entry) : null;
+  if (bak.record.postEntryHash !== undefined && curHash !== bak.record.postEntryHash) {
+    return {
+      action: "failed",
+      status: cur.entry ? "registered" : "unregistered",
+      detail: `Refused rollback for ${configPath}: pi-charset entry changed after setup; inspect manually instead of overwriting edits.`,
+    };
+  }
+  const prev = bak.record.previous as Record<string, unknown> | null;
+  if (dryRun) {
+    return {
+      action: "rolled_back",
+      status: prev ? "registered" : "unregistered",
+      detail: `[dry-run] Would restore previous pi-charset entry in ${configPath}`,
+    };
+  }
+  const root: Record<string, unknown> = cur.root ? { ...cur.root } : {};
+  const servers: Record<string, unknown> =
+    root.mcpServers && typeof root.mcpServers === "object" && !Array.isArray(root.mcpServers)
+      ? { ...(root.mcpServers as Record<string, unknown>) }
+      : {};
+  if (prev === null) delete servers["pi-charset"];
+  else servers["pi-charset"] = prev;
+  root.mcpServers = servers;
+  atomicWriteText(configPath, JSON.stringify(root, null, 2) + "\n");
+  return {
+    action: "rolled_back",
+    status: prev ? "registered" : "unregistered",
+    detail: `Rolled back pi-charset in ${configPath} (other servers preserved)`,
+  };
+}
 
-const CODEX_SECTION_HEADER = /^\s*\[mcp_servers\.(?:"pi-charset"|'pi-charset'|pi-charset)\]\s*(?:#.*)?$/;
-const ANY_TOML_SECTION = /^\s*\[[^\]]+\]\s*(?:#.*)?$/;
+// --- Codex TOML helpers (~/.codex/config.toml or $CODEX_HOME/config.toml) ---
+// Multiline-string-aware surgical editor affecting ONLY `command` and `args` inside `[mcp_servers.pi-charset]`
+// (supporting bare, single-quoted, and double-quoted table names and multiline `args = [...]`), preserving all
+// comments, env/cwd/timeout/approval/unknown keys, and third-party sections verbatim; conservatively refuses
+// ambiguous or unsupported TOML constructs rather than guessing.
 
-function findCodexSection(lines: readonly string[]): { start: number; end: number } | null {
-  let start = -1;
+const CODEX_MAIN_HEADER = /^\s*\[\s*mcp_servers\s*\.\s*(?:"pi-charset"|'pi-charset'|pi-charset)\s*\]\s*(?:#.*)?$/;
+const CODEX_SUBTABLE_HEADER = /^\s*\[\s*mcp_servers\s*\.\s*(?:"pi-charset"|'pi-charset'|pi-charset)\s*\..*\]\s*(?:#.*)?$/;
+const ANY_TOML_SECTION = /^\s*\[{1,2}[^\]]+\]{1,2}\s*(?:#.*)?$/;
+const UNSUPPORTED_CODEX_INLINE_OR_DOTTED =
+  /^\s*(?:mcp_servers\s*\.\s*(?:"pi-charset"|'pi-charset'|pi-charset)\s*(?:=|\.)|(?:"pi-charset"|'pi-charset'|pi-charset)\s*=)/;
+const MCP_SERVERS_ROOT_HEADER = /^\s*\[\s*mcp_servers\s*\]\s*(?:#.*)?$/;
+
+interface TomlSectionSpan {
+  readonly start: number;
+  readonly end: number;
+  readonly isMain: boolean;
+}
+
+/** Walk lines tracking triple-quoted TOML multiline strings so fake `[table]` lines inside strings are ignored. */
+function scanCodexToml(lines: readonly string[]): {
+  mainSpans: TomlSectionSpan[];
+  subSpans: TomlSectionSpan[];
+  unsupportedError?: string;
+} {
+  const mainSpans: TomlSectionSpan[] = [];
+  const subSpans: TomlSectionSpan[] = [];
+  let multilineDelim: '"""' | "'''" | null = null;
+  let inMcpServersRoot = false;
+  let currentSpan: { start: number; isMain: boolean } | null = null;
+
+  const closeCurrent = (endIdx: number) => {
+    if (!currentSpan) return;
+    const span: TomlSectionSpan = { start: currentSpan.start, end: endIdx, isMain: currentSpan.isMain };
+    if (span.isMain) mainSpans.push(span);
+    else subSpans.push(span);
+    currentSpan = null;
+  };
+
   for (let i = 0; i < lines.length; i++) {
-    if (CODEX_SECTION_HEADER.test(lines[i])) {
-      start = i;
-      break;
+    const line = lines[i];
+    if (multilineDelim !== null) {
+      let j = 0;
+      while (j < line.length) {
+        if (multilineDelim === '"""' && line[j] === "\\") { j += 2; continue; }
+        if (line.startsWith(multilineDelim, j)) {
+          multilineDelim = null;
+          j += 3;
+          break;
+        }
+        j++;
+      }
+      continue;
+    }
+
+    if (ANY_TOML_SECTION.test(line)) {
+      closeCurrent(i);
+      inMcpServersRoot = MCP_SERVERS_ROOT_HEADER.test(line);
+      if (CODEX_MAIN_HEADER.test(line)) {
+        currentSpan = { start: i, isMain: true };
+      } else if (CODEX_SUBTABLE_HEADER.test(line)) {
+        currentSpan = { start: i, isMain: false };
+      }
+      continue;
+    }
+
+    if (inMcpServersRoot && UNSUPPORTED_CODEX_INLINE_OR_DOTTED.test(line)) {
+      return { mainSpans, subSpans, unsupportedError: `Unsupported inline/dotted pi-charset syntax at line ${i + 1}; edit ${"config.toml"} manually.` };
+    }
+    if (!currentSpan && /^\s*mcp_servers\s*\.\s*(?:"pi-charset"|'pi-charset'|pi-charset)\s*(?:=|\.)/.test(line)) {
+      return { mainSpans, subSpans, unsupportedError: `Unsupported dotted-key mcp_servers.pi-charset syntax at line ${i + 1}; edit config.toml manually.` };
+    }
+
+    // Track triple-quoted multiline string openings on non-comment portions of this line.
+    let inSingle = false;
+    let inDouble = false;
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j];
+      if (!inSingle && !inDouble && ch === "#") break;
+      if (!inSingle && !inDouble && line.startsWith('"""', j)) {
+        const closeAt = line.indexOf('"""', j + 3);
+        if (closeAt === -1) { multilineDelim = '"""'; break; }
+        j = closeAt + 2;
+        continue;
+      }
+      if (!inSingle && !inDouble && line.startsWith("'''", j)) {
+        const closeAt = line.indexOf("'''", j + 3);
+        if (closeAt === -1) { multilineDelim = "'''"; break; }
+        j = closeAt + 2;
+        continue;
+      }
+      if (!inSingle && ch === '"') {
+        if (inDouble && line[j - 1] === "\\") continue;
+        inDouble = !inDouble;
+      } else if (!inDouble && ch === "'") {
+        inSingle = !inSingle;
+      }
     }
   }
-  if (start === -1) return null;
-  let end = lines.length;
-  for (let i = start + 1; i < lines.length; i++) {
-    if (ANY_TOML_SECTION.test(lines[i])) {
-      end = i;
-      break;
-    }
+  closeCurrent(lines.length);
+  if (mainSpans.length > 1) {
+    return { mainSpans, subSpans, unsupportedError: "Duplicate [mcp_servers.pi-charset] tables found; refusing to modify ambiguous config." };
   }
-  return { start, end };
+  return { mainSpans, subSpans };
 }
 
 function parseTomlStringToken(raw: string): string | undefined {
@@ -293,13 +512,18 @@ function parseTomlStringToken(raw: string): string | undefined {
 function parseTomlStringArray(raw: string): string[] | undefined {
   const s = raw.trim();
   if (!s.startsWith("[") || !s.endsWith("]")) return undefined;
-  const inner = s.slice(1, -1).trim();
-  if (!inner) return [];
+  const inner = s.slice(1, -1);
   const items: string[] = [];
   let i = 0;
   while (i < inner.length) {
     while (i < inner.length && /[\s,]/.test(inner[i])) i++;
     if (i >= inner.length) break;
+    if (inner[i] === "#") {
+      const nl = inner.indexOf("\n", i);
+      if (nl === -1) break;
+      i = nl + 1;
+      continue;
+    }
     const q = inner[i];
     if (q === "'") {
       const end = inner.indexOf("'", i + 1);
@@ -325,101 +549,269 @@ function parseTomlStringArray(raw: string): string[] | undefined {
   return items;
 }
 
-function parseCodexSectionEntry(sectionLines: readonly string[]): JsonMcpRecord | undefined {
+interface ParsedCodexSection {
+  entry?: JsonMcpRecord;
+  commandRange?: { start: number; end: number };
+  argsRange?: { start: number; end: number };
+  unsupportedError?: string;
+}
+
+function parseCodexSectionEntry(sectionLines: readonly string[]): ParsedCodexSection {
   let command: string | undefined;
   let args: string[] | undefined;
   let defaultToolsApprovalMode: string | undefined;
-  for (const line of sectionLines) {
+  let commandRange: { start: number; end: number } | undefined;
+  let argsRange: { start: number; end: number } | undefined;
+
+  for (let i = 1; i < sectionLines.length; i++) {
+    const line = sectionLines[i];
+    if (/^\s*url\s*=/.test(line)) {
+      return { unsupportedError: "Existing [mcp_servers.pi-charset] uses a remote url; refusing to overwrite with local stdio." };
+    }
     const cm = /^\s*command\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/.exec(line);
-    if (cm) command = parseTomlStringToken(cm[1]);
-    const am = /^\s*args\s*=\s*(\[.*\])\s*(?:#.*)?$/.exec(line);
-    if (am) args = parseTomlStringArray(am[1]);
+    if (cm) {
+      if (commandRange) return { unsupportedError: "Duplicate command key inside [mcp_servers.pi-charset]." };
+      command = parseTomlStringToken(cm[1]);
+      commandRange = { start: i, end: i + 1 };
+      continue;
+    }
+    if (/^\s*command\s*=/.test(line)) {
+      return { unsupportedError: "Unsupported command value syntax inside [mcp_servers.pi-charset]." };
+    }
+    const amStart = /^\s*args\s*=\s*(\[.*)$/.exec(line);
+    if (amStart) {
+      if (argsRange) return { unsupportedError: "Duplicate args key inside [mcp_servers.pi-charset]." };
+      // Collect single-line or multi-line array until matching closing `]` outside strings/comments.
+      let buf = amStart[1];
+      let endIdx = i;
+      const findClosingBracket = (text: string): number => {
+        let inS = false;
+        let inD = false;
+        let depth = 0;
+        for (let k = 0; k < text.length; k++) {
+          const ch = text[k];
+          if (!inS && !inD && ch === "#") {
+            const nl = text.indexOf("\n", k);
+            if (nl === -1) break;
+            k = nl;
+            continue;
+          }
+          if (!inS && inD && ch === "\\") {
+            k++;
+            continue;
+          }
+          if (!inS && ch === '"') {
+            inD = !inD;
+          } else if (!inD && ch === "'") {
+            inS = !inS;
+          } else if (!inS && !inD) {
+            if (ch === "[") depth++;
+            else if (ch === "]") {
+              depth--;
+              if (depth === 0) return k;
+            }
+          }
+        }
+        return -1;
+      };
+      let closePos = findClosingBracket(buf);
+      while (closePos === -1 && endIdx + 1 < sectionLines.length) {
+        endIdx++;
+        buf += "\n" + sectionLines[endIdx];
+        closePos = findClosingBracket(buf);
+      }
+      if (closePos === -1) {
+        return { unsupportedError: "Unterminated args array inside [mcp_servers.pi-charset]." };
+      }
+      const trailing = buf.slice(closePos + 1).trim();
+      if (trailing && !trailing.startsWith("#")) {
+        return { unsupportedError: "Unsupported trailing tokens after args array inside [mcp_servers.pi-charset]." };
+      }
+      const parsedArgs = parseTomlStringArray(buf.slice(0, closePos + 1));
+      if (!parsedArgs) {
+        return { unsupportedError: "Unsupported args array elements inside [mcp_servers.pi-charset]." };
+      }
+      args = parsedArgs;
+      argsRange = { start: i, end: endIdx + 1 };
+      i = endIdx;
+      continue;
+    }
     const dm = /^\s*default_tools_approval_mode\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/.exec(line);
     if (dm) defaultToolsApprovalMode = parseTomlStringToken(dm[1]);
   }
-  return command || args ? { command, args, ...(defaultToolsApprovalMode ? { defaultToolsApprovalMode } : {}) } : undefined;
+  return {
+    entry: command || args ? { command, args, ...(defaultToolsApprovalMode ? { defaultToolsApprovalMode } : {}) } : undefined,
+    commandRange,
+    argsRange,
+  };
 }
 
-function readCodexTomlEntry(configPath: string): { exists: boolean; raw: string; entry?: JsonMcpRecord; sectionText?: string } {
-  if (!fs.existsSync(configPath)) return { exists: false, raw: "" };
+function readCodexTomlEntry(configPath: string): {
+  exists: boolean;
+  raw: string;
+  entry?: JsonMcpRecord;
+  mainSpan?: TomlSectionSpan;
+  subSpans: TomlSectionSpan[];
+  commandRange?: { start: number; end: number };
+  argsRange?: { start: number; end: number };
+  unsupportedError?: string;
+} {
+  if (!fs.existsSync(configPath)) return { exists: false, raw: "", subSpans: [] };
   const raw = fs.readFileSync(configPath, "utf8");
   const lines = raw.split(/\r?\n/);
-  const span = findCodexSection(lines);
-  if (!span) return { exists: true, raw };
-  const sectionLines = lines.slice(span.start, span.end);
-  return { exists: true, raw, entry: parseCodexSectionEntry(sectionLines), sectionText: sectionLines.join("\n") };
+  const scanned = scanCodexToml(lines);
+  if (scanned.unsupportedError) {
+    return { exists: true, raw, subSpans: scanned.subSpans, unsupportedError: scanned.unsupportedError };
+  }
+  const mainSpan = scanned.mainSpans[0];
+  if (!mainSpan) return { exists: true, raw, subSpans: scanned.subSpans };
+  const sectionLines = lines.slice(mainSpan.start, mainSpan.end);
+  const parsed = parseCodexSectionEntry(sectionLines);
+  return {
+    exists: true,
+    raw,
+    entry: parsed.entry,
+    mainSpan,
+    subSpans: scanned.subSpans,
+    commandRange: parsed.commandRange,
+    argsRange: parsed.argsRange,
+    unsupportedError: parsed.unsupportedError,
+  };
 }
 
-function formatCodexSection(desired: { command: string; args: string[]; defaultToolsApprovalMode?: string }): string[] {
+function formatNewCodexSection(desired: { command: string; args: string[] }): string[] {
   return [
     `[mcp_servers.pi-charset]`,
     `command = ${JSON.stringify(desired.command)}`,
     `args = ${JSON.stringify(desired.args)}`,
-    ...(desired.defaultToolsApprovalMode !== undefined
-      ? [`default_tools_approval_mode = ${JSON.stringify(desired.defaultToolsApprovalMode)}`]
-      : []),
   ];
 }
 
 function updateCodexTomlConfig(
   configPath: string,
   backupRoot: string,
-  desired: { command: string; args: string[]; defaultToolsApprovalMode?: string } | null,
+  desired: { command: string; args: string[] } | null,
   dryRun: boolean,
-  isRollback = false,
 ): { action: SetupActionResult["action"]; detail: string } {
   const cur = readCodexTomlEntry(configPath);
+  if (cur.unsupportedError) {
+    return { action: "failed", detail: `Refused to modify ${configPath}: ${cur.unsupportedError}` };
+  }
   const eol = cur.raw.includes("\r\n") ? "\r\n" : "\n";
   const lines = cur.raw ? cur.raw.split(/\r?\n/) : [];
-  const span = findCodexSection(lines);
+  const rawBefore = cur.exists ? fs.readFileSync(configPath) : null;
 
   if (desired === null) {
-    if (!span) return { action: "unchanged", detail: `Not registered in ${configPath}` };
+    const ownedSpans = [...(cur.mainSpan ? [cur.mainSpan] : []), ...cur.subSpans].sort((a, b) => b.start - a.start);
+    if (ownedSpans.length === 0) return { action: "unchanged", detail: `Not registered in ${configPath}` };
     if (dryRun) return { action: "uninstalled", detail: `[dry-run] Would remove [mcp_servers.pi-charset] from ${configPath}` };
-    saveBackup(backupRoot, "codex", cur.entry ?? null);
-    let end = span.end;
-    while (end < lines.length && lines[end].trim() === "") end++;
-    const next = [...lines.slice(0, span.start), ...lines.slice(end)].join(eol).replace(/(\r?\n){3,}/g, `${eol}${eol}`);
-    atomicWriteText(configPath, next.endsWith(eol) || next === "" ? next : next + eol);
+    const nextLines = [...lines];
+    for (const sp of ownedSpans) {
+      let end = sp.end;
+      while (end < nextLines.length && nextLines[end].trim() === "") end++;
+      nextLines.splice(sp.start, end - sp.start);
+    }
+    const next = nextLines.join(eol).replace(/(\r?\n){3,}/g, `${eol}${eol}`);
+    const finalText = next.endsWith(eol) || next === "" ? next : next + eol;
+    atomicWriteText(configPath, finalText);
+    saveBackupRecord(backupRoot, {
+      id: "codex",
+      kind: "toml",
+      savedAt: new Date().toISOString(),
+      existedBefore: cur.exists,
+      ...(rawBefore ? { rawBeforeBase64: rawBefore.toString("base64") } : {}),
+      postFileSha256: sha256Text(finalText),
+    });
     return { action: "uninstalled", detail: `Removed [mcp_servers.pi-charset] from ${configPath}` };
   }
 
-  // Default to `approve` so local encoding tools work in Codex `workspace-write` / `codex exec` without spurious blocks,
-  // while preserving any explicit user-chosen `default_tools_approval_mode` (and honoring exact backup values on rollback).
-  const targetApprovalMode = isRollback
-    ? desired.defaultToolsApprovalMode
-    : desired.defaultToolsApprovalMode ?? cur.entry?.defaultToolsApprovalMode ?? "approve";
-
-  if (
-    cur.entry &&
-    cur.entry.command === desired.command &&
-    sameStringArray(cur.entry.args, desired.args) &&
-    cur.entry.defaultToolsApprovalMode === targetApprovalMode
-  ) {
+  if (cur.entry && cur.entry.command === desired.command && sameStringArray(cur.entry.args, desired.args)) {
     return { action: "unchanged", detail: `Already registered with current entrypoint in ${configPath}` };
   }
-  const action = span ? "updated" : "registered";
+  const action = cur.mainSpan ? "updated" : "registered";
   if (dryRun) {
     return { action, detail: `[dry-run] Would ${action === "updated" ? "update" : "add"} [mcp_servers.pi-charset] in ${configPath}` };
   }
-  saveBackup(backupRoot, "codex", cur.entry ?? null);
-  const block = formatCodexSection({ ...desired, defaultToolsApprovalMode: targetApprovalMode });
+
   let nextLines: string[];
-  if (span) {
-    nextLines = [...lines.slice(0, span.start), ...block, "", ...lines.slice(span.end)];
+  if (cur.mainSpan) {
+    // Surgically update ONLY `command` and `args` inside the existing section, preserving env/cwd/timeout/approval/comments/unknown fields.
+    const sec = lines.slice(cur.mainSpan.start, cur.mainSpan.end);
+    const replacements: Array<{ start: number; end: number; line: string }> = [];
+    if (cur.commandRange) replacements.push({ ...cur.commandRange, line: `command = ${JSON.stringify(desired.command)}` });
+    if (cur.argsRange) replacements.push({ ...cur.argsRange, line: `args = ${JSON.stringify(desired.args)}` });
+    replacements.sort((a, b) => b.start - a.start);
+    for (const rep of replacements) {
+      sec.splice(rep.start, rep.end - rep.start, rep.line);
+    }
+    if (!cur.commandRange) sec.splice(1, 0, `command = ${JSON.stringify(desired.command)}`);
+    if (!cur.argsRange) sec.splice(Math.min(2, sec.length), 0, `args = ${JSON.stringify(desired.args)}`);
+    nextLines = [...lines.slice(0, cur.mainSpan.start), ...sec, ...lines.slice(cur.mainSpan.end)];
   } else {
+    const block = formatNewCodexSection(desired);
     const trimmed = [...lines];
     while (trimmed.length > 0 && trimmed[trimmed.length - 1].trim() === "") trimmed.pop();
     nextLines = trimmed.length > 0 ? [...trimmed, "", ...block, ""] : [...block, ""];
   }
-  atomicWriteText(configPath, nextLines.join(eol));
-  return { action, detail: `${action === "updated" ? "Updated" : "Registered"} [mcp_servers.pi-charset] in ${configPath}` };
+  const finalText = nextLines.join(eol);
+  atomicWriteText(configPath, finalText);
+  saveBackupRecord(backupRoot, {
+    id: "codex",
+    kind: "toml",
+    savedAt: new Date().toISOString(),
+    existedBefore: cur.exists,
+    ...(rawBefore ? { rawBeforeBase64: rawBefore.toString("base64") } : {}),
+    postFileSha256: sha256Text(finalText),
+  });
+  return { action, detail: `${action === "updated" ? "Updated" : "Registered"} [mcp_servers.pi-charset] in ${configPath} (existing options & approval policy preserved)` };
 }
 
-function adapterPaths(home: string): Record<HostClientId, { label: string; configPath: string; dirHint: string; cliBin?: string }> {
+function rollbackCodexTomlConfig(
+  configPath: string,
+  backupRoot: string,
+  dryRun: boolean,
+): { action: SetupActionResult["action"]; status: AdapterStatus; detail: string } {
+  const bak = readBackupRecord(backupRoot, "codex");
+  if (!bak.found || !bak.record) {
+    return { action: "skipped", status: "unregistered", detail: "No setup backup found for Codex CLI/IDE" };
+  }
+  const currentRaw = fs.existsSync(configPath) ? fs.readFileSync(configPath, "utf8") : "";
+  if (bak.record.postFileSha256 && sha256Text(currentRaw) !== bak.record.postFileSha256) {
+    return {
+      action: "failed",
+      status: "registered",
+      detail: `Refused rollback for ${configPath}: file was modified after setup; inspect manually instead of overwriting edits.`,
+    };
+  }
+  if (dryRun) {
+    return {
+      action: "rolled_back",
+      status: bak.record.existedBefore ? "registered" : "unregistered",
+      detail: `[dry-run] Would restore exact pre-setup bytes for ${configPath}`,
+    };
+  }
+  if (!bak.record.existedBefore || !bak.record.rawBeforeBase64) {
+    try { fs.unlinkSync(configPath); } catch { /* absent */ }
+    return { action: "rolled_back", status: "unregistered", detail: `Removed ${configPath} (did not exist before setup)` };
+  }
+  const restored = Buffer.from(bak.record.rawBeforeBase64, "base64").toString("utf8");
+  atomicWriteText(configPath, restored);
+  const afterEntry = readCodexTomlEntry(configPath).entry;
+  return {
+    action: "rolled_back",
+    status: afterEntry ? "registered" : "unregistered",
+    detail: `Restored exact pre-setup bytes of ${configPath}`,
+  };
+}
+
+function adapterPaths(home: string, explicitHome = false): Record<HostClientId, { label: string; configPath: string; dirHint: string; cliBin?: string }> {
+  // Respect CODEX_HOME for real user environments; explicit isolated homeDir overrides take priority.
+  const codexDir = !explicitHome && process.env.CODEX_HOME && process.env.CODEX_HOME.trim()
+    ? path.resolve(process.env.CODEX_HOME.trim())
+    : path.join(home, ".codex");
   return {
     pi: { label: "Pi", configPath: path.join(home, ".pi", "agent", "settings.json"), dirHint: path.join(home, ".pi"), cliBin: "pi" },
-    codex: { label: "Codex CLI/IDE", configPath: path.join(home, ".codex", "config.toml"), dirHint: path.join(home, ".codex"), cliBin: "codex" },
+    codex: { label: "Codex CLI/IDE", configPath: path.join(codexDir, "config.toml"), dirHint: codexDir, cliBin: "codex" },
     agy: { label: "Antigravity CLI", configPath: path.join(home, ".gemini", "config", "mcp_config.json"), dirHint: path.join(home, ".gemini"), cliBin: "agy" },
     claude: { label: "Claude Code", configPath: path.join(home, ".claude.json"), dirHint: path.join(home, ".claude"), cliBin: "claude" },
     cursor: { label: "Cursor", configPath: path.join(home, ".cursor", "mcp.json"), dirHint: path.join(home, ".cursor") },
@@ -489,8 +881,9 @@ export function verifyMcpSmoke(nodePath: string, mcpEntryPath: string): SmokeTes
 }
 
 export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean } = {}): ClientInspection[] {
+  const explicitHome = Boolean(opts.homeDir);
   const home = defaultHome(opts.homeDir);
-  const paths = adapterPaths(home);
+  const paths = adapterPaths(home, explicitHome);
   const out: ClientInspection[] = [];
 
   for (const id of ["pi", "codex", "agy", "claude", "cursor"] as const) {
@@ -529,24 +922,36 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
         out.push({ id, label: info.label, detected: false, cliPath, configPath: info.configPath, status: "not_installed", detail: "Codex CLI / ~/.codex not detected" });
         continue;
       }
+      if (cur.unsupportedError) {
+        out.push({
+          id,
+          label: info.label,
+          detected: true,
+          cliPath,
+          configPath: info.configPath,
+          status: "degraded",
+          detail: cur.unsupportedError,
+        });
+        continue;
+      }
       if (!cur.entry) {
         out.push({ id, label: info.label, detected: true, cliPath, configPath: info.configPath, status: "unregistered", detail: "Detected; pi-charset MCP not yet registered" });
         continue;
       }
       const runnable = isRunnableEntrypoint(cur.entry.command, cur.entry.args);
-      const missingApprovalMode = runnable && !cur.entry.defaultToolsApprovalMode;
+      const approvalTag = cur.entry.defaultToolsApprovalMode
+        ? `approval=${cur.entry.defaultToolsApprovalMode}`
+        : "inherits host approval policy";
       out.push({
         id,
         label: info.label,
         detected: true,
         cliPath,
         configPath: info.configPath,
-        status: !runnable || missingApprovalMode ? "degraded" : "registered",
+        status: runnable ? "registered" : "degraded",
         detail: !runnable
           ? "Registered entrypoint is missing or stale; run `pi-charset doctor --fix`"
-          : missingApprovalMode
-            ? "Missing `default_tools_approval_mode` in ~/.codex/config.toml (Codex workspace-write/exec may block MCP calls); run `pi-charset doctor --fix`"
-            : `Registered in ~/.codex/config.toml (approval=${cur.entry.defaultToolsApprovalMode}; MCP guarded; native tools require rules/hooks)`,
+          : `Registered in ${info.configPath} (${approvalTag}; MCP guarded; native tools require rules/hooks)`,
         entrypoint: cur.entry.command && cur.entry.args ? { command: cur.entry.command, args: cur.entry.args } : undefined,
       });
       continue;
@@ -560,6 +965,10 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
     }
     if (cur.parseError) {
       out.push({ id, label: info.label, detected: true, cliPath, configPath: info.configPath, status: "degraded", detail: `Invalid JSON in ${info.configPath}: ${cur.parseError}` });
+      continue;
+    }
+    if (cur.malformedEntryError) {
+      out.push({ id, label: info.label, detected: true, cliPath, configPath: info.configPath, status: "degraded", detail: cur.malformedEntryError });
       continue;
     }
     if (!cur.entry) {
@@ -589,10 +998,11 @@ export function runSetup(opts: SetupOptions = {}): {
   smoke: SmokeTestResult | null;
 } {
   const node = checkNodeRequirement();
+  const explicitHome = Boolean(opts.homeDir);
   const home = defaultHome(opts.homeDir);
   const backupRoot = defaultBackupRoot(home, opts.stateDir);
   const nodePath = opts.nodePath || process.execPath;
-  const mcpEntryPath = opts.mcpEntryPath || path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "..", "tools", "pi-charset-mcp.mjs");
+  const mcpEntryPath = opts.mcpEntryPath || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "tools", "pi-charset-mcp.mjs");
   const dryRun = opts.dryRun === true;
 
   if (!node.ok && !opts.uninstall && !opts.rollback) {
@@ -604,14 +1014,14 @@ export function runSetup(opts: SetupOptions = {}): {
     };
   }
 
-  const inspections = inspectClients({ homeDir: home, skipCliProbe: Boolean(opts.homeDir) });
+  const inspections = inspectClients({ homeDir: opts.homeDir, skipCliProbe: explicitHome });
   const targetIds: HostClientId[] = opts.clients?.length
     ? [...opts.clients]
     : inspections.filter((c) => c.detected && c.id !== "pi").map((c) => c.id);
 
   // If no clients were auto-detected and none explicitly specified, report cleanly without silently inventing configs.
   const results: SetupActionResult[] = [];
-  const paths = adapterPaths(home);
+  const paths = adapterPaths(home, explicitHome);
 
   for (const id of targetIds) {
     const info = paths[id];
@@ -629,28 +1039,23 @@ export function runSetup(opts: SetupOptions = {}): {
     }
 
     if (opts.rollback) {
-      const bak = readBackup(backupRoot, id);
-      if (!bak.found) {
-        results.push({ id, label: info.label, configPath: info.configPath, action: "skipped", status: "unregistered", detail: `No setup backup found for ${info.label}` });
-        continue;
-      }
-      const prev = bak.previous as { command: string; args: string[]; defaultToolsApprovalMode?: string } | null;
-      const upd =
+      const rb =
         id === "codex"
-          ? updateCodexTomlConfig(info.configPath, backupRoot, prev, dryRun, true)
-          : updateJsonMcpConfig(id, info.configPath, backupRoot, prev, dryRun);
+          ? rollbackCodexTomlConfig(info.configPath, backupRoot, dryRun)
+          : rollbackJsonMcpConfig(id, info.configPath, backupRoot, dryRun);
       results.push({
         id,
         label: info.label,
         configPath: info.configPath,
-        action: upd.action === "failed" ? "failed" : "rolled_back",
-        status: upd.action === "failed" ? "degraded" : prev ? "registered" : "unregistered",
-        detail: upd.detail,
+        action: rb.action,
+        status: rb.status,
+        detail: rb.detail,
       });
       continue;
     }
 
-    const desired = opts.uninstall ? null : { command: nodePath, args: buildMcpArgs(mcpEntryPath, id, opts) };
+    const existingArgs = inspections.find((c) => c.id === id)?.entrypoint?.args;
+    const desired = opts.uninstall ? null : { command: nodePath, args: buildMcpArgs(mcpEntryPath, id, opts, existingArgs) };
     const upd =
       id === "codex"
         ? updateCodexTomlConfig(info.configPath, backupRoot, desired, dryRun)

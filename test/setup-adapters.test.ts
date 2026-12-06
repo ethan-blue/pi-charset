@@ -64,13 +64,13 @@ describe("Host adapter setup, idempotency, non-destructive merge, rollback, unin
       ["agy", "registered", "handshake_verified"],
     ]);
 
-    // Verify permanent absolute node + mcpEntryPath, Codex approval mode, and preservation of third-party settings.
+    // Verify permanent absolute node + mcpEntryPath, inherited host approval policy (no forced blanket approve), and preservation of third-party settings.
     const tomlAfter = readFileSync(codexToml, "utf8");
     expect(tomlAfter).toContain("# User settings comment");
     expect(tomlAfter).toContain("[mcp_servers.other-tool]");
     expect(tomlAfter).toContain("[mcp_servers.pi-charset]");
     expect(tomlAfter).toContain(JSON.stringify(process.execPath));
-    expect(tomlAfter).toContain('default_tools_approval_mode = "approve"');
+    expect(tomlAfter).not.toContain('default_tools_approval_mode = "approve"');
 
     const jsonAfter = JSON.parse(readFileSync(agyJson, "utf8"));
     expect(jsonAfter.theme).toBe("dark");

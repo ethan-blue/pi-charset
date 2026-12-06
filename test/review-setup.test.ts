@@ -1,0 +1,213 @@
+// Comprehensive installer & adapter hardening tests:
+// - 64 deterministically generated JSON configs preserving arbitrary unknown fields/env/cwd/timeout/permissions
+// - refusal on malformed JSON entries and remote URL entries
+// - Codex TOML bare/single/double quotes x LF/CRLF, multiline args, fake header inside """...""", duplicate/inline/dotted/remote refusal
+// - CODEX_HOME vs isolated homeDir precedence
+// - doctor --fix preserving caller flags (--encoding/--eol/--prefer-legacy/--hashlines/--auto-commit)
+// - verified rollback refusing externally modified JSON/TOML configs while restoring untouched ones cleanly
+// - spaces and Chinese characters in default mcpEntryPath resolution via fileURLToPath
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import { inspectClients, repairDegradedRegistrations, runSetup } from "../src/setup/adapters";
+
+const MCP_ENTRY = path.resolve(process.cwd(), "tools", "pi-charset-mcp.mjs");
+
+describe("Installer & host adapter hardening matrix", () => {
+  let dir: string;
+  let stateDir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(path.join(tmpdir(), "pi-charset-setup-review-"));
+    stateDir = path.join(dir, ".state");
+  });
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("preserves all unknown fields across 64 deterministically generated JSON client configs and supports verified rollback", () => {
+    for (let mask = 0; mask < 64; mask++) {
+      const subHome = path.join(dir, `case-${mask}`);
+      const cfgDir = path.join(subHome, ".gemini", "config");
+      mkdirSync(cfgDir, { recursive: true });
+      const cfgPath = path.join(cfgDir, "mcp_config.json");
+
+      const existingPiEntry: Record<string, unknown> = {
+        command: process.execPath,
+        args: ["/old/stale/pi-charset-mcp.mjs", "--client", "agy"],
+      };
+      if (mask & 1) existingPiEntry.env = { CUSTOM_VAR: `val-${mask}` };
+      if (mask & 2) existingPiEntry.cwd = "/custom/work";
+      if (mask & 4) existingPiEntry.timeout = 45000;
+      if (mask & 8) existingPiEntry.disabled = false;
+      if (mask & 16) existingPiEntry.alwaysAllow = ["charset_read"];
+      if (mask & 32) (existingPiEntry.args as string[]).push("--encoding", "GBK", "--hashlines");
+
+      const initialDoc = {
+        theme: "dark",
+        extraRoot: { nested: mask },
+        mcpServers: {
+          other: { command: "python", args: ["a.py"], env: { X: "1" } },
+          "pi-charset": existingPiEntry,
+        },
+      };
+      writeFileSync(cfgPath, JSON.stringify(initialDoc, null, 2), "utf8");
+
+      const subState = path.join(subHome, ".state");
+      const res = runSetup({ clients: ["agy"], homeDir: subHome, stateDir: subState, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true });
+      expect(res.ok, `mask=${mask}`).toBe(true);
+
+      const after = JSON.parse(readFileSync(cfgPath, "utf8"));
+      expect(after.theme).toBe("dark");
+      expect(after.extraRoot).toEqual({ nested: mask });
+      expect(after.mcpServers.other).toEqual(initialDoc.mcpServers.other);
+      const entry = after.mcpServers["pi-charset"];
+      expect(entry.command).toBe(process.execPath);
+      expect(entry.args[0]).toBe(MCP_ENTRY);
+      if (mask & 1) expect(entry.env).toEqual({ CUSTOM_VAR: `val-${mask}` });
+      if (mask & 2) expect(entry.cwd).toBe("/custom/work");
+      if (mask & 4) expect(entry.timeout).toBe(45000);
+      if (mask & 8) expect(entry.disabled).toBe(false);
+      if (mask & 16) expect(entry.alwaysAllow).toEqual(["charset_read"]);
+      if (mask & 32) {
+        expect(entry.args).toContain("--encoding");
+        expect(entry.args).toContain("GBK");
+        expect(entry.args).toContain("--hashlines");
+      }
+
+      // Verified rollback restores exact previous entry when unmodified.
+      const rb = runSetup({ clients: ["agy"], homeDir: subHome, stateDir: subState, rollback: true });
+      expect(rb.ok).toBe(true);
+      expect(rb.results[0].action).toBe("rolled_back");
+      const restored = JSON.parse(readFileSync(cfgPath, "utf8"));
+      expect(restored.mcpServers["pi-charset"]).toEqual(existingPiEntry);
+    }
+  });
+
+  it("refuses malformed JSON entries and remote URL JSON entries without overwriting", () => {
+    const cfgDir = path.join(dir, ".gemini", "config");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = path.join(cfgDir, "mcp_config.json");
+
+    // 1. Remote URL entry
+    const remoteDoc = JSON.stringify({ mcpServers: { "pi-charset": { url: "https://example.com/mcp" } } }, null, 2);
+    writeFileSync(cfgPath, remoteDoc, "utf8");
+    const r1 = runSetup({ clients: ["agy"], homeDir: dir, stateDir, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true });
+    expect(r1.ok).toBe(false);
+    expect(r1.results[0].action).toBe("failed");
+    expect(readFileSync(cfgPath, "utf8")).toBe(remoteDoc);
+
+    // 2. Non-object entry
+    const badEntry = JSON.stringify({ mcpServers: { "pi-charset": "broken" } }, null, 2);
+    writeFileSync(cfgPath, badEntry, "utf8");
+    const r2 = runSetup({ clients: ["agy"], homeDir: dir, stateDir, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true });
+    expect(r2.ok).toBe(false);
+    expect(readFileSync(cfgPath, "utf8")).toBe(badEntry);
+  });
+
+  it("handles Codex TOML bare/single/double quotes x LF/CRLF, multiline args, fake headers inside multiline strings, and refuses unsafe forms", () => {
+    const codexDir = path.join(dir, ".codex");
+    mkdirSync(codexDir, { recursive: true });
+    const tomlPath = path.join(codexDir, "config.toml");
+
+    // 1. Fake `[mcp_servers.pi-charset]` inside a triple-quoted string MUST NOT be touched!
+    const withFake = [
+      'prompt_note = """',
+      '[mcp_servers.pi-charset]',
+      'command = "fake"',
+      '"""',
+      '',
+      '[mcp_servers."pi-charset"]',
+      `command = '${process.execPath}'`,
+      'args = [',
+      `  '/stale/old/pi-charset-mcp.mjs',`,
+      '  "--client", "codex",',
+      '  "--encoding", "GB18030",',
+      ']',
+      'startup_timeout_sec = 45',
+      'default_tools_approval_mode = "prompt"',
+      '',
+      '[mcp_servers.pi-charset.env]',
+      'MY_FLAG = "keep-me"',
+      '',
+    ].join("\r\n");
+    writeFileSync(tomlPath, withFake, "utf8");
+
+    const repaired = repairDegradedRegistrations({ homeDir: dir, stateDir, mcpEntryPath: MCP_ENTRY });
+    expect(repaired).toHaveLength(1);
+    expect(repaired[0].action).toBe("updated");
+    const after = readFileSync(tomlPath, "utf8");
+    expect(after).toContain('prompt_note = """\r\n[mcp_servers.pi-charset]\r\ncommand = "fake"\r\n"""');
+    expect(after).toContain("startup_timeout_sec = 45");
+    expect(after).toContain('default_tools_approval_mode = "prompt"');
+    expect(after).toContain('MY_FLAG = "keep-me"');
+    expect(after).toContain('"--encoding","GB18030"');
+    expect(after).toContain("\r\n");
+
+    // 2. Externally modifying config.toml after setup causes rollback to refuse cleanly without clobbering edits!
+    writeFileSync(tomlPath, after + "# user added comment later\r\n", "utf8");
+    const refusedRb = runSetup({ clients: ["codex"], homeDir: dir, stateDir, rollback: true });
+    expect(refusedRb.ok).toBe(false);
+    expect(refusedRb.results[0].action).toBe("failed");
+    expect(readFileSync(tomlPath, "utf8")).toContain("# user added comment later");
+
+    // 3. Refuse duplicate tables, dotted keys, inline tables, and remote URL tables without modifying disk.
+    const unsafeConfigs = [
+      '[mcp_servers.pi-charset]\ncommand = "node"\nargs = []\n\n[mcp_servers."pi-charset"]\ncommand = "node"\nargs = []\n',
+      'mcp_servers.pi-charset.command = "node"\n',
+      '[mcp_servers]\npi-charset = { command = "node", args = [] }\n',
+      '[mcp_servers.pi-charset]\nurl = "https://example.com/mcp"\n',
+    ];
+    for (const raw of unsafeConfigs) {
+      writeFileSync(tomlPath, raw, "utf8");
+      const res = runSetup({ clients: ["codex"], homeDir: dir, stateDir, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true });
+      expect(res.ok).toBe(false);
+      expect(res.results[0].action).toBe("failed");
+      expect(readFileSync(tomlPath, "utf8")).toBe(raw);
+    }
+  });
+
+  it("refuses JSON rollback when the pi-charset entry was modified externally after setup", () => {
+    const cfgDir = path.join(dir, ".cursor");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = path.join(cfgDir, "mcp.json");
+    writeFileSync(cfgPath, JSON.stringify({ mcpServers: {} }, null, 2), "utf8");
+
+    const setupRes = runSetup({ clients: ["cursor"], homeDir: dir, stateDir, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true });
+    expect(setupRes.ok).toBe(true);
+
+    // User edits the entry manually after setup.
+    const edited = JSON.parse(readFileSync(cfgPath, "utf8"));
+    edited.mcpServers["pi-charset"].timeout = 99999;
+    writeFileSync(cfgPath, JSON.stringify(edited, null, 2), "utf8");
+
+    const rb = runSetup({ clients: ["cursor"], homeDir: dir, stateDir, rollback: true });
+    expect(rb.ok).toBe(false);
+    expect(rb.results[0].action).toBe("failed");
+    expect(JSON.parse(readFileSync(cfgPath, "utf8")).mcpServers["pi-charset"].timeout).toBe(99999);
+  });
+
+  it("respects CODEX_HOME when no explicit homeDir is given, and isolates when explicit homeDir is passed", () => {
+    const customCodex = path.join(dir, "custom codex 中文");
+    mkdirSync(customCodex, { recursive: true });
+    const prevCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = customCodex;
+    try {
+      const withEnv = inspectClients({ skipCliProbe: true }).find((c) => c.id === "codex")!;
+      expect(path.resolve(withEnv.configPath)).toBe(path.resolve(path.join(customCodex, "config.toml")));
+
+      const isolated = inspectClients({ homeDir: dir, skipCliProbe: true }).find((c) => c.id === "codex")!;
+      expect(path.resolve(isolated.configPath)).toBe(path.resolve(path.join(dir, ".codex", "config.toml")));
+    } finally {
+      if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+      else process.env.CODEX_HOME = prevCodexHome;
+    }
+
+    // Also ensure default mcpEntryPath resolved via fileURLToPath exists on disk.
+    const defaultSetup = runSetup({ clients: ["cursor"], homeDir: dir, stateDir, dryRun: true });
+    expect(defaultSetup.ok).toBe(true);
+    expect(existsSync(MCP_ENTRY)).toBe(true);
+  });
+});

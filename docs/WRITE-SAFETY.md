@@ -1,0 +1,46 @@
+# Write, Delete, Lock, and Rollback Safety Specification
+
+This document defines the exact safety boundary and trust model for `pi-charset` file mutations (`write`, `edit`, `apply_patch`, `normalize_eol`, `auto_fix_eol`, `convert`, and `undo`).
+
+## 1. Cross-Process Cooperative Locking (`src/file-lock.ts`)
+
+All mutating entrypoints serialize per canonical target path through `withCooperativeFileLocks`:
+
+- **Canonical key**: Resolves the deepest existing ancestor via `realpath`, joins remaining non-existent path segments, and normalizes Windows case/separators so aliases (`a/../b`, mixed case on Windows, directory symlinks) map to one lock key.
+- **Per-user lock directory**: Each key maps to `<lockRoot>/<sha256(key)>.lock`, where `<lockRoot>` defaults to a per-user directory under `os.tmpdir()` (overridable via `PI_CHARSET_LOCK_DIR`).
+- **Atomic acquisition**: Acquires exclusively via `mkdir(lockDir)` and writes `owner.json` containing a cryptographic random token, PID, and timestamp.
+- **No blind stale-lock theft**: Waiting callers retry with bounded backoff until timeout (default 10s, overridable via `PI_CHARSET_LOCK_TIMEOUT_MS`) and then fail cleanly with `LOCK_BUSY` (`outcome: "not_applied"`). Existing lock directories are never stolen solely by age.
+- **Token-verified release**: Release removes `lockDir` only when `owner.json` still contains the caller's exact token.
+- **Deadlock-free ordering**: Multi-path operations (`apply_patch`, `undoBatch`) acquire locks in strict sorted canonical order. An `AsyncLocalStorage` lock stack rejects recursive re-entry or out-of-order nested locking with `LOCK_INVARIANT_FAILED`.
+
+### Explicit Trust Boundary
+
+Cross-process locking serializes **cooperative `pi-charset` processes running as the same OS user** (Pi, Codex, Antigravity, Claude Code, Cursor, or CLI). It does **not** lock out non-cooperative external editors (`notepad`, `vim`, IDEs, `git checkout`). For non-cooperative writers:
+
+- Pre-rename byte verification and Gate 2 post-write verification detect concurrent interference.
+- Gate 2 mismatch always preserves on-disk state without rolling back over the external writer and throws `WRITE_VERIFY_FAILED` with `applied: true, verified: false, outcome: "uncertain"`.
+
+## 2. Non-Regular File & Pre-Unlink Safety
+
+- `writeEncodedLocked` and `atomicReplace` inspect `lstat` before reading or replacing and reject all non-regular targets (symlinks, directories, FIFOs, sockets, block/character devices) and multi-hardlink targets before touching disk or recording journal entries.
+- Every unlink path (`apply_patch` Delete, `apply_patch` Move source removal, and `undo` of newly created files) runs `assertSafeRegularFileForDelete`, re-verifying:
+  1. Regular file (`isFile() && !isSymbolicLink()`), single link (`nlink === 1`), writable mode (`(mode & 0o222) !== 0`) and `access(..., W_OK)`.
+  2. Matching `(dev, ino)` file identity when recorded.
+  3. Exact byte equality with the pre-validated snapshot.
+- In `src/journal.ts`, each write records `afterIdentity` (`dev/ino`). When a chained undo replaces a file via temp-file rename, the immediately preceding matching journal entry refreshes its `afterIdentity` to the newly allocated inode, keeping chained session undos functional while still rejecting external unlink-and-recreate replacements even with identical bytes.
+
+## 3. Partial-Batch Uncertainty Reporting
+
+Multi-file operations (`apply_patch`, `auto_fix_eol`, `undoBatch`) cannot be made hardware-atomic across multiple paths on POSIX or NTFS. When a failure or cancellation happens **after one or more files have already mutated**:
+
+- The operation fails with a structured `CharsetFault` / `UndoResult.fault` carrying `applied: true`, `verified: false`, `committed: false`, `outcome: "uncertain"`, `completedCount`, and `batchId` (when applicable).
+- Remaining journal entries stay intact so the user or agent can inspect disk state and selectively undo or retry.
+
+## 4. MCP Protocol & Installer Safety
+
+- **Cancellation**: `startMcpStdioServer` registers each request's `AbortController` at queue entry (never cancelling `initialize`), propagates `signal` into write/edit/patch/maintenance/undo paths, rejects duplicate active IDs (`-32600`) without breaking original cancellation ownership, and bounds admission by batch member count (`<= 64`) and raw bytes (`<= 32 MiB`) with zero responses for overloaded notifications.
+- **Tool annotations**: Mutating MCP tools (`charset_write`, `charset_edit`, `charset_apply_patch`, `charset_fix`) declare `destructiveHint: true`; read-only tools declare `readOnlyHint: true, destructiveHint: false`.
+- **Host setup adapters (`src/setup/adapters.ts`)**:
+  - JSON merge updates only `command` and `args`, preserving unknown fields (`env`, `cwd`, `timeout`, permissions, extra flags) and refusing malformed or remote-URL entries.
+  - Codex TOML updates surgically edit only `command` and `args`, inherit the host's approval policy by default (never injecting blanket `default_tools_approval_mode = "approve"`), respect multiline strings and `CODEX_HOME`, and refuse duplicate/inline/dotted/remote forms.
+  - Rollback verifies exact post-setup fingerprints (JSON entry SHA-256 / Codex file SHA-256) and refuses to overwrite files modified after setup.

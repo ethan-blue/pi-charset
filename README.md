@@ -189,4 +189,4 @@ npm run verify          # Run typecheck + test + check:release
 
 [MIT](./LICENSE) © 2026 ethan-blue
 
-[Editing plan](docs/EDITING-PLAN.md) · [Implementation and benchmarks](docs/PROGRESS.md) · [Model-task evaluation](docs/MODEL-EVAL.md) · [Design review](docs/DESIGN-REVIEW.md)
+[Editing plan](docs/EDITING-PLAN.md) · [Implementation and benchmarks](docs/PROGRESS.md) · [Model-task evaluation](docs/MODEL-EVAL.md) · [Design review](docs/DESIGN-REVIEW.md) · [Write safety](docs/WRITE-SAFETY.md) · [Verified invariants](docs/REVIEW-INVARIANTS.md) · [Windows ABBA benchmarks](docs/REVIEW-PERFORMANCE.md)

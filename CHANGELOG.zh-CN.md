@@ -8,6 +8,21 @@
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-06
+
+### 安全与可靠性加固
+
+- **同用户跨进程协作文件锁（`src/file-lock.ts`、`src/operations.ts`、`src/edit/apply-patch-core.ts`、`src/journal.ts`）**：为所有修改路径（`write`、`edit`、`apply_patch`、`normalize_eol`、`auto_fix_eol`、`convert`、`undo`）新增按规范化路径原子创建锁目录 + `owner.json` token 校验的跨进程协作锁；超时返回 `LOCK_BUSY` 绝不按时间盲目抢锁，释放严格校验 token，并通过 `AsyncLocalStorage` 强制多路径有序加锁（递归或逆序重入触发 `LOCK_INVARIANT_FAILED`），等待期间响应 `AbortSignal`。
+- **非普通文件拦截与删除前 `dev/ino` 二次复核（`src/operations.ts`、`src/edit/apply-patch-core.ts`、`src/journal.ts`）**：写入与替换前拒绝所有非普通文件（符号链接、目录、FIFO、Socket、设备）且不伪造撤销日志；`apply_patch` Delete/Move 删除源文件及新建文件撤销前执行 `assertSafeRegularFileForDelete`（复核普通单链接可写文件、`dev/ino` 身份与精确字节）；修正 Gate 2 `WRITE_VERIFY_FAILED` 元数据为 `applied: true, verified: false, outcome: "uncertain"`；多文件批处理中途失败或取消统一携带 `completedCount` / `batchId` 与 `outcome: "uncertain"`。
+- **MCP 排队取消、批量准入限流、重复 ID 防护与准确注解（`src/mcp/server.ts`、`src/maintenance.ts`、`src/faults.ts`）**：入队即登记 `AbortController`（永不取消 `initialize`），使 `notifications/cancelled` 在落盘前中止排队写请求（`CANCELLED`、`not_applied`）；拒绝重复活跃请求 ID（`-32600`）且不破坏原请求取消权；按成员数（`<= 64`）与原始字节数（`<= 32 MiB`）限制 JSON-RPC batch，超限通知零响应；全部写工具修正为 `destructiveHint: true`；`src/maintenance.ts` 预期拒写全部改为结构化 `CharsetFault`，确保不污染内部故障记录。
+- **宿主安装器加固、不强制覆盖 Codex 审批策略与指纹校验回滚（`src/setup/adapters.ts`、`tools/pi-charset-cli.mjs`）**：JSON 与 Codex TOML 更新仅修改 `command`/`args` 并保留全部未知字段与既有 CLI 参数；不再默认注入 `default_tools_approval_mode = "approve"`（默认继承宿主审批策略，完整保留用户显式配置）；正确跳过三引号多行字符串并支持多行 `args`、区分 `CODEX_HOME` 与隔离 `homeDir`、拒绝畸形/重复/内联/点号键/远程 URL 条目、改用 `fileURLToPath` 解析含空格/中文路径，并为 JSON/TOML 回滚增加指纹/SHA-256 校验，绝不覆盖安装后人工修改的配置文件。
+
+### 修复与性能优化
+
+- **严格统一补丁解析器（`src/edit/patch.ts`）**：按 hunk 声明的剩余 `oldCount`/`newCount` 追踪正文，修复正文行以 `--- ` 或 `+++ ` 开头被误判为新文件头的缺陷；严格拒绝声明行数不符、非法 `0,N` 范围、安全整数溢出及畸形统一格式 hunk 头（不再静默降级为 Codex hunk）。
+- **双向扫描 `SourceLines` 与最近行缓存（`src/edit/hashline.ts`）**：从 `{ cursor, prevCheckpoint, nextCheckpoint/EOF }` 选择最近锚点双向扫描并缓存 `lastSpan`，彻底消除逆向、重复与前瞻访问每次退回 255 行重扫的性能退化。Windows ABBA 实测（`test/perf/review-line-access.mjs`）：5 万行 CRLF 逆向遍历 **快 23.5×**（`48.89ms → 2.08ms`），5 万次最坏重复访问 **快 142.7×**（`91.03ms → 0.64ms`），5,000 个多行 C 函数大纲 **快 1.80×**（`17.73ms → 9.83ms`），正向遍历持平（`1.12ms → 1.11ms`）。
+- **完整评审验证套件与双语文档**：新增 9 个专项测试套件（`test/review-*.test.ts`）、2 个可复现 ABBA 基准脚本（`test/perf/review-line-access.mjs`、`test/perf/review-io.mjs`）及中英文安全/不变量/性能文档（`docs/WRITE-SAFETY.md`、`docs/REVIEW-INVARIANTS.md`、`docs/REVIEW-PERFORMANCE.md` 及 `docs/zh-CN/` 对应文档）。
+
 ## [0.1.10] - 2026-12-06
 
 ### 变更与性能优化

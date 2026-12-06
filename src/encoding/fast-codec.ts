@@ -70,6 +70,8 @@ interface CompiledDbcs {
 const compiledCache = new Map<string, CompiledDbcs | null>();
 // Records buffers already proven by fastExactRoundTrip to contain zero ICU-divergent pairs or 4-byte sequences,
 // so a subsequent decodeToUtf8 on the same buffer can invoke C++ ICU TextDecoder with zero extra scanning.
+// Ownership precondition: callers MUST treat Buffers passed to fastExactRoundTrip / classifyBuffer as immutable
+// (never mutate bytes in place after classification), because cache membership is keyed by Buffer object identity.
 const icuCleanBuffers = new WeakMap<Buffer, Set<string>>();
 
 function findIdx(table: number[], val: number): number {
