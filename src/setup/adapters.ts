@@ -253,21 +253,61 @@ function findCodexSection(lines: readonly string[]): { start: number; end: numbe
   return { start, end };
 }
 
+function parseTomlStringToken(raw: string): string | undefined {
+  const s = raw.trim();
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    // TOML literal string: backslashes are literal characters (used by Codex CLI on Windows paths).
+    return s.slice(1, -1);
+  }
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    try { return JSON.parse(s); } catch { return undefined; }
+  }
+  return undefined;
+}
+
+function parseTomlStringArray(raw: string): string[] | undefined {
+  const s = raw.trim();
+  if (!s.startsWith("[") || !s.endsWith("]")) return undefined;
+  const inner = s.slice(1, -1).trim();
+  if (!inner) return [];
+  const items: string[] = [];
+  let i = 0;
+  while (i < inner.length) {
+    while (i < inner.length && /[\s,]/.test(inner[i])) i++;
+    if (i >= inner.length) break;
+    const q = inner[i];
+    if (q === "'") {
+      const end = inner.indexOf("'", i + 1);
+      if (end === -1) return undefined;
+      items.push(inner.slice(i + 1, end));
+      i = end + 1;
+    } else if (q === '"') {
+      let j = i + 1;
+      while (j < inner.length) {
+        if (inner[j] === "\\") { j += 2; continue; }
+        if (inner[j] === '"') break;
+        j++;
+      }
+      if (j >= inner.length) return undefined;
+      const parsed = parseTomlStringToken(inner.slice(i, j + 1));
+      if (parsed === undefined) return undefined;
+      items.push(parsed);
+      i = j + 1;
+    } else {
+      return undefined;
+    }
+  }
+  return items;
+}
+
 function parseCodexSectionEntry(sectionLines: readonly string[]): JsonMcpRecord | undefined {
   let command: string | undefined;
   let args: string[] | undefined;
   for (const line of sectionLines) {
-    const cm = /^\s*command\s*=\s*("(?:[^"\\]|\\.)*")/.exec(line);
-    if (cm) {
-      try { command = JSON.parse(cm[1]); } catch { /* ignore */ }
-    }
+    const cm = /^\s*command\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/.exec(line);
+    if (cm) command = parseTomlStringToken(cm[1]);
     const am = /^\s*args\s*=\s*(\[.*\])\s*(?:#.*)?$/.exec(line);
-    if (am) {
-      try {
-        const parsed = JSON.parse(am[1]);
-        if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) args = parsed;
-      } catch { /* ignore */ }
-    }
+    if (am) args = parseTomlStringArray(am[1]);
   }
   return command || args ? { command, args } : undefined;
 }

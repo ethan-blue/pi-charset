@@ -124,6 +124,19 @@ describe("Host adapter setup, idempotency, non-destructive merge, rollback, unin
     expect(inspAfter.status).toBe("registered");
   });
 
+  it("parses Codex CLI Windows single-quoted TOML literal paths cleanly", () => {
+    mkdirSync(path.join(fakeHome, ".codex"), { recursive: true });
+    writeFileSync(
+      path.join(fakeHome, ".codex", "config.toml"),
+      `[mcp_servers.pi-charset]\ncommand = '${process.execPath}'\nargs = ['${MCP_ENTRY}', "--client", "codex"]\n`,
+      "utf8",
+    );
+    const codex = inspectClients({ homeDir: fakeHome, skipCliProbe: true }).find((c) => c.id === "codex")!;
+    expect(codex.status).toBe("registered");
+    expect(codex.entrypoint?.command).toBe(process.execPath);
+    expect(codex.entrypoint?.args[0]).toBe(MCP_ENTRY);
+  });
+
   it("exposes `pi-charset doctor --json` with stable machine-readable status and honest protection summary", () => {
     const env = { ...process.env, PI_CHARSET_HOME: fakeHome, PI_CHARSET_DIAGNOSTICS_DIR: path.join(fakeHome, "diag") };
     const doc = spawnSync(process.execPath, [CLI_BIN, "doctor", fakeHome, "--json"], {
