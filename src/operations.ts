@@ -7,10 +7,16 @@ import { constants, realpathSync, type Stats } from "node:fs";
 import * as path from "node:path";
 import { randomBytes, createHash } from "node:crypto";
 import { isUtf8 } from "node:buffer";
-import type {
-  ReadOperations,
-  WriteOperations,
-} from "@earendil-works/pi-coding-agent";
+export interface ReadOperations {
+  readFile: (absolutePath: string) => Promise<Buffer>;
+  access: (absolutePath: string) => Promise<void>;
+  detectImageMimeType?: (absolutePath: string) => Promise<string | null | undefined>;
+}
+
+export interface WriteOperations {
+  writeFile: (absolutePath: string, content: string) => Promise<void>;
+  mkdir: (dir: string) => Promise<void>;
+}
 import { clearConfigCache, configGeneration, CONFIG_FILENAME, invalidateSiblingInference, resolveLocale, type LocaleMode, type ResolvedConfig } from "./config";
 import { effectiveRuleFor, resolveReadPlan, resolveWritePlan, type WritePlan } from "./resolve";
 import { normalizePathKey } from "./path-key";
