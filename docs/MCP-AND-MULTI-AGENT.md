@@ -12,22 +12,29 @@ When a team maintains a permanent legacy-encoded codebase (such as GBK embedded 
 
 ---
 
-## 1. Quick MCP Setup
+## 1. Quick MCP Setup (Zero `.pi-charset.json` Required)
 
-Print ready-to-paste snippets for your client:
+**No `.pi-charset.json` file is required in your repository.** `pi-charset-mcp` runs in zero-config adaptive mode out of the box (byte classification + 3-level sibling inference + `.editorconfig`/`.gitattributes`/`pom.xml`/`CMakeLists.txt` auto-inheritance + multi-CJK `grep`).
+
+If you want to pin defaults for a strict GBK repo **without adding a `.pi-charset.json` file**, pass CLI flags (`--encoding GBK --eol CRLF --prefer-legacy --hashlines --auto-commit`) or `PI_CHARSET_*` environment variables directly to `pi-charset-mcp`.
+
+Print ready-to-paste snippets or one-command installs:
 
 ```bash
 npx pi-charset mcp-config --client codex
+npx pi-charset mcp-config --client codex --encoding GBK --eol CRLF --prefer-legacy
 npx pi-charset mcp-config --client antigravity
 npx pi-charset mcp-config --client claude
 ```
 
-### Codex (`~/.codex/config.toml`)
+### Codex (one-command CLI or `~/.codex/config.toml`)
 
-```toml
-[mcp_servers.pi-charset]
-command = "npx"
-args = ["-y", "-p", "pi-charset", "pi-charset-mcp"]
+```bash
+# Zero-config (no .pi-charset.json needed)
+codex mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp
+
+# Or pin GBK + CRLF + short-header protection via CLI flags (still zero JSON files in repo)
+codex mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp --encoding GBK --eol CRLF --prefer-legacy
 ```
 
 ### Antigravity / Cursor / Windsurf (`mcp_config.json`)

@@ -12,23 +12,32 @@
 
 ---
 
-## 1. 一键获取各客户端 MCP 配置
+## 1. 一键接入（无需任何 `.pi-charset.json` 文件）
+
+**仓库里完全不需要放 `.pi-charset.json` 文件。** `pi-charset-mcp` 默认零配置自适应开箱即用（字节判定 + 向上 3 层兄弟文件推断 + 自动继承 `.editorconfig`/`.gitattributes`/`pom.xml`/`CMakeLists.txt` + 多家族 CJK 搜索）。
+
+如果你希望为纯 GBK 老工程锁定默认编码/行尾且**不想在仓库里新建 JSON 文件**，直接通过启动参数（`--encoding GBK --eol CRLF --prefer-legacy --hashlines --auto-commit`）或 `PI_CHARSET_*` 环境变量传入即可。
+
+一键打印安装命令或配置片段：
 
 ```bash
 npx pi-charset mcp-config --client codex
+npx pi-charset mcp-config --client codex --encoding GBK --eol CRLF --prefer-legacy
 npx pi-charset mcp-config --client antigravity
 npx pi-charset mcp-config --client claude
 ```
 
-### Codex（`~/.codex/config.toml`）
+### Codex（一条命令装好，无需手改配置，也无需 `.pi-charset.json`）
 
-```toml
-[mcp_servers.pi-charset]
-command = "npx"
-args = ["-y", "-p", "pi-charset", "pi-charset-mcp"]
+```bash
+# 零配置自适应模式
+codex mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp
+
+# 或直接用参数锁定 GBK + CRLF + 极短头文件保护（仓库里依然零 JSON 文件）
+codex mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp --encoding GBK --eol CRLF --prefer-legacy
 ```
 
-### Antigravity / Cursor / Windsurf（`mcp_config.json`）
+### Antigravity / Cursor / Windsurf
 
 ```json
 {

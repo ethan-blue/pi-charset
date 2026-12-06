@@ -116,6 +116,9 @@ function runCheck(args) {
   let diffRef = null;
   let strictEol = false;
   let jsonOut = false;
+  let cliEncoding = null;
+  let cliEol = null;
+  let cliPreferLegacy = false;
   const targets = [];
 
   for (let i = 0; i < args.length; i++) {
@@ -124,8 +127,13 @@ function runCheck(args) {
     else if (a === "--diff" && i + 1 < args.length) diffRef = args[++i];
     else if (a === "--strict-eol") strictEol = true;
     else if (a === "--json") jsonOut = true;
+    else if (a === "--encoding" && i + 1 < args.length) cliEncoding = normEnc(args[++i]);
+    else if (a === "--eol" && i + 1 < args.length) {
+      const v = args[++i].toUpperCase();
+      if (v === "CRLF" || v === "LF") cliEol = v;
+    } else if (a === "--prefer-legacy") cliPreferLegacy = true;
     else if (a === "--help" || a === "-h") {
-      console.log("Usage: pi-charset check [--staged | --diff <ref> | <paths...>] [--strict-eol] [--json]");
+      console.log("Usage: pi-charset check [--staged | --diff <ref> | <paths...>] [--encoding <enc>] [--eol CRLF|LF] [--prefer-legacy] [--strict-eol] [--json]");
       process.exit(0);
     } else if (!a.startsWith("-")) targets.push(path.resolve(cwd, a));
     else { console.error(`Unknown option: ${a}`); process.exit(2); }
@@ -153,7 +161,16 @@ function runCheck(args) {
       violations.push({ file: path.relative(baseDir, found.configPath).replace(/\\/g, "/"), code: "INVALID_CONFIG", detail: found.parseError });
       continue;
     }
-    const rule = ruleForFile(abs, found);
+    const baseRule = ruleForFile(abs, found);
+    const rule = found
+      ? baseRule
+      : {
+          ...baseRule,
+          ...(cliEncoding ? { sourceEncoding: cliEncoding, writeEncoding: cliEncoding } : {}),
+          ...(cliEol ? { newFileLineEnding: cliEol } : {}),
+          ...(cliPreferLegacy ? { preferSourceOverUtf8: true } : {}),
+        };
+    const enforcePolicy = Boolean(found || cliEncoding);
     let buf;
     try { buf = fs.readFileSync(abs); } catch { continue; }
     const orderedCandidates = [rule.sourceEncoding, ...rule.autoCandidates].filter((e, idx, arr) => e && arr.indexOf(e) === idx);
@@ -180,7 +197,7 @@ function runCheck(args) {
     if (strictEol && rule.newFileLineEnding && eol !== "NONE" && eol !== "MIXED" && eol !== rule.newFileLineEnding) {
       violations.push({ file: rel, code: "EOL_MISMATCH", detail: `Expected ${rule.newFileLineEnding}, found ${eol}` });
     }
-    if (found && v.kind !== "ascii" && v.kind !== "empty" && !rule.force) {
+    if (enforcePolicy && v.kind !== "ascii" && v.kind !== "empty" && !rule.force) {
       const utf8Protected = rule.protectUtf8 && (v.kind === "utf8" || v.kind === "utf8-bom") && rule.writeEncoding.toUpperCase() === rule.sourceEncoding.toUpperCase();
       if (!utf8Protected && !encodingCompatible(v.enc, rule.writeEncoding)) {
         violations.push({ file: rel, code: "ENCODING_MISMATCH", detail: `Found ${v.enc}, expected ${rule.writeEncoding}` });
@@ -205,8 +222,18 @@ function runInstallHook(args) {
   const cwd = process.cwd();
   const strictEol = args.includes("--strict-eol");
   const force = args.includes("--force");
+  const preferLegacy = args.includes("--prefer-legacy");
+  let encoding = "";
+  let eol = "";
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--encoding" && i + 1 < args.length) encoding = args[++i].replace(/[^A-Za-z0-9._-]/g, "");
+    else if (args[i] === "--eol" && i + 1 < args.length) {
+      const v = args[++i].toUpperCase();
+      if (v === "CRLF" || v === "LF") eol = v;
+    }
+  }
   if (args.includes("--help") || args.includes("-h")) {
-    console.log("Usage: pi-charset install-hook [--strict-eol] [--force]");
+    console.log("Usage: pi-charset install-hook [--encoding <enc>] [--eol CRLF|LF] [--prefer-legacy] [--strict-eol] [--force]");
     process.exit(0);
   }
   let gitCommonDir;
@@ -231,7 +258,13 @@ function runInstallHook(args) {
     }
   }
   const cliPosix = path.join(HERE, "pi-charset-cli.mjs").replace(/\\/g, "/");
-  const extraFlags = strictEol ? " --strict-eol" : "";
+  const extraParts = [
+    encoding ? `--encoding ${encoding}` : "",
+    eol ? `--eol ${eol}` : "",
+    preferLegacy ? "--prefer-legacy" : "",
+    strictEol ? "--strict-eol" : "",
+  ].filter(Boolean);
+  const extraFlags = extraParts.length ? " " + extraParts.join(" ") : "";
   const script = [
     "#!/bin/sh",
     MARKER,
@@ -245,36 +278,45 @@ function runInstallHook(args) {
   ].join("\n");
   fs.writeFileSync(hookPath, script, { encoding: "utf8", mode: 0o755 });
   try { fs.chmodSync(hookPath, 0o755); } catch { /* Windows NTFS ignores POSIX mode bits */ }
-  console.log(`[pi-charset install-hook] Installed pre-commit encoding gate at ${hookPath}${strictEol ? " (--strict-eol)" : ""}.`);
+  console.log(`[pi-charset install-hook] Installed pre-commit encoding gate at ${hookPath}${extraFlags ? ` (${extraFlags.trim()})` : ""}.`);
   process.exit(0);
 }
 
 function runMcpConfig(args) {
   let client = "generic";
+  const mcpArgs = ["-y", "-p", "pi-charset", "pi-charset-mcp"];
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--client" && i + 1 < args.length) client = args[++i].toLowerCase();
-    else if (!args[i].startsWith("-")) client = args[i].toLowerCase();
+    const a = args[i];
+    if (a === "--client" && i + 1 < args.length) client = args[++i].toLowerCase();
+    else if (a === "--encoding" && i + 1 < args.length) mcpArgs.push("--encoding", args[++i]);
+    else if (a === "--eol" && i + 1 < args.length) mcpArgs.push("--eol", args[++i]);
+    else if (a === "--prefer-legacy" || a === "--hashlines" || a === "--auto-commit") mcpArgs.push(a);
+    else if (!a.startsWith("-")) client = a.toLowerCase();
   }
   const mcpBinPosix = path.join(HERE, "pi-charset-mcp.mjs").replace(/\\/g, "/");
+  const cliArgsStr = mcpArgs.join(" ");
   const blocks = [];
   if (client === "codex" || client === "generic") {
     blocks.push([
-      "# Codex (~/.codex/config.toml):",
+      "# Codex — one-command CLI install (no .pi-charset.json needed):",
+      `codex mcp add pi-charset -- npx ${cliArgsStr}`,
+      "",
+      "# Or ~/.codex/config.toml:",
       "[mcp_servers.pi-charset]",
       'command = "npx"',
-      'args = ["-y", "-p", "pi-charset", "pi-charset-mcp"]',
-      `# Or local checkout: command = "node", args = ["${mcpBinPosix}"]`,
+      `args = ${JSON.stringify(mcpArgs)}`,
+      `# Local checkout alternative: command = "node", args = ${JSON.stringify([mcpBinPosix, ...mcpArgs.slice(4)])}`,
     ].join("\n"));
   }
   if (client === "antigravity" || client === "generic") {
     blocks.push([
-      "// Antigravity / Cursor / Windsurf (mcp_config.json):",
+      "// Antigravity / Cursor / Windsurf (no .pi-charset.json needed in repo):",
       JSON.stringify(
         {
           mcpServers: {
             "pi-charset": {
               command: "npx",
-              args: ["-y", "-p", "pi-charset", "pi-charset-mcp"],
+              args: mcpArgs,
             },
           },
         },
@@ -285,8 +327,8 @@ function runMcpConfig(args) {
   }
   if (client === "claude" || client === "generic") {
     blocks.push([
-      "# Claude Code CLI:",
-      "claude mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp",
+      "# Claude Code CLI (no .pi-charset.json needed):",
+      `claude mcp add pi-charset -- npx ${cliArgsStr}`,
     ].join("\n"));
   }
   if (blocks.length === 0) {

@@ -2,7 +2,7 @@
 // Runs directly on pi-charset's Pi-independent core (deterministic classifier, Gate 1/2/3, SHA-1 baselines, atomic Windows retry,
 // 4 edit modes, multi-file apply_patch, multi-encoding grep, outline/ranges views, controlled repair, and session undo).
 import * as path from "node:path";
-import { findNearestConfig } from "../config";
+import { findNearestConfig, getRuntimeDefaults } from "../config";
 import { containsNul } from "../encoding/classify";
 import { detectSupportedImageMimeType } from "../encoding/mime";
 import { compactRangeDiff, executeApplyPatch } from "../edit/apply-patch-core";
@@ -37,6 +37,37 @@ import { PLUGIN_VERSION } from "../version";
 const SUPPORTED_PROTOCOLS = new Set(["2025-03-26", "2024-11-05"]);
 const DEFAULT_READ_LIMIT = 2000;
 const MAX_READ_BYTES = 50 * 1024;
+const MCP_INSTRUCTIONS =
+  "pi-charset-mcp works out-of-the-box with zero configuration (no .pi-charset.json needed). " +
+  "Use charset_read, charset_edit, charset_apply_patch, charset_write, charset_grep, charset_check, and charset_fix " +
+  "for all text file operations to preserve exact encodings (GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8), BOM, and CRLF/LF line endings.";
+
+function coercePathArg(args: Record<string, unknown>): string | undefined {
+  const raw = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : undefined;
+  return raw && raw.trim() ? raw : undefined;
+}
+
+function coerceNumberArg(val: unknown): number | undefined {
+  if (typeof val === "number" && Number.isFinite(val)) return val;
+  if (typeof val === "string" && val.trim() !== "") {
+    const n = Number(val);
+    if (Number.isFinite(n)) return n;
+  }
+  return undefined;
+}
+
+function coerceArrayArg<T>(val: unknown, wrapSingleObject = false): T[] | undefined {
+  if (Array.isArray(val)) return val as T[];
+  if (typeof val === "string") {
+    try {
+      const parsed = JSON.parse(val);
+      if (Array.isArray(parsed)) return parsed as T[];
+      if (wrapSingleObject && parsed && typeof parsed === "object") return [parsed as T];
+    } catch { /* let downstream validation report clear error */ }
+  }
+  if (wrapSingleObject && val && typeof val === "object") return [val as T];
+  return undefined;
+}
 
 export interface JsonRpcRequest {
   jsonrpc?: string;
@@ -240,10 +271,11 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
     const baseCwd = resolveCwd(args);
 
     if (name === "charset_read") {
-      if (typeof args.path !== "string" || !args.path.trim()) {
+      const pathArg = coercePathArg(args);
+      if (!pathArg) {
         return { text: "[INVALID_INPUT; not_applied] path is required.", isError: true };
       }
-      const absPath = await resolveReadPathCompat(args.path, baseCwd);
+      const absPath = await resolveReadPathCompat(pathArg, baseCwd);
       const epoch = scope.epoch;
       let observed: { key: string; version: string } | undefined;
       let meta: ReadFileMeta | undefined;
@@ -265,23 +297,26 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
       const cfgHashlines =
         typeof args.hashlines === "boolean"
           ? args.hashlines
-          : (await findNearestConfig(path.dirname(absPath)))?.config.hashlines === true;
+          : ((await findNearestConfig(path.dirname(absPath)))?.config.hashlines ?? getRuntimeDefaults()?.hashlines) === true;
       const decoded = buf.toString("utf8");
       const badge = formatBadge(meta);
+      const offsetArg = coerceNumberArg(args.offset);
+      const limitArg = coerceNumberArg(args.limit);
+      const rangesArg = coerceArrayArg<LineRange>(args.ranges, false);
       let body: string;
       if (args.outline === true) {
         body = buildFileOutline(decoded, absPath, {
-          offset: typeof args.offset === "number" ? args.offset : undefined,
-          limit: typeof args.limit === "number" ? args.limit : undefined,
+          offset: offsetArg,
+          limit: limitArg,
           encodingLabel: badge,
         }).text;
-      } else if (Array.isArray(args.ranges)) {
-        body = formatLineRanges(decoded, args.ranges as LineRange[], cfgHashlines).text;
+      } else if (rangesArg !== undefined) {
+        body = formatLineRanges(decoded, rangesArg, cfgHashlines).text;
       } else {
         body = sliceWindow(
           decoded,
-          typeof args.offset === "number" ? args.offset : 1,
-          typeof args.limit === "number" ? args.limit : DEFAULT_READ_LIMIT,
+          offsetArg ?? 1,
+          limitArg ?? DEFAULT_READ_LIMIT,
           cfgHashlines,
         );
       }
@@ -294,24 +329,28 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
     }
 
     if (name === "charset_write") {
-      if (typeof args.path !== "string" || typeof args.content !== "string") {
+      const pathArg = coercePathArg(args);
+      if (!pathArg || typeof args.content !== "string") {
         return { text: "[INVALID_INPUT; not_applied] path and content are required.", isError: true };
       }
-      const absPath = resolveEditPath(args.path, baseCwd);
+      const absPath = resolveEditPath(pathArg, baseCwd);
       const writeOps = makeWriteOperations(undefined, scope);
       await writeOps.mkdir(path.dirname(absPath));
       await writeOps.writeFile(absPath, args.content);
       const suffix = notesToSuffix(drainEncodingNotes(absPath));
-      return { text: `Successfully wrote ${args.path} (${Buffer.byteLength(args.content, "utf8")} UTF-8 chars)${suffix}` };
+      return { text: `Successfully wrote ${pathArg} (${Buffer.byteLength(args.content, "utf8")} UTF-8 bytes)${suffix}` };
     }
 
     if (name === "charset_edit") {
-      if (typeof args.path !== "string" || !args.path.trim()) {
+      const pathArg = coercePathArg(args);
+      if (!pathArg) {
         return { text: "[INVALID_INPUT; not_applied] path is required.", isError: true };
       }
+      const editsArg = args.edits !== undefined ? coerceArrayArg<EditReplacement>(args.edits, true) : undefined;
+      const hashlinesArg = args.hashlines !== undefined ? coerceArrayArg<HashlineOp>(args.hashlines, true) : undefined;
       const modes = [
-        Array.isArray(args.edits) ? "edits" : null,
-        Array.isArray(args.hashlines) ? "hashlines" : null,
+        editsArg ? "edits" : null,
+        hashlinesArg ? "hashlines" : null,
         typeof args.patch === "string" ? "patch" : null,
         typeof args.wholeFile === "string" ? "wholeFile" : null,
       ].filter(Boolean);
@@ -321,11 +360,11 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
           isError: true,
         };
       }
-      const absPath = resolveEditPath(args.path, baseCwd);
+      const absPath = resolveEditPath(pathArg, baseCwd);
       const mode = modes[0]!;
       const planner = (before: string): PlannedText => {
-        if (mode === "edits") return planEdits(before, args.edits as EditReplacement[]);
-        if (mode === "hashlines") return planHashlineEdits(before, args.hashlines as HashlineOp[]);
+        if (mode === "edits") return planEdits(before, editsArg!);
+        if (mode === "hashlines") return planHashlineEdits(before, hashlinesArg!);
         if (mode === "patch") return planPatchEdits(before, args.patch as string);
         return planWholeFile(before, args.wholeFile as string);
       };
@@ -334,7 +373,7 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
         const prepared = await prepareEditWithPlan(absPath, planner, scope);
         await commitPlanLocked(prepared, scope, epoch);
         const suffix = notesToSuffix(drainEncodingNotes(absPath));
-        if (!prepared.plan.changed) return { text: `No changes made to ${args.path}.${suffix}` };
+        if (!prepared.plan.changed) return { text: `No changes made to ${pathArg}.${suffix}` };
         const diff = compactRangeDiff(prepared.plan);
         let anchorBlock = "";
         if (mode === "hashlines") {
@@ -346,7 +385,7 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
           }
         }
         return {
-          text: `Successfully edited ${args.path} (${prepared.snapshot.encoding}).${diff ? `\n${diff}` : ""}${anchorBlock}${suffix}`,
+          text: `Successfully edited ${pathArg} (${prepared.snapshot.encoding}).${diff ? `\n${diff}` : ""}${anchorBlock}${suffix}`,
         };
       });
     }
@@ -365,13 +404,13 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
       }
       const res = await searchFiles(baseCwd, {
         pattern: args.pattern,
-        path: typeof args.path === "string" ? args.path : undefined,
+        path: coercePathArg(args),
         glob: typeof args.glob === "string" ? args.glob : undefined,
         ignoreCase: args.ignoreCase === true,
         literal: args.literal === true,
-        context: typeof args.context === "number" ? args.context : undefined,
-        limit: typeof args.limit === "number" ? args.limit : undefined,
-        hashlines: typeof args.hashlines === "boolean" ? args.hashlines : undefined,
+        context: coerceNumberArg(args.context),
+        limit: coerceNumberArg(args.limit),
+        hashlines: typeof args.hashlines === "boolean" ? args.hashlines : getRuntimeDefaults()?.hashlines,
         filesOnly: args.filesOnly === true,
       });
       if (!res) {
@@ -381,8 +420,9 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
     }
 
     if (name === "charset_check") {
-      if (typeof args.path === "string" && args.path.trim()) {
-        const res = await explainFileEncoding(resolveEditPath(args.path, baseCwd), baseCwd);
+      const pathArg = coercePathArg(args);
+      if (pathArg) {
+        const res = await explainFileEncoding(resolveEditPath(pathArg, baseCwd), baseCwd);
         return { text: res.text, ...(res.ok ? {} : { isError: true }) };
       }
       const res = await runQuickCharsetCheck(baseCwd);
@@ -392,26 +432,27 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
     if (name === "charset_fix") {
       const action = typeof args.action === "string" ? args.action : "";
       const dryRun = args.dryRun === true;
+      const pathArg = coercePathArg(args);
       if (action === "normalize_eol") {
         const to = typeof args.to === "string" ? args.to.toUpperCase() : "";
-        if (typeof args.path !== "string" || (to !== "CRLF" && to !== "LF")) {
+        if (!pathArg || (to !== "CRLF" && to !== "LF")) {
           return { text: "[INVALID_INPUT; not_applied] normalize_eol requires path and to='CRLF'|'LF'.", isError: true };
         }
-        const res = await normalizeFileLineEndings(resolveEditPath(args.path, baseCwd), to, scope, dryRun);
+        const res = await normalizeFileLineEndings(resolveEditPath(pathArg, baseCwd), to, scope, dryRun);
         return { text: res.text, ...(res.ok ? {} : { isError: true }) };
       }
       if (action === "convert") {
-        if (typeof args.path !== "string" || typeof args.to !== "string" || !args.to.trim()) {
+        if (!pathArg || typeof args.to !== "string" || !args.to.trim()) {
           return { text: "[INVALID_INPUT; not_applied] convert requires path and to='<encoding>'.", isError: true };
         }
-        const res = await convertFileEncoding(resolveEditPath(args.path, baseCwd), args.to, scope, {
+        const res = await convertFileEncoding(resolveEditPath(pathArg, baseCwd), args.to, scope, {
           bom: typeof args.bom === "boolean" ? args.bom : undefined,
           dryRun,
         });
         return { text: res.text, ...(res.ok ? {} : { isError: true }) };
       }
       if (action === "auto_fix_eol") {
-        const targetAbs = typeof args.path === "string" && args.path.trim() ? resolveEditPath(args.path, baseCwd) : null;
+        const targetAbs = pathArg ? resolveEditPath(pathArg, baseCwd) : null;
         const res = await autoFixMixedLineEndings(baseCwd, targetAbs, scope, dryRun);
         return { text: res.text, ...(res.ok ? {} : { isError: true }) };
       }
@@ -435,7 +476,7 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
     const id = req.id;
     const isNotification = id === undefined;
 
-    if (req.method === "notifications/initialized" || req.method === "notifications/cancelled") {
+    if (req.method.startsWith("notifications/")) {
       return null;
     }
     if (req.method === "initialize") {
@@ -448,11 +489,21 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
           protocolVersion,
           capabilities: { tools: {} },
           serverInfo: { name: "pi-charset-mcp", version: PLUGIN_VERSION },
+          instructions: MCP_INSTRUCTIONS,
         },
       };
     }
-    if (req.method === "ping") {
+    if (req.method === "ping" || req.method === "logging/setLevel") {
       return isNotification ? null : { jsonrpc: "2.0", id: id ?? null, result: {} };
+    }
+    if (req.method === "resources/list") {
+      return isNotification ? null : { jsonrpc: "2.0", id: id ?? null, result: { resources: [] } };
+    }
+    if (req.method === "resources/templates/list") {
+      return isNotification ? null : { jsonrpc: "2.0", id: id ?? null, result: { resourceTemplates: [] } };
+    }
+    if (req.method === "prompts/list") {
+      return isNotification ? null : { jsonrpc: "2.0", id: id ?? null, result: { prompts: [] } };
     }
     if (req.method === "tools/list") {
       return isNotification ? null : { jsonrpc: "2.0", id: id ?? null, result: { tools: MCP_TOOLS } };
@@ -506,8 +557,17 @@ export function startMcpStdioServer(defaultCwd = process.cwd()): void {
   let useContentLength = false;
   let chain = Promise.resolve();
 
-  const send = (res: JsonRpcResponse) => {
-    const json = JSON.stringify(res);
+  let stdoutClosed = false;
+  process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+    if (err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED") {
+      stdoutClosed = true;
+      process.exit(0);
+    }
+  });
+
+  const send = (payload: JsonRpcResponse | JsonRpcResponse[]) => {
+    if (stdoutClosed) return;
+    const json = JSON.stringify(payload);
     if (useContentLength) {
       const len = Buffer.byteLength(json, "utf8");
       process.stdout.write(`Content-Length: ${len}\r\n\r\n${json}`);
@@ -518,11 +578,22 @@ export function startMcpStdioServer(defaultCwd = process.cwd()): void {
 
   const dispatchRaw = (raw: string) => {
     chain = chain.then(async () => {
-      let parsed: JsonRpcRequest;
+      let parsed: JsonRpcRequest | JsonRpcRequest[];
       try {
-        parsed = JSON.parse(raw) as JsonRpcRequest;
+        parsed = JSON.parse(raw) as JsonRpcRequest | JsonRpcRequest[];
       } catch (e) {
         send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: `Parse error: ${(e as Error).message}` } });
+        return;
+      }
+      if (Array.isArray(parsed)) {
+        const responses: JsonRpcResponse[] = [];
+        for (const item of parsed) {
+          if (item && typeof item === "object") {
+            const res = await handleRequest(item);
+            if (res) responses.push(res);
+          }
+        }
+        if (responses.length > 0) send(responses);
         return;
       }
       const res = await handleRequest(parsed);

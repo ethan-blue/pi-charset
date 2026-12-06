@@ -10,7 +10,8 @@
 
 ### 新增
 
-- 新增同源零依赖 Stdio MCP 服务（`src/mcp/server.ts`、`tools/pi-charset-mcp.mjs`、`bin.pi-charset-mcp`），对外暴露 `charset_read`、`charset_write`、`charset_edit`、`charset_apply_patch`、`charset_grep`、`charset_check` 与 `charset_fix`，让 Codex、Antigravity、Claude Code 与 Cursor 无需安装 Pi 即可直连同一套确定性内核（`src/grep-core.ts`、`src/edit/paths.ts`、`src/edit/apply-patch-core.ts`）。
+- 新增同源零依赖 Stdio MCP 服务（`src/mcp/server.ts`、`tools/pi-charset-mcp.mjs`、`bin.pi-charset-mcp`），对外暴露 `charset_read`、`charset_write`、`charset_edit`、`charset_apply_patch`、`charset_grep`、`charset_check` 与 `charset_fix`，让 Codex、Antigravity、Claude Code 与 Cursor **无需安装 Pi 也无需仓库内放 `.pi-charset.json`** 即可直连同一套确定性内核（支持纯零配置自适应及可选命令行参数 `--encoding`/`--eol`/`--prefer-legacy`/`--hashlines`/`--auto-commit` 与 `PI_CHARSET_*` 环境变量，并补齐 MCP `initialize.instructions`、`resources/list`/`prompts/list` 探测、JSON-RPC 批处理、`EPIPE` 优雅退出与 `file_path`/JSON 字符串参数容错）。
+- 修复 `tools/charset-core.mjs` 在显式指定多字节 `sourceEncoding` 且无损回环时仍走跨家族启发式导致极短 GBK 注释被 `pi-charset check` 误判为 `EUC-KR` 的问题（与 `src/encoding/classify.ts` 保持完全一致）。
 - 新增可选配置项 `preferSourceOverUtf8`（支持根配置、目录 override、JSON Schema 与 CLI 门禁），防止仅含寥寥几个汉字的无 BOM 极短 GBK 头文件因字节偶发符合 UTF-8 语法而被误判锁定为 UTF-8。
 - 在 `tools/pi-charset-cli.mjs` 新增 `pi-charset install-hook [--strict-eol] [--force]`（兼容 `git worktree` 的 `pre-commit` 编码质检钩子一键安装）与 `pi-charset mcp-config [--client codex|antigravity|claude|generic]`，并新增中英文多工具协同文档（`docs/MCP-AND-MULTI-AGENT.md` / `docs/zh-CN/MCP-AND-MULTI-AGENT.md`）。
 

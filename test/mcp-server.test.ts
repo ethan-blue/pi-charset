@@ -27,8 +27,8 @@ class StdioMcpClient {
   private buf = "";
   public stderr = "";
 
-  constructor(cwd: string) {
-    this.proc = spawn(process.execPath, [MCP_BIN, "--cwd", cwd], {
+  constructor(cwd: string, extraArgs: string[] = []) {
+    this.proc = spawn(process.execPath, [MCP_BIN, "--cwd", cwd, ...extraArgs], {
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
@@ -249,6 +249,94 @@ describe("Same-core stdio MCP server (pi-charset-mcp)", () => {
       });
       expect(undoRes.result.isError).toBeUndefined();
       expect(iconv.decode(readFileSync(mixedPath), "GBK")).toBe("// 混合换行\r\nint a = 1;\nint b = 2;\r\n");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("runs 100% zero-config with NO .pi-charset.json, coerces LLM args, inherits sibling GBK/CRLF, and answers MCP probes", async () => {
+    const drvPath = path.join(dir, "driver.c");
+    writeFileSync(drvPath, iconv.encode("// 驱动初始化\r\nint drv_init(void) { return 0; }\r\n", "GBK"));
+
+    const client = new StdioMcpClient(dir);
+    try {
+      const initRes = await client.request("initialize", { protocolVersion: "2025-03-26", capabilities: {} });
+      expect(initRes.result.instructions).toContain("no .pi-charset.json needed");
+      expect((await client.request("ping")).result).toEqual({});
+      expect((await client.request("resources/list")).result).toEqual({ resources: [] });
+      expect((await client.request("prompts/list")).result).toEqual({ prompts: [] });
+
+      // file_path alias + JSON-stringified ranges work with ZERO .pi-charset.json
+      const readRes = await client.request("tools/call", {
+        name: "charset_read",
+        arguments: { file_path: "driver.c", ranges: "[[1,2]]" },
+      });
+      expect(readRes.result.isError).toBeUndefined();
+      expect(readRes.result.content[0].text).toContain("驱动初始化");
+
+      // Single-object edits coercion works on GBK/CRLF without .pi-charset.json
+      const editRes = await client.request("tools/call", {
+        name: "charset_edit",
+        arguments: { file_path: "driver.c", edits: { oldText: "return 0;", newText: "return 1; // 完成" } },
+      });
+      expect(editRes.result.isError).toBeUndefined();
+      expect(iconv.decode(readFileSync(drvPath), "GBK")).toContain("return 1; // 完成 }\r\n");
+
+      // New file automatically inherits GBK + CRLF from sibling driver.c with NO .pi-charset.json
+      const writeRes = await client.request("tools/call", {
+        name: "charset_write",
+        arguments: { file_path: "helper.c", content: "// 辅助函数\nint helper(void) { return 2; }\n" },
+      });
+      expect(writeRes.result.isError).toBeUndefined();
+      const helperRaw = readFileSync(path.join(dir, "helper.c"));
+      expect(iconv.decode(helperRaw, "GBK")).toBe("// 辅助函数\r\nint helper(void) { return 2; }\r\n");
+
+      // Zero-config grep finds Chinese in GBK files
+      const grepRes = await client.request("tools/call", {
+        name: "charset_grep",
+        arguments: { pattern: "辅助函数", literal: true },
+      });
+      expect(grepRes.result.content[0].text).toContain("helper.c:1:");
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("supports CLI flags (--encoding GBK --eol CRLF --prefer-legacy --hashlines) with ZERO .pi-charset.json files", async () => {
+    const collidingPath = path.join(dir, "short.h");
+    writeFileSync(collidingPath, iconv.encode("/* 涓浗 */\r\n", "GBK"));
+
+    const client = new StdioMcpClient(dir, ["--encoding", "GBK", "--eol", "CRLF", "--prefer-legacy", "--hashlines"]);
+    try {
+      await client.request("initialize", { protocolVersion: "2025-03-26", capabilities: {} });
+
+      // Colliding tiny GBK header is read as GBK (not hijacked as UTF-8) and auto-annotated with hashlines
+      const readRes = await client.request("tools/call", {
+        name: "charset_read",
+        arguments: { path: "short.h" },
+      });
+      expect(readRes.result.isError).toBeUndefined();
+      const txt = readRes.result.content[0].text as string;
+      expect(txt).toContain("[GBK · CRLF]");
+      expect(txt).toMatch(/1:[0-9a-f]{2}\|\/\* 涓浗 \*\//);
+
+      // Brand-new file in an otherwise empty directory writes as GBK + CRLF without any .pi-charset.json
+      const newRes = await client.request("tools/call", {
+        name: "charset_write",
+        arguments: { path: "fresh.c", content: "// 串口驱动\nint uart(void) { return 0; }\n" },
+      });
+      expect(newRes.result.isError).toBeUndefined();
+      expect(iconv.decode(readFileSync(path.join(dir, "fresh.c")), "GBK")).toBe("// 串口驱动\r\nint uart(void) { return 0; }\r\n");
+
+      // CLI check gate also enforces GBK + CRLF + prefer-legacy with ZERO .pi-charset.json
+      const cliOut = execFileSync(
+        process.execPath,
+        [CLI_BIN, "check", dir, "--encoding", "GBK", "--eol", "CRLF", "--prefer-legacy", "--strict-eol", "--json"],
+        { encoding: "utf8" },
+      );
+      const parsed = JSON.parse(cliOut);
+      expect(parsed.ok).toBe(true);
+      expect(parsed.violations).toEqual([]);
     } finally {
       await client.close();
     }

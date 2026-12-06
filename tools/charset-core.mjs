@@ -186,12 +186,17 @@ export function classifyBufferCore(b, candidates = CANDIDATES, opts = {}) {
   }
   if (hasNul(b)) return { kind: "binary", enc: "BINARY", pass: [], familyWinner: null };
   if (isAscii(b)) return { kind: "ascii", enc: "UTF-8", pass: [], familyWinner: null };
+  const pref = opts.sourceEncoding ? normEnc(opts.sourceEncoding) : null;
   if (isUtf8(b)) {
-    const pref = opts.preferSourceOverUtf8 && opts.sourceEncoding ? normEnc(opts.sourceEncoding) : null;
-    if (pref && pref.toUpperCase() !== "UTF-8" && CANDIDATES.includes(pref) && roundTrips(b, pref)) {
+    if (opts.preferSourceOverUtf8 && pref && pref.toUpperCase() !== "UTF-8" && CANDIDATES.includes(pref) && roundTrips(b, pref)) {
       return { kind: "cjk", enc: pref, pass: [pref], familyWinner: null };
     }
     return { kind: "utf8", enc: "UTF-8", pass: [], familyWinner: null };
+  }
+  // Match src/encoding/classify.ts: when an explicit multi-byte sourceEncoding is declared and round-trips
+  // losslessly, honor it directly instead of running cross-family heuristics on short comments.
+  if (pref && pref.toUpperCase() !== "UTF-8" && candidates.includes(pref) && roundTrips(b, pref)) {
+    return { kind: "cjk", enc: pref, pass: [pref], familyWinner: null };
   }
   const pass = candidates.filter((e) => e.toUpperCase() !== "UTF-8" && roundTrips(b, e));
   if (pass.length === 0) return { kind: "unknown", enc: "UNKNOWN", pass: [], familyWinner: null };

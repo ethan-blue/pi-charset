@@ -188,6 +188,70 @@ function setDirCache(key: string, value: CacheEntry | null): void {
   }
 }
 
+export interface RuntimeConfigDefaults {
+  sourceEncoding?: string;
+  writeEncoding?: string;
+  newFileLineEnding?: NewFileLineEnding;
+  preferSourceOverUtf8?: boolean;
+  protectUtf8?: boolean;
+  unmappable?: UnmappableStrategy;
+  hashlines?: boolean;
+  autoCommit?: boolean;
+  locale?: LocaleMode;
+}
+
+let runtimeDefaults: RuntimeConfigDefaults | null = null;
+
+/**
+ * Configure process-level defaults (used by `pi-charset-mcp` CLI flags and `PI_CHARSET_*` env vars)
+ * so users can run or pin encoding policies with zero `.pi-charset.json` files on disk.
+ */
+export function setRuntimeDefaults(defaults: RuntimeConfigDefaults | null): void {
+  if (!defaults || Object.values(defaults).every((v) => v === undefined)) {
+    runtimeDefaults = null;
+  } else {
+    const clean: RuntimeConfigDefaults = {};
+    if (defaults.sourceEncoding) clean.sourceEncoding = normalizeEncoding(defaults.sourceEncoding);
+    if (defaults.writeEncoding) clean.writeEncoding = normalizeEncoding(defaults.writeEncoding);
+    if (defaults.newFileLineEnding === "CRLF" || defaults.newFileLineEnding === "LF") {
+      clean.newFileLineEnding = defaults.newFileLineEnding;
+    }
+    if (typeof defaults.preferSourceOverUtf8 === "boolean") clean.preferSourceOverUtf8 = defaults.preferSourceOverUtf8;
+    if (typeof defaults.protectUtf8 === "boolean") clean.protectUtf8 = defaults.protectUtf8;
+    if (defaults.unmappable === "error" || defaults.unmappable === "escape" || defaults.unmappable === "drop-to-gb18030") {
+      clean.unmappable = defaults.unmappable;
+    }
+    if (typeof defaults.hashlines === "boolean") clean.hashlines = defaults.hashlines;
+    if (typeof defaults.autoCommit === "boolean") clean.autoCommit = defaults.autoCommit;
+    if (defaults.locale === "auto" || defaults.locale === "en" || defaults.locale === "zh-CN") {
+      clean.locale = defaults.locale;
+    }
+    runtimeDefaults = Object.keys(clean).length > 0 ? clean : null;
+  }
+  _configGen++;
+}
+
+export function getRuntimeDefaults(): RuntimeConfigDefaults | null {
+  return runtimeDefaults;
+}
+
+function runtimeFoundConfig(startDir: string): FoundConfig | null {
+  if (!runtimeDefaults?.sourceEncoding) return null;
+  const config: EncodingConfig = {
+    ...DEFAULTS,
+    sourceEncoding: runtimeDefaults.sourceEncoding,
+    ...(runtimeDefaults.writeEncoding ? { writeEncoding: runtimeDefaults.writeEncoding } : { writeEncoding: runtimeDefaults.sourceEncoding }),
+    ...(runtimeDefaults.newFileLineEnding ? { newFileLineEnding: runtimeDefaults.newFileLineEnding } : {}),
+    ...(runtimeDefaults.preferSourceOverUtf8 !== undefined ? { preferSourceOverUtf8: runtimeDefaults.preferSourceOverUtf8 } : {}),
+    ...(runtimeDefaults.protectUtf8 !== undefined ? { protectUtf8: runtimeDefaults.protectUtf8 } : {}),
+    ...(runtimeDefaults.unmappable ? { unmappable: runtimeDefaults.unmappable } : {}),
+    ...(runtimeDefaults.hashlines !== undefined ? { hashlines: runtimeDefaults.hashlines } : {}),
+    ...(runtimeDefaults.autoCommit !== undefined ? { autoCommit: runtimeDefaults.autoCommit } : {}),
+    ...(runtimeDefaults.locale ? { locale: runtimeDefaults.locale } : {}),
+  };
+  return { config, configDir: path.resolve(startDir), configPath: "(runtime CLI/env flags)", warnings: [] };
+}
+
 export function configGeneration(): number {
   return _configGen;
 }
@@ -531,19 +595,23 @@ export function adaptiveVerdictFor(raw: Buffer): Verdict | undefined {
 }
 
 function makeAdaptiveRule(dir: string, encoding: string, newFileLineEnding: NewFileLineEnding | null = null): ResolvedConfig {
+  const rd = runtimeDefaults;
   return {
     configDir: dir,
     sourceEncoding: encoding,
     writeEncoding: encoding,
     writeIntent: null,
     readStrategy: "auto",
-    unmappable: "error",
+    unmappable: rd?.unmappable ?? "error",
     verifyWrite: true,
-    protectUtf8: true,
+    protectUtf8: rd?.protectUtf8 ?? true,
+    preferSourceOverUtf8: rd?.preferSourceOverUtf8 ?? false,
     autoCandidates: [...DEFAULT_AUTO_CANDIDATES],
     force: false,
-    autoCommit: false,
-    newFileLineEnding,
+    autoCommit: rd?.autoCommit ?? false,
+    hashlines: rd?.hashlines ?? false,
+    locale: rd?.locale,
+    newFileLineEnding: newFileLineEnding ?? rd?.newFileLineEnding ?? null,
     matchedPattern: null,
     warnings: [],
     adaptive: true,
@@ -644,7 +712,7 @@ export function findNearestConfigSync(startDir: string): FoundConfig | null {
       return { config: entry.config, configDir: cur, configPath: entry.configPath, warnings };
     }
     const parent = path.dirname(cur);
-    if (parent === cur) return null;
+    if (parent === cur) return runtimeFoundConfig(startDir);
     cur = parent;
   }
 }
@@ -847,7 +915,7 @@ export async function findNearestConfig(startDir: string, fresh = false): Promis
       return { config: entry.config, configDir: cur, configPath: entry.configPath, warnings };
     }
     const parent = path.dirname(cur);
-    if (parent === cur) return null;
+    if (parent === cur) return runtimeFoundConfig(startDir);
     cur = parent;
   }
 }
