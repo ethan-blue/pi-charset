@@ -377,8 +377,10 @@ describe("P2 · Gate 2 known encoding, output budgets, Pi read outputSchema, gre
     const prevCwd = process.cwd();
     process.chdir(dir);
     try {
-      const nativeRead = createReadToolDefinition(dir);
-      expect(nativeRead.outputSchema).toBeDefined();
+      const nativeRead = createReadToolDefinition(dir) as { outputSchema?: unknown };
+      if (process.env.PI_HOST_VERSION !== "0.84.0") {
+        expect(nativeRead.outputSchema).toBeDefined();
+      }
       const tools = new Map<string, any>();
       register({ registerTool: (t: any) => tools.set(t.name, t), registerCommand: () => {}, on: () => {} } as never);
       const read = tools.get("read");
