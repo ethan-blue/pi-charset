@@ -9,12 +9,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-06
+
 ### Added
 
 - Add same-core zero-dependency stdio MCP server (`src/mcp/server.ts`, `tools/pi-charset-mcp.mjs`, `bin.pi-charset-mcp`) exposing `charset_read`, `charset_write`, `charset_edit`, `charset_apply_patch`, `charset_grep`, `charset_check`, and `charset_fix` so Codex, Antigravity, Claude Code, and Cursor run on the exact same Pi-independent core (`src/grep-core.ts`, `src/edit/paths.ts`, `src/edit/apply-patch-core.ts`) with **zero `.pi-charset.json` files required** (supports pure zero-config mode plus optional CLI flags `--encoding`/`--eol`/`--prefer-legacy`/`--hashlines`/`--auto-commit` and `PI_CHARSET_*` env vars, MCP `initialize.instructions`, `resources/list` & `prompts/list` probes, JSON-RPC batch arrays, `EPIPE` safe exit, and defensive LLM `file_path`/JSON-string argument coercion).
-- Fix `tools/charset-core.mjs` to honor an explicitly declared multi-byte `sourceEncoding` directly when it round-trips losslessly (matching `src/encoding/classify.ts` and preventing short GBK comments from being misclassified as `EUC-KR` by `pi-charset check`).
 - Add opt-in `preferSourceOverUtf8` config/override option (and JSON Schema + CLI parity) to prevent tiny BOM-less GBK headers whose bytes accidentally satisfy UTF-8 grammar from being hijacked as UTF-8.
 - Add `pi-charset install-hook [--strict-eol] [--force]` (worktree-safe Git `pre-commit` gate installer) and `pi-charset mcp-config [--client codex|antigravity|claude|generic]` to `tools/pi-charset-cli.mjs`, plus bilingual multi-agent guide (`docs/MCP-AND-MULTI-AGENT.md` / `docs/zh-CN/MCP-AND-MULTI-AGENT.md`).
+
+### Fixed
+
+- Fix `tools/charset-core.mjs` to honor an explicitly declared multi-byte `sourceEncoding` directly when it round-trips losslessly (matching `src/encoding/classify.ts` and preventing short GBK comments from being misclassified as `EUC-KR` by `pi-charset check`).
 
 ## [0.1.5] - 2026-12-06
 
