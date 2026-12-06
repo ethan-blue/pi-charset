@@ -1,6 +1,7 @@
 // Legacy Java Web project configuration (Eclipse + Tomcat + SVN, GBK primary encoding).
 // Copy to the project root as .pi-charset.json and adjust overrides to match your directory layout.
 {
+  "$schema": "https://raw.githubusercontent.com/ethan-blue/pi-charset/main/schema/pi-charset.schema.json",
   "sourceEncoding": "GBK",
   "writeEncoding": "GBK",
   "unmappable": "error",

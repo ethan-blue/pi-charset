@@ -10,6 +10,7 @@
 
 ### 变更
 
+- 将 `tools/scan-encoding.mjs` 与 `tools/pi-charset-cli.mjs` 收敛到共享内核 `tools/charset-core.mjs`（消除三套分类器漂移并使 CI 门禁具备完整的 UTF-16 孤立代理项与 CJK 跨家族消歧）；将解码读缓存升级为 `read` + `edit` 统一文件快照缓存（`loadSnapshot` 直接复用新鲜读缓冲）；将 `formatLineRanges` 升级为零 `LineSpan[]` 分配的流式早停切片；完善 `locale: "en"` 对闸门 3、`/charset-status` 与 `/charset-undo` 的全链路覆盖；为 `edit(patch)` / `apply_patch` 补齐外层 Markdown 代码围栏剥离、为 `read` 补充混合换行主动提示、为全部 `examples/*.jsonc` 预设补齐 `$schema`，并使 `shellGuard` 在混合仓库中对纯 UTF-8 区域的普通重定向零打扰放行。
 - grep 仅将通过编码校验并去重的命中计入结果上限。
 - 所有编码共用同一精确编辑计划完成预览与执行。重复命中或相交范围会被拒绝，不再静默模糊归一化。原样替换不覆盖文件。
 - 编辑绑定会话内的已读版本及文件快照，保护编码、BOM、行尾及未编辑字节。过期预览、不支持的链接或不可编码内容均在写前拦截。

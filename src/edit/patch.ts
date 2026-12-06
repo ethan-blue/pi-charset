@@ -223,11 +223,29 @@ function parseHashlineBlock(
   return { ops, nextIndex: i };
 }
 
+/** Unwrap a single outer Markdown code fence (e.g. ```patch ... ``` or ```diff ... ```) emitted by some models. */
+function unwrapOuterFence(text: string): string {
+  const norm = text.replace(/\r\n/g, "\n");
+  const lines = norm.split("\n");
+  let first = 0;
+  while (first < lines.length && lines[first].trim() === "") first++;
+  let last = lines.length - 1;
+  while (last > first && lines[last].trim() === "") last--;
+  if (last > first && /^```[A-Za-z0-9_-]*\s*$/.test(lines[first].trim()) && lines[last].trim() === "```") {
+    // Only unwrap when no intermediate fence closes before `last` (preserves multi-block Aider fenced responses).
+    const inner = lines.slice(first + 1, last);
+    if (!inner.some((l) => l.trim().startsWith("```"))) {
+      return inner.join("\n");
+    }
+  }
+  return norm;
+}
+
 /** Parse a multi-file patch in Codex `*** Begin Patch` (Update/Hashline/Add/Delete/Move), Aider SEARCH/REPLACE, or unified diff format. */
 export function parseMultiFilePatch(patchText: string): MultiFilePatchOp[] {
   assertValidText(patchText, "Patch", true);
   if (!patchText.trim()) throw new EditError("INVALID_INPUT", "Patch must be nonempty.");
-  const lines = patchText.replace(/\r\n/g, "\n").split("\n");
+  const lines = unwrapOuterFence(patchText).split("\n");
   if (lines[lines.length - 1] === "") lines.pop();
 
   const ops: MultiFilePatchOp[] = [];
@@ -607,15 +625,16 @@ export function planHunks(before: string, hunks: readonly PatchHunk[]): PlannedT
 export function planPatchEdits(before: string, patchText: string): PlannedText {
   assertValidText(patchText, "patch", true);
   if (!patchText.trim()) throw new EditError("INVALID_INPUT", "patch must be nonempty.");
+  const unwrapped = unwrapOuterFence(patchText);
 
   // 1. Aider SEARCH/REPLACE blocks
-  const srBlocks = parseSearchReplaceBlocks(patchText);
+  const srBlocks = parseSearchReplaceBlocks(unwrapped);
   if (srBlocks) return planEdits(before, srBlocks);
 
   // 2. Codex single-file `*** Begin Patch` wrapper
-  const trimmed = patchText.trimStart();
+  const trimmed = unwrapped.trimStart();
   if (CODEX_BEGIN_RE.test(trimmed.split(/\r?\n/, 1)[0] ?? "")) {
-    const ops = parseMultiFilePatch(patchText);
+    const ops = parseMultiFilePatch(unwrapped);
     if (ops.length !== 1 || ops[0].type !== "update") {
       throw new EditError("INVALID_INPUT", "Single-file edit patch must contain exactly one Update File entry; use apply_patch for multi-file patches.");
     }
@@ -626,7 +645,7 @@ export function planPatchEdits(before: string, patchText: string): PlannedText {
   }
 
   // 3. Standard unified diff or bare `@@` hunks
-  const lines = patchText.replace(/\r\n/g, "\n").split("\n");
+  const lines = unwrapped.split("\n");
   if (lines[lines.length - 1] === "") lines.pop();
   const { hunks } = parseHunkLines(lines, 0, () => false);
   if (hunks.length === 0) {

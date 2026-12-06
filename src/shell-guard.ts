@@ -3,7 +3,7 @@
 // pi-charset's read/edit/apply_patch/write gates via python -c, iconv, sed -i, Set-Content, or shell redirects.
 import { existsSync, statSync } from "node:fs";
 import * as path from "node:path";
-import { findNearestConfig, inferAdaptiveRuleAsync, type ShellGuardMode } from "./config";
+import { findNearestConfig, inferAdaptiveRuleAsync, resolveFileRule, type ShellGuardMode } from "./config";
 import { resolveEditPath } from "./edit/tool";
 import { classifyFileCached } from "./encoding/classify";
 
@@ -573,13 +573,28 @@ export async function evaluateShellGuard(command: string, cwd: string): Promise<
 
   const found = await findNearestConfig(cwd);
   let mode: ShellGuardMode | null = null;
+  const resolvedTargets = hazard.targets.map((t) => {
+    try { return resolveEditPath(t, cwd); } catch { return path.resolve(cwd, t); }
+  });
   if (found) {
     mode = found.config.shellGuard ?? "block";
+    // In mixed-encoding repos (UTF-8 root + legacy subdir overrides), allow simple shell redirects
+    // when every target resolves strictly to plain UTF-8 (no CRLF/force mandate, not a legacy disk file).
+    if (mode !== "off" && hazard.rule === "shell-redirect-write" && resolvedTargets.length > 0) {
+      const allPlainUtf8 = resolvedTargets.every((abs) => {
+        if (isLegacyEncodedFile(abs)) return false;
+        const rule = resolveFileRule(abs, found);
+        return (
+          rule.sourceEncoding.toUpperCase() === "UTF-8" &&
+          rule.writeEncoding.toUpperCase() === "UTF-8" &&
+          !rule.force &&
+          rule.newFileLineEnding !== "CRLF"
+        );
+      });
+      if (allPlainUtf8) return { action: "allow" };
+    }
   } else {
     // Zero-config mode: guard activates automatically when any target file or directory sibling is non-UTF-8.
-    const resolvedTargets = hazard.targets.map((t) => {
-      try { return resolveEditPath(t, cwd); } catch { return path.resolve(cwd, t); }
-    });
     const hitsLegacyTarget = resolvedTargets.some(isLegacyEncodedFile);
     let legacyDir = hitsLegacyTarget;
     if (!legacyDir) {

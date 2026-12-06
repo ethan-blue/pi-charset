@@ -20,7 +20,7 @@ import { createCharsetEditDefinition, resolveEditPath, resolveReadPathCompat } f
 import { createApplyPatchDefinition } from "./edit/apply-patch";
 import { formatHashlines } from "./edit/hashline";
 import { buildFileOutline, formatLineRanges, type LineRange } from "./read-view";
-import { clearConfigCache, findNearestConfig, shellRuleFor, CONFIG_FILENAME } from "./config";
+import { clearConfigCache, findNearestConfig, resolveLocale, shellRuleFor, CONFIG_FILENAME } from "./config";
 import { clearClassifyCache, containsNul } from "./encoding/classify";
 import { detectSupportedImageMimeType } from "./encoding/mime";
 import { readPiShellSettings } from "./pi-settings";
@@ -185,7 +185,11 @@ export default function (pi: ExtensionAPI) {
         content = [{ ...content[0], text: annotated }, ...content.slice(1)];
       }
       const suffix = notesToSuffix(notes);
-      const finalContent = suffix ? [...content, { type: "text" as const, text: suffix }] : content;
+      const mixedNote = fileMeta?.lineEnding === "MIXED"
+        ? "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via /charset-normalize-eol]"
+        : "";
+      const finalSuffix = suffix + mixedNote;
+      const finalContent = finalSuffix ? [...content, { type: "text" as const, text: finalSuffix }] : content;
       const badge = formatCharsetBadge(fileMeta);
       const details = badge && fileMeta
         ? { ...(result.details ?? {}), charset: { encoding: fileMeta.encoding, lineEnding: fileMeta.lineEnding, bom: fileMeta.bom, badge } }
@@ -256,27 +260,46 @@ export default function (pi: ExtensionAPI) {
   const statusHandler = async (_args: string, ctx: any) => {
     const baseCwd = ctx?.cwd || cwd;
     const found = await findNearestConfig(baseCwd);
+    const isEn = resolveLocale(found?.config.locale) === "en";
     const cfgFile = found ? (found.configPath ?? path.join(found.configDir, CONFIG_FILENAME)) : null;
-    const lines = [
-      `pi-charset v${PLUGIN_VERSION}（Pi ${VERSION}）`,
-      `cwd: ${baseCwd}`,
-      cfgFile
-        ? `配置: ${cfgFile}`
-        : `配置: 零配置自适应模式（未放置 ${CONFIG_FILENAME}，按文件字节与同目录上下文自动读写）`,
-      "接管: read（支持 outline、ranges、hashlines）/ write / edit（Search/Replace、Hashline、Patch、Whole File）/ apply_patch / grep（多编码搜索）",
-      `命令: /charset-status | /charset-explain <路径> | /charset-normalize-eol <路径> --to crlf|lf | /charset-convert <路径> --to <编码> | /charset-undo | /charset-scan | /charset-init`,
-    ];
+    const lines = isEn
+      ? [
+          `pi-charset v${PLUGIN_VERSION} (Pi ${VERSION})`,
+          `cwd: ${baseCwd}`,
+          cfgFile
+            ? `Config: ${cfgFile}`
+            : `Config: zero-config adaptive mode (no ${CONFIG_FILENAME}; deterministic byte classification + sibling inference)`,
+          "Tools: read (outline, ranges, hashlines) / write / edit (edits, hashlines, patch, wholeFile) / apply_patch / grep (multi-encoding)",
+          "Commands: /charset-status | /charset-explain <path> | /charset-normalize-eol <path> --to crlf|lf | /charset-convert <path> --to <enc> | /charset-undo | /charset-scan | /charset-init",
+        ]
+      : [
+          `pi-charset v${PLUGIN_VERSION}（Pi ${VERSION}）`,
+          `cwd: ${baseCwd}`,
+          cfgFile
+            ? `配置: ${cfgFile}`
+            : `配置: 零配置自适应模式（未放置 ${CONFIG_FILENAME}，按文件字节与同目录上下文自动读写）`,
+          "接管: read（支持 outline、ranges、hashlines）/ write / edit（Search/Replace、Hashline、Patch、Whole File）/ apply_patch / grep（多编码搜索）",
+          `命令: /charset-status | /charset-explain <路径> | /charset-normalize-eol <路径> --to crlf|lf | /charset-convert <路径> --to <编码> | /charset-undo | /charset-scan | /charset-init`,
+        ];
     if (found?.config.transcodeBash && !registeredShellTools) {
-      lines.push("提示: 配置已开启 transcodeBash，当前会话尚未注册转码 Shell 工具，请执行 /reload 使其生效。");
+      lines.push(
+        isEn
+          ? "Note: transcodeBash is enabled in config, but shell transcoding tools were not registered at startup. Run /reload to activate."
+          : "提示: 配置已开启 transcodeBash，当前会话尚未注册转码 Shell 工具，请执行 /reload 使其生效。",
+      );
     }
     const journal = journalEntries();
     if (journal.length) {
-      lines.push(`可撤销写入（本会话）: ${journal.length} 条，最近 ${journal.slice(0, 3).map((e) => `${e.batchId !== undefined ? `[B${e.batchId}] ` : ""}#${e.id} ${e.op} ${path.relative(baseCwd, e.absPath) || e.absPath}`).join("；")}`);
+      const recent = journal.slice(0, 3).map((e) => `${e.batchId !== undefined ? `[B${e.batchId}] ` : ""}#${e.id} ${e.op} ${path.relative(baseCwd, e.absPath) || e.absPath}`).join(isEn ? "; " : "；");
+      lines.push(isEn ? `Undoable writes (session): ${journal.length}, latest ${recent}` : `可撤销写入（本会话）: ${journal.length} 条，最近 ${recent}`);
     }
-    if (found?.warnings?.length) lines.push(`配置警告: ${found.warnings.join("；")}`);
-    lines.push("说明: 若其它扩展注册了同名文件工具，以 Pi 的扩展加载顺序为准（后注册者生效）。");
-    const text = lines.join("\n");
-    ctx.ui?.notify?.(text, "info");
+    if (found?.warnings?.length) lines.push(isEn ? `Config warnings: ${found.warnings.join("; ")}` : `配置警告: ${found.warnings.join("；")}`);
+    lines.push(
+      isEn
+        ? "Note: if another extension registers the same file tools, Pi's extension load order applies (last registered wins)."
+        : "说明: 若其它扩展注册了同名文件工具，以 Pi 的扩展加载顺序为准（后注册者生效）。",
+    );
+    ctx.ui?.notify?.(lines.join("\n"), "info");
   };
 
   pi.registerCommand("charset-status", {
@@ -297,33 +320,61 @@ export default function (pi: ExtensionAPI) {
     description: "撤销本会话最近一次 write/edit 或整批 apply_patch（恢复写入前字节；文件其后有改动则拒绝）",
     handler: async (args: string, ctx: any) => {
       const baseCwd = ctx?.cwd || cwd;
+      const isEn = resolveLocale((await findNearestConfig(baseCwd))?.config.locale) === "en";
       const target = args.trim();
       if (target === "list") {
         const journal = journalEntries();
         const text = journal.length
           ? journal.map((e) => {
               const tag = e.batchId !== undefined ? `[B${e.batchId}]`.padEnd(6) : "      ";
-              return `${tag} #${e.id}  ${new Date(e.time).toLocaleTimeString()}  ${e.op.padEnd(6)}  ${path.relative(baseCwd, e.absPath) || e.absPath}  (${e.before ? e.before.length + "B" : "新建"} → ${e.afterBytes !== null ? e.afterBytes + "B" : "删除"})`;
+              const beforeLabel = e.before ? `${e.before.length}B` : isEn ? "new" : "新建";
+              const afterLabel = e.afterBytes !== null ? `${e.afterBytes}B` : isEn ? "deleted" : "删除";
+              return `${tag} #${e.id}  ${new Date(e.time).toLocaleTimeString()}  ${e.op.padEnd(6)}  ${path.relative(baseCwd, e.absPath) || e.absPath}  (${beforeLabel} → ${afterLabel})`;
             }).join("\n")
-          : "本会话还没有可撤销的写入。";
+          : isEn ? "No undoable writes recorded in this session." : "本会话还没有可撤销的写入。";
         ctx.ui?.notify?.(text, "info");
         return;
       }
-      if (/^--?h(elp)?$/.test(target)) { ctx.ui?.notify?.(UNDO_USAGE, "info"); return; }
+      if (/^--?h(elp)?$/.test(target)) {
+        ctx.ui?.notify?.(
+          isEn
+            ? "Usage: /charset-undo [list | b<batchId> | #<id> | <path>]\nReverts the latest session write (or whole apply_patch batch); refuses if modified externally."
+            : UNDO_USAGE,
+          "info",
+        );
+        return;
+      }
       const result = await undoWrite(target || undefined, baseCwd, scope);
       if (result.ok) {
         const items = result.entries ?? [{ entry: result.entry, action: result.action }];
         if (items.length > 1) {
           const detail = items.map(({ entry: e, action }) =>
-            `  #${e.id} ${e.op}: ${action === "removed" ? "已删除新建文件" : `已恢复 ${e.before!.length}B`} ${path.relative(baseCwd, e.absPath) || e.absPath}`,
+            isEn
+              ? `  #${e.id} ${e.op}: ${action === "removed" ? "removed added file" : `restored ${e.before!.length}B`} ${path.relative(baseCwd, e.absPath) || e.absPath}`
+              : `  #${e.id} ${e.op}: ${action === "removed" ? "已删除新建文件" : `已恢复 ${e.before!.length}B`} ${path.relative(baseCwd, e.absPath) || e.absPath}`,
           ).join("\n");
-          ctx.ui?.notify?.(`已整批撤销${result.batchId !== undefined ? ` B${result.batchId}` : ""}（共 ${items.length} 项）：\n${detail}`, "info");
+          ctx.ui?.notify?.(
+            isEn
+              ? `Reverted batch${result.batchId !== undefined ? ` B${result.batchId}` : ""} (${items.length} items):\n${detail}`
+              : `已整批撤销${result.batchId !== undefined ? ` B${result.batchId}` : ""}（共 ${items.length} 项）：\n${detail}`,
+            "info",
+          );
         } else {
           const e = result.entry;
-          ctx.ui?.notify?.(`已撤销${result.batchId !== undefined ? ` [B${result.batchId}]` : ""} #${e.id}（${e.op}）：${result.action === "removed" ? "已删除本扩展新建的文件" : `已恢复写入前的 ${e.before!.length} 字节`} ${path.relative(baseCwd, e.absPath) || e.absPath}`, "info");
+          ctx.ui?.notify?.(
+            isEn
+              ? `Undid${result.batchId !== undefined ? ` [B${result.batchId}]` : ""} #${e.id} (${e.op}): ${result.action === "removed" ? "removed created file" : `restored ${e.before!.length}B`} ${path.relative(baseCwd, e.absPath) || e.absPath}`
+              : `已撤销${result.batchId !== undefined ? ` [B${result.batchId}]` : ""} #${e.id}（${e.op}）：${result.action === "removed" ? "已删除本扩展新建的文件" : `已恢复写入前的 ${e.before!.length} 字节`} ${path.relative(baseCwd, e.absPath) || e.absPath}`,
+            "info",
+          );
         }
       } else {
-        ctx.ui?.notify?.(`${result.reason}\n${UNDO_USAGE}`, "warning");
+        ctx.ui?.notify?.(
+          isEn
+            ? `${result.reason}\nUsage: /charset-undo [list | b<batchId> | #<id> | <path>]`
+            : `${result.reason}\n${UNDO_USAGE}`,
+          "warning",
+        );
       }
     },
   });

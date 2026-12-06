@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Unify `tools/scan-encoding.mjs` and `tools/pi-charset-cli.mjs` onto one shared classifier/EOL/hint module (`tools/charset-core.mjs`, eliminating duplicate classifier drift and adding UTF-16 lone-surrogate & CJK cross-family parity to the CI gate); upgrade `decodedReadCache` into a unified `read` + `edit` snapshot cache (`loadSnapshot` reuses fresh `read` buffers); stream `formatLineRanges` without full-file `LineSpan[]` allocation (O(1) memory, stops at max requested line); extend `locale: "en"` across Gate 3, `/charset-status`, and `/charset-undo`; unwrap outer Markdown fences in `edit(patch)` and `apply_patch`; add proactive `[EOL: MIXED]` hints on `read`, `$schema` links to `examples/*.jsonc`, and smart mixed-repo UTF-8 redirect pass-through in `shellGuard`.
 - Count distinct, encoding-verified grep matches toward the result limit.
 - Use one exact edit plan for preview and execution in all encodings. Repeated or overlapping matches are rejected; fuzzy normalization is no longer applied. A no-op does not overwrite the file.
 - Bind edits to a per-session observed version and immutable snapshot, preserving encoding, BOM, line endings, and untouched bytes. Reject stale previews, unsupported links, and unencodable replacements before writing.

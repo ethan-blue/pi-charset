@@ -49,8 +49,24 @@ const DEFAULT_MAX_VIEW_BYTES = 48 * 1024;
 /** Strip a single leading UTF-8 BOM (U+FEFF) so line 1 hashes and outline matchers align with loadSnapshot(). */
 const stripLeadingBom = (text: string) => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 
+/** Count total 1-based lines matching indexLines(text).length without allocating any LineSpan objects. */
+function countTotalLines(clean: string): number {
+  const len = clean.length;
+  if (len === 0) return 0;
+  let lines = 1;
+  let pos = 0;
+  while (pos < len) {
+    const nl = clean.indexOf("\n", pos);
+    if (nl === -1) break;
+    pos = nl + 1;
+    if (pos < len) lines++;
+  }
+  return lines;
+}
+
 /**
- * Extract multiple disjoint line ranges from decoded `text` in a single linear pass.
+ * Extract multiple disjoint line ranges from decoded `text` in a single zero-span-allocation linear pass
+ * that stops immediately after the last requested line (O(maxEnd) extraction, O(1) extra memory).
  * When `hashlines` is true, prefixes each emitted line with `<line>:<2-hex>|`.
  */
 export function formatLineRanges(
@@ -60,8 +76,7 @@ export function formatLineRanges(
   maxBytes = DEFAULT_MAX_VIEW_BYTES,
 ): { text: string; totalLines: number; emittedLines: number; truncated: boolean } {
   const clean = stripLeadingBom(text);
-  const spans = indexLines(clean);
-  const totalLines = spans.length;
+  const totalLines = countTotalLines(clean);
   const merged = normalizeLineRanges(ranges, totalLines);
   if (totalLines === 0) {
     return { text: "(empty file)", totalLines: 0, emittedLines: 0, truncated: false };
@@ -91,18 +106,37 @@ export function formatLineRanges(
     return true;
   };
 
-  for (let ri = 0; ri < merged.length && !truncated; ri++) {
+  const len = clean.length;
+  const maxWanted = merged[merged.length - 1].end;
+  let ri = 0;
+  let headerEmitted = false;
+  let pos = 0;
+  let ln = 1;
+
+  while (pos < len && ln <= maxWanted && ri < merged.length && !truncated) {
+    const nl = clean.indexOf("\n", pos);
+    const bodyEnd = nl === -1 ? len : nl > pos && clean.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    const nextPos = nl === -1 ? len : nl + 1;
+
     const r = merged[ri];
-    if (merged.length > 1 || r.start > 1 || r.end < totalLines) {
-      if (!push(`--- L${r.start}..${r.end} (of ${totalLines}) ---`)) break;
-    }
-    for (let ln = r.start; ln <= r.end; ln++) {
-      const sp = spans[ln - 1];
-      const body = clean.slice(sp.start, sp.bodyEnd);
+    if (ln >= r.start && ln <= r.end) {
+      if (!headerEmitted) {
+        headerEmitted = true;
+        if (merged.length > 1 || r.start > 1 || r.end < totalLines) {
+          if (!push(`--- L${r.start}..${r.end} (of ${totalLines}) ---`)) break;
+        }
+      }
+      const body = clean.slice(pos, bodyEnd);
       const formatted = hashlines ? `${ln}:${lineHash(body)}|${body}` : body;
       if (!push(formatted)) break;
       emittedLines++;
+      if (ln === r.end) {
+        ri++;
+        headerEmitted = false;
+      }
     }
+    pos = nextPos;
+    ln++;
   }
 
   if (truncated) {

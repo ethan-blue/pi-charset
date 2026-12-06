@@ -51,6 +51,7 @@
     "docs/**/*.md",
     "docs/zh-CN/editing-plan-architecture.png",
     "examples",
+    "tools/charset-core.mjs",
     "tools/scan-encoding.mjs",
     "tools/pi-charset-cli.mjs"
   ],

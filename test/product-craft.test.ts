@@ -307,3 +307,119 @@ describe("P1: Outline ranges/pagination, aggregated apply_patch diagnostics, par
     expect(parsed.violations.some((v: { code: string; file: string }) => v.code === "MIXED_EOL" && v.file === "bad.c")).toBe(true);
   });
 });
+
+describe("Architecture & product polish: CLI/core classifier parity, full en locale, unified cache, fence unwrap, smart shellGuard", () => {
+  it("keeps tools/charset-core.mjs 100% parity with src/encoding/classify.ts across BOM, UTF-16 surrogates, UTF-32, and CJK families", async () => {
+    const { classifyBuffer } = await import("../src/encoding/classify");
+    const core = (await import("../tools/charset-core.mjs" as string)) as {
+      classifyBufferCore: (b: Buffer) => { kind: string; enc: string };
+    };
+    const samples: [string, Buffer][] = [
+      ["utf8-bom", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("你好\n", "utf8")])],
+      ["damaged-utf8-bom", Buffer.from([0xef, 0xbb, 0xbf, 0xff, 0xfe, 0x80])],
+      ["utf16le-valid", Buffer.concat([Buffer.from([0xff, 0xfe]), iconv.encode("中文\r\n", "utf16le")])],
+      ["utf16le-lone-surrogate", Buffer.from([0xff, 0xfe, 0x00, 0xd8, 0x41, 0x00])],
+      ["utf32le-binary", Buffer.from([0xff, 0xfe, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00])],
+      ["binary-nul", Buffer.from([0x41, 0x00, 0x42])],
+      ["gbk", iconv.encode("嵌入式电机控制参数与状态监测\r\n", "GBK")],
+      ["shift-jis", iconv.encode("システム起動処理とテストプログラム\r\n", "Shift_JIS")],
+      ["big5", iconv.encode("繁體中文系統設定與測試檔案\r\n", "Big5")],
+      ["euc-kr", iconv.encode("한국어 테스트 시스템 설정 파일\r\n", "EUC-KR")],
+      ["unknown-bad", Buffer.from([0x81, 0x20, 0xff, 0xfe])],
+    ];
+    const narrowOrder = ["GBK", "Big5", "Shift_JIS", "EUC-KR", "EUC-JP", "GB18030"];
+    for (const [label, buf] of samples) {
+      const a = classifyBuffer(buf, null, { candidateOrder: narrowOrder });
+      const b = core.classifyBufferCore(buf);
+      expect(b.kind, label).toBe(a.kind);
+      expect(b.enc.toUpperCase(), label).toBe(a.encoding.toUpperCase());
+    }
+  });
+
+  it("emits 100% English (zero Han characters) across Gate 3, /charset-status, and /charset-undo when locale='en'", async () => {
+    process.chdir(dir);
+    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK", locale: "en" }));
+    const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
+    register({ registerTool: () => {}, registerCommand: (n: string, c: any) => commands.set(n, c), on: () => {} } as never);
+
+    const hasHan = (s: string) => /[\u4e00-\u9fff]/.test(s);
+    const notices: string[] = [];
+    const ctx = { cwd: dir, ui: { notify: (t: string) => notices.push(t) } };
+
+    await commands.get("charset-status")!.handler("", ctx);
+    await commands.get("charset-undo")!.handler("list", ctx);
+    expect(notices.length).toBe(2);
+    for (const n of notices) expect(hasHan(n), n).toBe(false);
+
+    // Gate 3 binary refusal in en locale
+    const binPath = join(dir, "raw.bin");
+    writeFileSync(binPath, Buffer.from([0x41, 0x00, 0x42]));
+    const w = makeWriteOperations(undefined, createReadScope());
+    let errMsg = "";
+    try { await w.writeFile(binPath, "hello"); } catch (e) { errMsg = (e as Error).message; }
+    expect(errMsg).toContain("[GATE3_REJECTED; not_applied]");
+    expect(hasHan(errMsg), errMsg).toBe(false);
+  });
+
+  it("proactively warns on read when a file has MIXED line endings and reuses unified cache across read -> edit", async () => {
+    process.chdir(dir);
+    const tools = new Map<string, any>();
+    register({ registerTool: (t: any) => tools.set(t.name, t), registerCommand: () => {}, on: () => {} } as never);
+
+    const mixed = join(dir, "mixed_read.c");
+    writeFileSync(mixed, iconv.encode("// 中文\r\nint x = 1;\n", "GBK"));
+    const res = await tools.get("read").execute("rm1", { path: mixed });
+    const allText = res.content.map((c: any) => c.text).join("\n");
+    expect(allText).toContain("[EOL: MIXED");
+    expect(allText).toContain("/charset-normalize-eol");
+
+    // Unified read -> edit cache reuse on >=64KB GBK file
+    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    clearConfigCache();
+    const big = join(dir, "big_edit.c");
+    const bigContent = "int target_val = 1; // 首个标记\r\n" + "// 填充中文行\r\nint pad = 0;\r\n".repeat(3500);
+    writeFileSync(big, iconv.encode(bigContent, "GBK"));
+    await tools.get("read").execute("rb1", { path: big, ranges: [[1, 3]], hashlines: true });
+    expect(decodedReadCacheStats().entries).toBeGreaterThanOrEqual(1);
+    const editRes = await tools.get("edit").execute("eb1", {
+      path: big,
+      hashlines: [{ op: "replace", start: `1:${lineHash("int target_val = 1; // 首个标记")}`, content: "int target_val = 99; // 已更新" }],
+    });
+    expect(editRes.details?.status).toBe("applied");
+    expect(iconv.decode(readFileSync(big), "GBK").startsWith("int target_val = 99; // 已更新\r\n")).toBe(true);
+  });
+
+  it("streams formatLineRanges over 100,000 lines rapidly, unwraps Markdown patch fences, and allows UTF-8 redirects in mixed repos", async () => {
+    const { formatLineRanges } = await import("../src/read-view");
+    const { parseMultiFilePatch, planPatchEdits } = await import("../src/edit/patch");
+    const { evaluateShellGuard } = await import("../src/shell-guard");
+
+    // 1. Streaming 100,000-line slice (stops at line 502 without indexing 100,000 spans!)
+    const huge = Array.from({ length: 100_000 }, (_, i) => `line_${i + 1}_payload`).join("\n") + "\n";
+    const t0 = performance.now();
+    const sliced = formatLineRanges(huge, [[10, 12], [500, 502]], true);
+    const dt = performance.now() - t0;
+    expect(sliced.totalLines).toBe(100_000);
+    expect(sliced.emittedLines).toBe(6);
+    expect(sliced.text).toContain(`10:${lineHash("line_10_payload")}|line_10_payload`);
+    expect(sliced.text).toContain(`502:${lineHash("line_502_payload")}|line_502_payload`);
+    expect(dt).toBeLessThan(100);
+
+    // 2. Markdown-fenced Codex patch & unified diff
+    const fencedCodex = "```patch\n*** Begin Patch\n*** Update File: a.c\n@@\n-int a = 1;\n+int a = 2;\n*** End Patch\n```";
+    expect(parseMultiFilePatch(fencedCodex)).toHaveLength(1);
+    expect(planPatchEdits("int a = 1;\n", fencedCodex).after).toBe("int a = 2;\n");
+
+    // 3. Smart mixed-repo shellGuard: plain UTF-8 subdir redirect allowed, legacy GBK subdir blocked!
+    writeFileSync(
+      join(dir, ".pi-charset.json"),
+      JSON.stringify({
+        sourceEncoding: "UTF-8",
+        overrides: [{ pattern: "legacy/**", encoding: "GBK", writeEncoding: "GBK", newFileLineEnding: "CRLF" }],
+      }),
+    );
+    clearConfigCache();
+    expect((await evaluateShellGuard(`echo "export const x = 1;" > web/app.ts`, dir)).action).toBe("allow");
+    expect((await evaluateShellGuard(`echo "int x = 1;" > legacy/motor.c`, dir)).action).toBe("block");
+  });
+});

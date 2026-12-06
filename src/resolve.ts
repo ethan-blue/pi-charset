@@ -1,7 +1,7 @@
 // Read and write encoding plan resolution (supports both explicit .pi-charset.json and zero-config adaptive inference).
 import { readFile } from "node:fs/promises";
 import * as path from "node:path";
-import { adaptiveVerdictFor, findNearestConfig, inferAdaptiveRuleAsync, resolveFileRule, CONFIG_FILENAME, type ResolvedConfig } from "./config";
+import { adaptiveVerdictFor, findNearestConfig, inferAdaptiveRuleAsync, resolveFileRule, resolveLocale, CONFIG_FILENAME, type ResolvedConfig } from "./config";
 import { classifyBuffer, describeVerdict, exactRoundTrip, type Kind, type Verdict } from "./encoding/classify";
 import { isGBEncoding, normalizeEncoding } from "./encoding/converter";
 
@@ -78,6 +78,7 @@ export async function resolveReadPlan(absFilePath: string, preloadedRaw?: Buffer
   const verdict = classifyWithRule(raw, rule);
   const warnings = [...rule.warnings];
 
+  const isEn = resolveLocale(rule.locale) === "en";
   let readEncoding = verdict.encoding;
   let transcodedKind: Kind = verdict.kind;
   if (rule.readStrategy === "config" && verdict.kind !== "binary") {
@@ -85,25 +86,32 @@ export async function resolveReadPlan(absFilePath: string, preloadedRaw?: Buffer
       readEncoding = normalizeEncoding(rule.sourceEncoding);
       transcodedKind = "config";
       warnings.push(
-        `readStrategy="config"：字节判定为 ${describeVerdict(verdict)}，按配置以 ${readEncoding} 解码（仅作用于读取显示；写入仍按字节判定处理）`,
+        isEn
+          ? `readStrategy="config": bytes classified as ${describeVerdict(verdict)}, displayed as ${readEncoding} (writes still follow byte classification)`
+          : `readStrategy="config"：字节判定为 ${describeVerdict(verdict)}，按配置以 ${readEncoding} 解码（仅作用于读取显示；写入仍按字节判定处理）`,
       );
     }
   }
 
   if (verdict.crossFamilyAmbiguous) {
     warnings.push(
-      `字节同时可按 ${verdict.candidates.join("、")} 无损往返，无法确定真实编码；当前按 ${verdict.encoding} 显示，` +
-      `非 ASCII 内容的写入将被拒绝。请在 ${CONFIG_FILENAME} 中为该路径声明 "encoding"。`,
+      isEn
+        ? `Ambiguous bytes round-trip across ${verdict.candidates.join(", ")}; displayed as ${verdict.encoding}. Non-ASCII writes will be refused until "encoding" is declared in ${CONFIG_FILENAME}.`
+        : `字节同时可按 ${verdict.candidates.join("、")} 无损往返，无法确定真实编码；当前按 ${verdict.encoding} 显示，` +
+          `非 ASCII 内容的写入将被拒绝。请在 ${CONFIG_FILENAME} 中为该路径声明 "encoding"。`,
     );
   }
 
   let note: string | null = null;
   // Emit a separate diagnostic for bytes whose writes will be rejected by Gate 3.
   if (verdict.kind === "unknown") {
-    note = `[encoding: UNKNOWN — 未转码，写入将被拒绝] 判定失败的路径=${absFilePath}`;
+    note = isEn
+      ? `[encoding: UNKNOWN — not transcoded; writes will be refused] path=${absFilePath}`
+      : `[encoding: UNKNOWN — 未转码，写入将被拒绝] 判定失败的路径=${absFilePath}`;
   } else if (verdict.kind === "config" && verdict.configReason === "force" && verdict.hasFffd) {
-    note =
-      `[encoding: ${verdict.encoding} 按 force 解码出现 U+FFFD —— 配置与文件真实编码不符，写入将被拒绝] 路径=${absFilePath}`;
+    note = isEn
+      ? `[encoding: ${verdict.encoding} forced decode produced U+FFFD — configured encoding disagrees with disk bytes; writes will be refused] path=${absFilePath}`
+      : `[encoding: ${verdict.encoding} 按 force 解码出现 U+FFFD —— 配置与文件真实编码不符，写入将被拒绝] 路径=${absFilePath}`;
   }
 
   return {
@@ -163,11 +171,14 @@ export async function resolveWritePlan(
     };
   }
 
+  const isEn = resolveLocale(rule.locale) === "en";
   if (verdict.kind === "binary") {
     return rejectWrite(
       rule, "binary", verdict,
-      `拒绝写入 ${absFilePath}：文件前 8192 字节内含 NUL，判定为二进制（binary）。` +
-        `若确为文本文件（如含 NUL 的多字节编码如 UTF-16/32），请核对编码并为文本添加对应 BOM（如 UTF-16LE/BE BOM），或通过编辑器将其另存为受支持的带 BOM 文本后再操作。`,
+      isEn
+        ? `Refused to write ${absFilePath}: file contains NUL bytes within first 8192 bytes (classified as BINARY).`
+        : `拒绝写入 ${absFilePath}：文件前 8192 字节内含 NUL，判定为二进制（binary）。` +
+          `若确为文本文件（如含 NUL 的多字节编码如 UTF-16/32），请核对编码并为文本添加对应 BOM（如 UTF-16LE/BE BOM），或通过编辑器将其另存为受支持的带 BOM 文本后再操作。`,
       warnings,
     );
   }
@@ -176,8 +187,10 @@ export async function resolveWritePlan(
   if (verdict.kind === "config" && rule.force && verdict.hasFffd && content.includes("\ufffd")) {
     return rejectWrite(
       rule, "config", verdict,
-      `拒写 ${absFilePath}：待写入内容含 U+FFFD（替换字符），目标编码 ${targetFromConfig} 无法无损表示。` +
-        `请核对配置中的 encoding 是否与文件实际编码一致，或移除 force 由字节判定处理。`,
+      isEn
+        ? `Refused to write ${absFilePath}: content contains U+FFFD produced by mismatched force encoding (${targetFromConfig}).`
+        : `拒写 ${absFilePath}：待写入内容含 U+FFFD（替换字符），目标编码 ${targetFromConfig} 无法无损表示。` +
+          `请核对配置中的 encoding 是否与文件实际编码一致，或移除 force 由字节判定处理。`,
       warnings,
     );
   }
@@ -187,21 +200,25 @@ export async function resolveWritePlan(
       // on-disk bytes are damaged. force declares an encoding for undecidable files, not a repair tool.
       return rejectWrite(
         rule, "unknown", verdict,
-        `拒绝写入 ${absFilePath}：文件带 BOM 但按该编码校验失败（磁盘字节已损坏或被截断）。` +
-          `"force": true 不能覆盖文件自身的 BOM 声明；请先修复文件或人工确认实际编码后重试。`,
+        isEn
+          ? `Refused to write ${absFilePath}: file carries a BOM whose body failed strict decoding (damaged/truncated bytes). "force": true cannot override a file's own BOM.`
+          : `拒绝写入 ${absFilePath}：文件带 BOM 但按该编码校验失败（磁盘字节已损坏或被截断）。` +
+            `"force": true 不能覆盖文件自身的 BOM 声明；请先修复文件或人工确认实际编码后重试。`,
         warnings,
       );
     }
     if (rule.force && content.includes("\ufffd")) {
       return rejectWrite(
         rule, "unknown", verdict,
-        `拒写 ${absFilePath}：待写入内容含 U+FFFD（替换字符），写入将把原始损坏字节永久固化为替换字符。` +
-          `请先核对文件真实内容后再修改。`,
+        isEn
+          ? `Refused to write ${absFilePath}: content contains U+FFFD which would permanently bake replacement characters into damaged bytes.`
+          : `拒写 ${absFilePath}：待写入内容含 U+FFFD（替换字符），写入将把原始损坏字节永久固化为替换字符。` +
+            `请先核对文件真实内容后再修改。`,
         warnings,
       );
     }
     if (rule.force) {
-      warnings.push(`force=true 跳过 unknown 判定，按 ${targetFromConfig} 写出`);
+      warnings.push(isEn ? `force=true bypassed UNKNOWN verdict; writing as ${targetFromConfig}` : `force=true 跳过 unknown 判定，按 ${targetFromConfig} 写出`);
       return {
         encoding: targetFromConfig,
         rule,
@@ -215,9 +232,11 @@ export async function resolveWritePlan(
     }
     return rejectWrite(
       rule, "unknown", verdict,
-      `拒绝写入 ${absFilePath}：字节判定为 UNKNOWN（非合法 UTF-8，且无法通过候选编码 ` +
-        `${(rule.autoCandidates || []).join("/")} 无损回环）。请确认文件编码后在 ` +
-        `"${CONFIG_FILENAME}" 中添加 {"pattern":"<glob>","encoding":"<编码>","force":true}。`,
+      isEn
+        ? `Refused to write ${absFilePath}: bytes classified as UNKNOWN (neither valid UTF-8 nor lossless in ${(rule.autoCandidates || []).join("/")}). Declare {"pattern":"<glob>","encoding":"<enc>","force":true} in ${CONFIG_FILENAME}.`
+        : `拒绝写入 ${absFilePath}：字节判定为 UNKNOWN（非合法 UTF-8，且无法通过候选编码 ` +
+          `${(rule.autoCandidates || []).join("/")} 无损回环）。请确认文件编码后在 ` +
+          `"${CONFIG_FILENAME}" 中添加 {"pattern":"<glob>","encoding":"<编码>","force":true}。`,
       warnings,
     );
   }
@@ -227,8 +246,10 @@ export async function resolveWritePlan(
   if (verdict.crossFamilyAmbiguous && rule.adaptive && /[^\x00-\x7f]/.test(content)) {
     return rejectWrite(
       rule, "unknown", verdict,
-      `拒写 ${absFilePath}：字节同时可按多个编码家族无损往返（${verdict.candidates.join("、")}），无法确定真实编码；` +
-        `写入含非 ASCII 的内容可能造成混合编码。纯 ASCII 内容可以安全写入；其他内容请在 ${CONFIG_FILENAME} 中为该路径声明 "encoding"。`,
+      isEn
+        ? `Refused to write ${absFilePath}: bytes round-trip across multiple encoding families (${verdict.candidates.join(", ")}); non-ASCII edits could mix encodings. Declare "encoding" in ${CONFIG_FILENAME}.`
+        : `拒写 ${absFilePath}：字节同时可按多个编码家族无损往返（${verdict.candidates.join("、")}），无法确定真实编码；` +
+          `写入含非 ASCII 的内容可能造成混合编码。纯 ASCII 内容可以安全写入；其他内容请在 ${CONFIG_FILENAME} 中为该路径声明 "encoding"。`,
       warnings,
     );
   }
@@ -358,6 +379,9 @@ function rejectIfBomIntoGB(
     return null;
   }
   if (!isGBEncoding(encoding)) return null;
+  if (resolveLocale(rule.locale) === "en") {
+    return `Refused to write ${absPath}: content starts with UTF-8 BOM (U+FEFF) which cannot be encoded in ${encoding} without producing '?'.`;
+  }
   return (
     `拒绝写入 ${absPath}：内容含 UTF-8 with BOM (U+FEFF)，目标编码 ${encoding} 无法表示 BOM（写出将产生 0x3F '?'）。` +
     `请将该 pattern 的 writeEncoding 设为 UTF-8，或移除文件 BOM，或在对应 override 中设置 "force": true。`

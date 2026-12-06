@@ -104,16 +104,20 @@ export interface ReadFileMeta {
 interface DecodedReadEntry {
   readonly stamp: FileStamp;
   readonly configGen: number;
+  readonly raw: Buffer;
   readonly utf8Buf: Buffer;
   readonly rawSha1: string;
   readonly key: string;
   readonly meta: ReadFileMeta;
+  readonly verdict: Verdict;
+  readonly rule: ResolvedConfig;
   readonly warnings: readonly string[];
   readonly note: string | null;
+  readonly memBytes: number;
 }
 
-// Bounded 16 MiB decoded-read cache validated by nanosecond FileStamp + configGeneration().
-// Eliminates redundant disk reads, classification, DBCS decoding, and SHA-1 hashing on repeated reads of unchanged files.
+// Bounded 16 MiB unified file-content cache validated by nanosecond FileStamp + configGeneration().
+// Eliminates redundant disk reads, classification, DBCS decoding, and SHA-1 hashing across read -> read and read -> edit.
 const MAX_READ_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_SINGLE_READ_CACHE_BYTES = 4 * 1024 * 1024;
 const decodedReadCache = new Map<string, DecodedReadEntry>();
@@ -132,26 +136,36 @@ function invalidateDecodedReadCache(absPath: string): void {
   const k = normalizePathKey(path.resolve(absPath));
   const prev = decodedReadCache.get(k);
   if (prev) {
-    decodedReadCacheBytes -= prev.utf8Buf.length;
+    decodedReadCacheBytes -= prev.memBytes;
     decodedReadCache.delete(k);
   }
 }
 
 function stashDecodedRead(cacheKey: string, entry: DecodedReadEntry): void {
-  const size = entry.utf8Buf.length;
+  const size = entry.memBytes;
   if (size > MAX_SINGLE_READ_CACHE_BYTES) return;
   const prev = decodedReadCache.get(cacheKey);
   if (prev) {
-    decodedReadCacheBytes -= prev.utf8Buf.length;
+    decodedReadCacheBytes -= prev.memBytes;
     decodedReadCache.delete(cacheKey);
   }
   while (decodedReadCacheBytes + size > MAX_READ_CACHE_BYTES && decodedReadCache.size > 0) {
     const oldestKey = decodedReadCache.keys().next().value!;
-    decodedReadCacheBytes -= decodedReadCache.get(oldestKey)!.utf8Buf.length;
+    decodedReadCacheBytes -= decodedReadCache.get(oldestKey)!.memBytes;
     decodedReadCache.delete(oldestKey);
   }
   decodedReadCache.set(cacheKey, entry);
   decodedReadCacheBytes += size;
+}
+
+function isFreshCacheHit(entry: DecodedReadEntry | undefined, curStamp: FileStamp | null, curGen: number): entry is DecodedReadEntry {
+  return (
+    entry !== undefined &&
+    curStamp !== null &&
+    entry.configGen === curGen &&
+    sameFileStamp(entry.stamp, curStamp) &&
+    (curStamp.size >= 64 * 1024 || Date.now() - curStamp.mtimeMs >= 50)
+  );
 }
 
 function mixedLineEndingError(absPath: string, locale?: LocaleMode): Error {
@@ -187,13 +201,7 @@ async function readAsUtf8Buffer(
   }
 
   const cached = curStamp ? decodedReadCache.get(cacheKey) : undefined;
-  if (
-    cached &&
-    curStamp &&
-    cached.configGen === curGen &&
-    sameFileStamp(cached.stamp, curStamp) &&
-    (curStamp.size >= 64 * 1024 || Date.now() - curStamp.mtimeMs >= 50)
-  ) {
+  if (isFreshCacheHit(cached, curStamp, curGen)) {
     const notify = opts?.notify ?? ((note: string) => pushEncodingNote(absPath, note));
     for (const warning of cached.warnings) notify(warning);
     if (cached.note) notify(cached.note);
@@ -226,27 +234,21 @@ async function readAsUtf8Buffer(
     transcoded: plan.transcoded,
   };
   opts?.onMeta?.(meta);
-  if (curStamp && curStamp.size === raw.length && !plan.rule.adaptive) {
+  if (curStamp && curStamp.size === raw.length && (!plan.rule.adaptive || plan.verdict.kind !== "ascii")) {
+    const memBytes = raw === utf8Buf ? raw.length : raw.length + utf8Buf.length;
     stashDecodedRead(cacheKey, {
       stamp: curStamp,
       configGen: configGeneration(),
+      raw,
       utf8Buf,
       rawSha1,
       key,
       meta,
+      verdict: plan.verdict,
+      rule: plan.rule,
       warnings: plan.warnings,
       note: plan.note,
-    });
-  } else if (curStamp && curStamp.size === raw.length && plan.verdict.kind !== "ascii") {
-    stashDecodedRead(cacheKey, {
-      stamp: curStamp,
-      configGen: configGeneration(),
-      utf8Buf,
-      rawSha1,
-      key,
-      meta,
-      warnings: plan.warnings,
-      note: plan.note,
+      memBytes,
     });
   }
   return utf8Buf;
@@ -526,8 +528,10 @@ async function writeEncodedLocked(
     await seam.writeBytes(absPath, bytes, prevRaw);
   } catch (e) {
     throw new Error(
-      `[WRITE_FAILED; unknown] 写入 ${absPath} 失败：${(e as Error).message}。磁盘当前状态未验证，请重新读取确认后再重试。` +
-        `${g1.note ? `（${g1.note}）` : ""}`,
+      resolveLocale(locale) === "en"
+        ? `[WRITE_FAILED; unknown] Failed writing ${absPath}: ${(e as Error).message}. Disk state is unverified; re-read before retrying.`
+        : `[WRITE_FAILED; unknown] 写入 ${absPath} 失败：${(e as Error).message}。磁盘当前状态未验证，请重新读取确认后再重试。` +
+          `${g1.note ? `（${g1.note}）` : ""}`,
     );
   }
   await recordWrite(absPath, prevRaw, bytes, "write");
@@ -536,11 +540,13 @@ async function writeEncodedLocked(
     const problem = await verifyWritten(absPath, bytes, text, g1.encoding, plan.rule, bomLen, provenLossless);
     if (problem) {
       throw new Error(
-        `[GATE2_VERIFY_FAILED; unknown] 闸门 2（写后自校验）失败：${problem}。` +
-          (existed
-            ? `磁盘内容与本次写入不一致（可能被其它进程改写，外部修改冲突），已保留磁盘现状（未回滚）；请重新读取后决定。`
-            : `文件写前不存在，已保留写出的内容供检查（未删除）；请读取核对后决定。`) +
-          `${g1.note ? `（${g1.note}）` : ""}`,
+        resolveLocale(locale) === "en"
+          ? `[GATE2_VERIFY_FAILED; unknown] Post-write verification failed for ${absPath}: ${problem}. On-disk state was preserved without rollback; re-read before retrying.`
+          : `[GATE2_VERIFY_FAILED; unknown] 闸门 2（写后自校验）失败：${problem}。` +
+            (existed
+              ? `磁盘内容与本次写入不一致（可能被其它进程改写，外部修改冲突），已保留磁盘现状（未回滚）；请重新读取后决定。`
+              : `文件写前不存在，已保留写出的内容供检查（未删除）；请读取核对后决定。`) +
+            `${g1.note ? `（${g1.note}）` : ""}`,
       );
     }
   }
@@ -755,22 +761,47 @@ export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<F
   const key = normalizePathKey(resolved);
   let raw: Buffer;
   let identity: FileIdentity;
+  let cachedHit: DecodedReadEntry | undefined;
   try {
-    const initial = await lstat(resolved);
-    assertEditableFile(initial, absPath);
+    const initial = await lstat(resolved, { bigint: true });
+    assertEditableFile(
+      {
+        isFile: () => initial.isFile(),
+        isSymbolicLink: () => initial.isSymbolicLink(),
+        nlink: Number(initial.nlink),
+        mode: Number(initial.mode),
+      } as Stats,
+      absPath,
+    );
     await access(resolved, constants.R_OK | constants.W_OK);
-    const fh = await open(resolved, "r");
-    try {
-      const before = await fh.stat();
-      if (!sameIdentity(initial, before)) throw new EditError("STALE_PLAN", "File identity changed during snapshot.");
-      raw = await fh.readFile();
-      const after = await fh.stat();
-      if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) {
-        throw new EditError("STALE_PLAN", "File changed during snapshot.");
+    const curStamp = stampFromStat(initial);
+    const curGen = configGeneration();
+    const candidate = decodedReadCache.get(key) ?? decodedReadCache.get(normalizePathKey(path.resolve(absPath)));
+    if (
+      isFreshCacheHit(candidate, curStamp, curGen) &&
+      candidate.verdict.kind !== "binary" &&
+      candidate.verdict.kind !== "unknown" &&
+      !detectSupportedImageMimeType(candidate.raw)
+    ) {
+      cachedHit = candidate;
+      raw = candidate.raw;
+      identity = { dev: curStamp.dev, ino: curStamp.ino };
+    } else {
+      const fh = await open(resolved, "r");
+      try {
+        const before = await fh.stat();
+        if (Number(initial.dev) !== before.dev || Number(initial.ino) !== before.ino) {
+          throw new EditError("STALE_PLAN", "File identity changed during snapshot.");
+        }
+        raw = await fh.readFile();
+        const after = await fh.stat();
+        if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) {
+          throw new EditError("STALE_PLAN", "File changed during snapshot.");
+        }
+        identity = { dev: after.dev, ino: after.ino };
+      } finally {
+        await fh.close();
       }
-      identity = { dev: after.dev, ino: after.ino };
-    } finally {
-      await fh.close();
     }
   } catch (error) {
     if (error instanceof EditError) throw error;
@@ -779,13 +810,15 @@ export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<F
     }
     throw new EditError(isNotFound(error) ? "NOT_FOUND" : "UNSUPPORTED_FILE", `Cannot open ${absPath}: ${String(error)}`);
   }
-  const version = sha1(raw);
+  const version = cachedHit ? cachedHit.rawSha1 : sha1(raw);
   const observed = scope.baselines.get(key);
   if (observed !== undefined && observed !== version) {
     throw new EditError("STALE_READ", `File changed after the last read: ${absPath}. Re-read it before editing.`);
   }
-  const plan = await resolveReadPlan(resolved, raw, true);
-  // Capture the config generation corresponding to the freshly resolved plan so commitPlanLocked
+  const plan = cachedHit
+    ? { encoding: cachedHit.meta.encoding, verdict: cachedHit.verdict, rule: cachedHit.rule, note: cachedHit.note }
+    : await resolveReadPlan(resolved, raw, true);
+  // Capture the config generation corresponding to the resolved plan so commitPlanLocked
   // detects any subsequent config reload or external .pi-charset.json change.
   const generation = configGeneration();
   if (plan.verdict.kind === "binary" || plan.verdict.kind === "unknown" || detectSupportedImageMimeType(raw)) {
@@ -800,7 +833,11 @@ export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<F
     encoding === "UTF-16BE" ? BOM_BYTES.utf16be : undefined;
   const bomLength = candidateBom && raw.subarray(0, candidateBom.length).equals(candidateBom) ? candidateBom.length : 0;
   const body = bomLength ? raw.subarray(bomLength) : raw;
-  const text = decodeExact(body, encoding);
+  const text = cachedHit && cachedHit.meta.encoding === encoding && cachedHit.rule.readStrategy !== "config"
+    ? (bomLength > 0 && cachedHit.utf8Buf.length >= 3 && cachedHit.utf8Buf[0] === 0xef && cachedHit.utf8Buf[1] === 0xbb && cachedHit.utf8Buf[2] === 0xbf
+        ? cachedHit.utf8Buf.toString("utf8", 3)
+        : cachedHit.utf8Buf.toString("utf8"))
+    : decodeExact(body, encoding);
   // Skip redundant full-file re-encoding when the classifier already proved exact round-trip for these bytes.
   const provenByClassifier =
     !plan.verdict.hasFffd &&
