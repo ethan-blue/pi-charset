@@ -1,6 +1,7 @@
 // Configuration loader, validator, and zero-config sibling inference (.pi-charset.json).
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import micromatch from "micromatch";
 import { normalizePathKey } from "./path-key";
@@ -39,6 +40,16 @@ export type ReadStrategy = "auto" | "config";
 export type UnmappableStrategy = "error" | "escape" | "drop-to-gb18030";
 export type NewFileLineEnding = "CRLF" | "LF";
 export type ShellGuardMode = "block" | "warn" | "off";
+export type LocaleMode = "auto" | "en" | "zh-CN";
+
+/** Resolve active diagnostic/UI locale ("en" or "zh-CN"). Defaults to "zh-CN" unless configured or PI_CHARSET_LOCALE=en. */
+export function resolveLocale(locale?: LocaleMode): "en" | "zh-CN" {
+  if (locale === "en" || locale === "zh-CN") return locale;
+  const env = (process.env.PI_CHARSET_LOCALE ?? "").trim().toLowerCase();
+  if (env === "en" || env.startsWith("en-") || env.startsWith("en_")) return "en";
+  if (env === "zh" || env.startsWith("zh-") || env.startsWith("zh_")) return "zh-CN";
+  return "zh-CN";
+}
 
 function normalizeNewFileLineEnding(raw: unknown, where: string, warnings: string[]): NewFileLineEnding | undefined {
   if (raw === undefined) return undefined;
@@ -79,6 +90,8 @@ export interface EncodingConfig {
   hashlines?: boolean;
   /** Guard bash/powershell against encoding-corrupting file writes (python -c, iconv, sed -i, Set-Content, redirects). Default: "block". */
   shellGuard?: ShellGuardMode;
+  /** Message locale for commands and write-gate diagnostics: "auto" | "en" | "zh-CN". */
+  locale?: LocaleMode;
   newFileLineEnding?: NewFileLineEnding;
   overrides?: OverrideRule[];
 }
@@ -118,6 +131,8 @@ export interface ResolvedConfig {
   autoCommit?: boolean;
   /** Opt-in Hashline `<line>:<hash>|` annotations on `read` output. */
   hashlines?: boolean;
+  /** Resolved message locale for diagnostics. */
+  locale?: LocaleMode;
   /** True when synthesized by zero-config adaptive inference without a .pi-charset.json file. */
   adaptive?: boolean;
 }
@@ -287,83 +302,102 @@ function storeSiblingInference(cacheKey: string, signature: string, result: { en
   siblingInference.set(cacheKey, { signature, encoding: result.encoding, eol: result.eol });
 }
 
-/**
- * Scan up to 16 sibling text files in the same directory to infer the dominant encoding and line-ending style
- * when creating a new file or adding non-ASCII characters to a pure-ASCII file without a configuration file.
- * Legacy-encoded siblings are tested one candidate at a time across all of them, narrowest first, which
- * yields the same common encoding as collecting every sibling's full candidate list.
- */
-function inferFromSiblings(dir: string, targetExt: string, excludeBase: string): { encoding: string; eol: NewFileLineEnding | null } {
-  let entries: import("node:fs").Dirent[];
-  try {
-    entries = readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return { encoding: "UTF-8", eol: null };
-  }
-  const files = selectSiblingEntries(entries, targetExt, excludeBase);
-  const selected: SiblingCandidate[] = [];
-  for (const f of files) {
-    const abs = path.join(dir, f.name);
-    try {
-      const st = statSync(abs);
-      if (st.size === 0 || st.size > 256 * 1024) continue;
-      selected.push({ name: f.name, abs, stamp: stampFromStat(st) });
-    } catch {
-      /* unreadable sibling: ignore */
-    }
-  }
-  const signature = siblingSignature(selected);
-  const cacheKey = `${normalizePathKey(path.resolve(dir))}\u0000${targetExt}\u0000${excludeBase}`;
-  const cached = siblingInference.get(cacheKey);
-  if (cached && cached.signature === signature) return { encoding: cached.encoding, eol: cached.eol };
+const MAX_PARENT_SIBLING_DEPTH = 3;
+const NORMALIZED_TMPDIR = normalizePathKey(path.resolve(os.tmpdir()));
 
-  const buffers: Buffer[] = [];
-  for (const s of selected) {
-    try {
-      buffers.push(readFileSync(s.abs));
-    } catch {
-      /* unreadable sibling: ignore */
-    }
-  }
-  const result = scoreSiblingBuffers(buffers);
-  storeSiblingInference(cacheKey, signature, result);
-  return result;
+function isBoundaryDir(dir: string): boolean {
+  return normalizePathKey(path.resolve(dir)) === NORMALIZED_TMPDIR;
 }
 
-/** Non-blocking sibling inference used on async read/write/edit hot paths. */
-async function inferFromSiblingsAsync(dir: string, targetExt: string, excludeBase: string): Promise<{ encoding: string; eol: NewFileLineEnding | null }> {
-  let entries: import("node:fs").Dirent[];
-  try {
-    entries = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return { encoding: "UTF-8", eol: null };
-  }
-  const files = selectSiblingEntries(entries, targetExt, excludeBase);
-  const statResults = await Promise.all(
-    files.map(async (f): Promise<SiblingCandidate | null> => {
-      const abs = path.join(dir, f.name);
-      try {
-        const st = await stat(abs);
-        if (st.size === 0 || st.size > 256 * 1024) return null;
-        return { name: f.name, abs, stamp: stampFromStat(st) };
-      } catch {
-        return null;
-      }
-    }),
-  );
-  const selected = statResults.filter((s): s is SiblingCandidate => s !== null);
-  const signature = siblingSignature(selected);
-  const cacheKey = `${normalizePathKey(path.resolve(dir))}\u0000${targetExt}\u0000${excludeBase}`;
-  const cached = siblingInference.get(cacheKey);
-  if (cached && cached.signature === signature) return { encoding: cached.encoding, eol: cached.eol };
+function hasGitRoot(dir: string): boolean {
+  try { return existsSync(path.join(dir, ".git")); } catch { return false; }
+}
 
-  const readResults = await Promise.all(
-    selected.map((s) => readFile(s.abs).catch(() => null)),
-  );
-  const buffers = readResults.filter((b) => b !== null);
-  const result = scoreSiblingBuffers(buffers);
-  storeSiblingInference(cacheKey, signature, result);
-  return result;
+/**
+ * Scan up to 16 sibling text files in `dir` (falling back up to 3 parent dirs for newly created/empty subdirectories)
+ * to infer the dominant encoding and line-ending style when creating a new file or adding non-ASCII text to a pure-ASCII file.
+ */
+function inferFromSiblings(dir: string, targetExt: string, excludeBase: string): { encoding: string; eol: NewFileLineEnding | null } {
+  let cur = path.resolve(dir);
+  for (let depth = 0; depth <= MAX_PARENT_SIBLING_DEPTH; depth++) {
+    if (depth > 0 && isBoundaryDir(cur)) break;
+    let entries: import("node:fs").Dirent[] | null = null;
+    try { entries = readdirSync(cur, { withFileTypes: true }); } catch { entries = null; }
+    if (entries) {
+      const files = selectSiblingEntries(entries, targetExt, depth === 0 ? excludeBase : "");
+      const selected: SiblingCandidate[] = [];
+      for (const f of files) {
+        const abs = path.join(cur, f.name);
+        try {
+          const st = statSync(abs);
+          if (st.size === 0 || st.size > 256 * 1024) continue;
+          selected.push({ name: f.name, abs, stamp: stampFromStat(st) });
+        } catch {
+          /* unreadable sibling: ignore */
+        }
+      }
+      if (selected.length > 0) {
+        const signature = siblingSignature(selected);
+        const cacheKey = `${normalizePathKey(cur)}\u0000${targetExt}\u0000${depth === 0 ? excludeBase : ""}`;
+        const cached = siblingInference.get(cacheKey);
+        if (cached && cached.signature === signature) return { encoding: cached.encoding, eol: cached.eol };
+        const buffers: Buffer[] = [];
+        for (const s of selected) {
+          try { buffers.push(readFileSync(s.abs)); } catch { /* unreadable sibling: ignore */ }
+        }
+        const result = scoreSiblingBuffers(buffers);
+        storeSiblingInference(cacheKey, signature, result);
+        return result;
+      }
+    }
+    if (hasGitRoot(cur)) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return { encoding: "UTF-8", eol: null };
+}
+
+/** Non-blocking sibling inference (with parent fallback for empty/new subdirectories) used on async hot paths. */
+async function inferFromSiblingsAsync(dir: string, targetExt: string, excludeBase: string): Promise<{ encoding: string; eol: NewFileLineEnding | null }> {
+  let cur = path.resolve(dir);
+  for (let depth = 0; depth <= MAX_PARENT_SIBLING_DEPTH; depth++) {
+    if (depth > 0 && isBoundaryDir(cur)) break;
+    let entries: import("node:fs").Dirent[] | null = null;
+    try { entries = await readdir(cur, { withFileTypes: true }); } catch { entries = null; }
+    if (entries) {
+      const files = selectSiblingEntries(entries, targetExt, depth === 0 ? excludeBase : "");
+      const statResults = await Promise.all(
+        files.map(async (f): Promise<SiblingCandidate | null> => {
+          const abs = path.join(cur, f.name);
+          try {
+            const st = await stat(abs);
+            if (st.size === 0 || st.size > 256 * 1024) return null;
+            return { name: f.name, abs, stamp: stampFromStat(st) };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      const selected = statResults.filter((s): s is SiblingCandidate => s !== null);
+      if (selected.length > 0) {
+        const signature = siblingSignature(selected);
+        const cacheKey = `${normalizePathKey(cur)}\u0000${targetExt}\u0000${depth === 0 ? excludeBase : ""}`;
+        const cached = siblingInference.get(cacheKey);
+        if (cached && cached.signature === signature) return { encoding: cached.encoding, eol: cached.eol };
+        const readResults = await Promise.all(selected.map((s) => readFile(s.abs).catch(() => null)));
+        const buffers = readResults.filter((b) => b !== null);
+        const result = scoreSiblingBuffers(buffers);
+        storeSiblingInference(cacheKey, signature, result);
+        return result;
+      }
+    }
+    if (hasGitRoot(cur)) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return { encoding: "UTF-8", eol: null };
 }
 
 // The verdict behind an adaptive rule, keyed by the very buffer it classified, so the read plan that
@@ -625,6 +659,12 @@ function validateConfig(parsed: Record<string, unknown>, where: string): { confi
     warnings.push(`${where}: shellGuard 只接受 "block"/"warn"/"off"，收到 ${JSON.stringify(parsed.shellGuard)}，已回退为 "block"`);
     merged.shellGuard = "block";
   }
+  if (parsed.locale === undefined || parsed.locale === "auto" || parsed.locale === "en" || parsed.locale === "zh-CN") {
+    merged.locale = parsed.locale;
+  } else {
+    warnings.push(`${where}: locale 只接受 "auto"/"en"/"zh-CN"，收到 ${JSON.stringify(parsed.locale)}，已回退为 "auto"`);
+    merged.locale = "auto";
+  }
   merged.newFileLineEnding = normalizeNewFileLineEnding(parsed.newFileLineEnding, where, warnings);
   if (parsed.bashFileDump === undefined) merged.bashFileDump = DEFAULTS.bashFileDump;
   else if (typeof parsed.bashFileDump !== "boolean") {
@@ -777,6 +817,7 @@ export function resolveFileRule(absFilePath: string, found: FoundConfig): Resolv
     newFileLineEnding: rule?.newFileLineEnding ?? config.newFileLineEnding ?? null,
     autoCommit: config.autoCommit === true,
     hashlines: config.hashlines === true,
+    locale: config.locale,
     warnings,
   };
 }

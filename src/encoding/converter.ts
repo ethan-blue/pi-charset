@@ -199,6 +199,78 @@ export function charListMessage(chars: string[]): string {
   return chars.map((c) => `${c} U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`).join(", ");
 }
 
+// Common LLM typographic characters that frequently fail Gate 1 in legacy CJK/single-byte files, mapped to ASCII-safe equivalents.
+const TYPO_SUGGESTIONS: Readonly<Record<number, string>> = {
+  0x00a0: " ",
+  0x2013: "-",
+  0x2014: "--",
+  0x2018: "'",
+  0x2019: "'",
+  0x201c: '"',
+  0x201d: '"',
+  0x2022: "-",
+  0x2026: "...",
+  0x2190: "<-",
+  0x2192: "->",
+  0x21d2: "=>",
+  0x2260: "!=",
+  0x2264: "<=",
+  0x2265: ">=",
+  0x00d7: "x",
+  0x00f7: "/",
+  0x2713: "[OK]",
+  0x2714: "[OK]",
+  0x2705: "[OK]",
+  0x2717: "[FAIL]",
+  0x2718: "[FAIL]",
+  0x274c: "[FAIL]",
+  0x26a0: "[WARN]",
+};
+
+export interface UnmappableDetail {
+  readonly char: string;
+  readonly codePoint: string;
+  readonly line: number;
+  readonly col: number;
+  readonly suggestion?: string;
+}
+
+/** Collect unmappable code points with their first 1-based line:col offset and safe ASCII replacement hint (if known). */
+export function unmappableDetails(text: string, encoding: string, max = 12): UnmappableDetail[] {
+  const out: UnmappableDetail[] = [];
+  const seen = new Set<string>();
+  let line = 1;
+  let col = 1;
+  for (const ch of text) {
+    if (ch === "\n") {
+      line++;
+      col = 1;
+      continue;
+    }
+    if (!seen.has(ch)) {
+      seen.add(ch);
+      if (!canEncodeChar(ch, encoding)) {
+        const cp = ch.codePointAt(0)!;
+        const codePoint = `U+${cp.toString(16).toUpperCase().padStart(4, "0")}`;
+        const suggestion = TYPO_SUGGESTIONS[cp];
+        out.push(suggestion !== undefined ? { char: ch, codePoint, line, col, suggestion } : { char: ch, codePoint, line, col });
+        if (out.length >= max) break;
+      }
+    }
+    col++;
+  }
+  return out;
+}
+
+export function formatUnmappableDetails(details: readonly UnmappableDetail[]): string {
+  return details
+    .map((d) => {
+      const hint = d.suggestion !== undefined ? ` (try ${JSON.stringify(d.suggestion)})` : "";
+      return `${d.char} ${d.codePoint} @L${d.line}:${d.col}${hint}`;
+    })
+    .join(", ");
+}
+
 /** Replace unmappable code points with \uXXXX escapes (surrogate pairs for astral code points). */
 export function escapeUnmappable(text: string, encoding: string): string {
   if (canEncodeAll(text, encoding)) return text;

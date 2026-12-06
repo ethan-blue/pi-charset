@@ -33,10 +33,14 @@
   "engines": {
     "node": ">=22.19.0"
   },
+  "bin": {
+    "pi-charset": "./tools/pi-charset-cli.mjs"
+  },
   "files": [
     "src",
     "skills",
     "prompts",
+    "schema/pi-charset.schema.json",
     "README.md",
     "README.zh-CN.md",
     "CHANGELOG.md",
@@ -47,7 +51,8 @@
     "docs/**/*.md",
     "docs/zh-CN/editing-plan-architecture.png",
     "examples",
-    "tools/scan-encoding.mjs"
+    "tools/scan-encoding.mjs",
+    "tools/pi-charset-cli.mjs"
   ],
   "publishConfig": {
     "access": "public"
@@ -60,6 +65,7 @@
     "verify": "npm run typecheck && npm run test && npm run check:release",
     "fixtures": "node test/fixtures/gen.ts",
     "scan": "node tools/scan-encoding.mjs",
+    "check:encoding": "node tools/pi-charset-cli.mjs check",
     "version": "node tools/sync-version.mjs && git add src/version.ts README.md README.zh-CN.md",
     "prepublishOnly": "npm run verify"
   },

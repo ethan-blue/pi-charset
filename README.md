@@ -131,13 +131,23 @@ Or create `.pi-charset.json` manually in the project root (JSONC comments suppor
 }
 ```
 
-### 3. Diagnostics
+### 3. Diagnostics, Recovery & CI Gate
 
 Run inside a Pi session:
 
 ```text
-/charset-status
-/charset-undo          # undo the latest write of this session (list | <序号> | <路径>)
+/charset-status                                   # Show version, active config, shellGuard, and undo journal
+/charset-explain <path>                           # Full decision trace (bytes, rule/override, BOM/EOL, project hints)
+/charset-normalize-eol <path> --to crlf|lf        # Safely unify mixed CRLF/LF preserving encoding & BOM (undoable)
+/charset-convert <path> --to UTF-8 [--bom]        # Controlled Gate-1/2 transcoding without disabling shellGuard (undoable)
+/charset-undo [list|b<batch>|#<id>|<path>]        # Undo the latest write or whole apply_patch batch
+```
+
+Run in CI or Git pre-commit hooks (uses the same `.pi-charset.json` rules, plus IDE autocomplete via [schema/pi-charset.schema.json](./schema/pi-charset.schema.json)):
+
+```bash
+npx pi-charset check --staged --strict-eol        # Fail CI/pre-commit on damaged bytes, mixed EOL, or encoding drift
+npx pi-charset hints                              # Show .editorconfig / .gitattributes / pom.xml / CMakeLists.txt hints
 ```
 
 ## Scope & Boundaries

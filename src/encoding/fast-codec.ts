@@ -316,13 +316,16 @@ export function fastDecodeDbcs(buf: Buffer, encoding: string): string | null {
   return c.icuDecoder.decode(buf);
 }
 
+const NON_ASCII_STR = /[^\x00-\x7f]/;
+
 /**
- * Flat Uint16Array DBCS encoder (~2.7x faster than iconv.encode and 50% less peak allocation).
+ * Flat Uint16Array DBCS encoder (~2.7x faster than iconv.encode and 50% less peak allocation; ~40x on ASCII).
  * Returns null if any character needs multi-codepoint sequences, 3/4-byte encoding, or fallback.
  */
 export function fastEncodeDbcs(text: string, encoding: string): Buffer | null {
   const c = compileDbcs(encoding);
   if (!c || c.hasEncodeSeq || !c.asciiIdentity) return null;
+  if (!NON_ASCII_STR.test(text)) return Buffer.from(text, "latin1");
   const bmp = getBmpEncodeTable(c);
   const len = text.length;
   const out = Buffer.allocUnsafe(len * 2);
@@ -424,6 +427,7 @@ export function fastCanEncodeAll(text: string, encoding: string): boolean | null
   }
   const c = compileDbcs(encoding);
   if (!c || c.hasEncodeSeq) return null;
+  if (c.asciiEncodable && !NON_ASCII_STR.test(text)) return true;
   const bits = c.bmpEncodable;
   const asciiOk = c.asciiEncodable;
   const len = text.length;

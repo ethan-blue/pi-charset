@@ -131,13 +131,23 @@ node tools/scan-encoding.mjs /path/to/project --init
 }
 ```
 
-### 3. 状态诊断
+### 3. 状态诊断、受控维护与 CI 门禁
 
 在 Pi 会话中执行：
 
 ```text
-/charset-status
-/charset-undo          # 撤销本会话最近一次写入（list | <序号> | <路径>）
+/charset-status                                   # 查看插件版本、生效配置、shellGuard 与撤销日志
+/charset-explain <路径>                           # 解释字节判定、命中 override、BOM/EOL 与项目线索
+/charset-normalize-eol <路径> --to crlf|lf        # 在保持原编码与 BOM 下安全统一混合换行（可撤销）
+/charset-convert <路径> --to UTF-8 [--bom]        # 带闸门 1/2 预检的受控转码（可撤销，无需关 shellGuard）
+/charset-undo [list|b<批次号>|#<序号>|<路径>]      # 撤销最近一次写入或整批 apply_patch
+```
+
+在 CI 或 Git pre-commit 中复用同一份 `.pi-charset.json` 规则做团队门禁（同时提供 [schema/pi-charset.schema.json](./schema/pi-charset.schema.json) 供 IDE 自动补全与校验）：
+
+```bash
+npx pi-charset check --staged --strict-eol        # 拦截损坏字节、混合换行或编码漂移
+npx pi-charset hints                              # 读取 .editorconfig / .gitattributes / pom.xml / CMakeLists.txt 线索
 ```
 
 ## 作用边界

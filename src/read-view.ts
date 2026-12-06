@@ -647,12 +647,31 @@ function matchJavaLine(
 const MAX_OUTLINE_ITEMS = 250;
 const MAX_OUTLINE_LINE_LEN = 140;
 
+export interface OutlineOptions {
+  /** Optional 1-based start line to paginate large outlines (>250 symbols). */
+  readonly offset?: number;
+  /** Optional maximum number of symbols to emit (clamped to MAX_OUTLINE_ITEMS). */
+  readonly limit?: number;
+  /** Optional compact encoding/EOL label (e.g. "GBK CRLF") surfaced in the outline header. */
+  readonly encodingLabel?: string;
+}
+
+interface OutlineHit {
+  readonly line: number;
+  readonly hash: string;
+  readonly display: string;
+  endLine?: number;
+}
+
 /**
- * Produce a compact, deterministic structural outline with `<line>:<2-hex>|` Hashline anchors.
- * Tracks multi-line comments, Python docstrings, Markdown fences, and multi-line signatures in O(N) time.
- * Falls back cleanly to a compact head sample if no declarations are detected.
+ * Produce a compact, deterministic structural outline with `<line>:<2-hex>|` Hashline anchors and exact `[..endLine]`
+ * block ranges for multi-line declarations. Supports offset/limit pagination on huge files.
  */
-export function buildFileOutline(text: string, filePath: string): { text: string; totalLines: number; symbols: number } {
+export function buildFileOutline(
+  text: string,
+  filePath: string,
+  opts?: OutlineOptions,
+): { text: string; totalLines: number; symbols: number } {
   const clean = stripLeadingBom(text);
   const spans = indexLines(clean);
   const totalLines = spans.length;
@@ -677,13 +696,32 @@ export function buildFileOutline(text: string, filePath: string): { text: string
   let mdFenceChar = "";
   let mdFenceLen = 0;
 
-  const hits: string[] = [];
+  const minLine = opts?.offset && opts.offset > 1 ? Math.floor(opts.offset) : 1;
+  const maxItems = opts?.limit && opts.limit >= 1 ? Math.min(Math.floor(opts.limit), MAX_OUTLINE_ITEMS) : MAX_OUTLINE_ITEMS;
+
+  const hits: OutlineHit[] = [];
+  const openBraces: { hit: OutlineHit; targetDepth: number; opened: boolean }[] = [];
+  const openPyBlocks: { hit: OutlineHit; indent: number }[] = [];
   let totalMatched = 0;
+  let totalVisible = 0;
 
   for (let i = 0; i < totalLines; i++) {
     const sp = spans[i];
     const body = clean.slice(sp.start, sp.bodyEnd);
     const trimmed = body.trimStart();
+
+    // Close Python indentation-scoped symbol ranges once indentation returns to <= header indent.
+    if (lang === "py" && trimmed && !trimmed.startsWith("#") && pyTriple === null && openPyBlocks.length > 0) {
+      const indent = body.length - trimmed.length;
+      while (openPyBlocks.length > 0 && indent <= openPyBlocks[openPyBlocks.length - 1].indent) {
+        const closed = openPyBlocks.pop()!;
+        let endLn = sp.line - 1;
+        while (endLn > closed.hit.line && clean.slice(spans[endLn - 1].start, spans[endLn - 1].bodyEnd).trim() === "") {
+          endLn--;
+        }
+        if (endLn > closed.hit.line) closed.hit.endLine = endLn;
+      }
+    }
 
     // Language-specific block-state updates run on every line (even long lines) so state never drifts.
     if (lang === "md") {
@@ -711,6 +749,20 @@ export function buildFileOutline(text: string, filePath: string): { text: string
       const scan = scanCStyleLine(body, trimmed, cState, lang);
       braceBefore = scan.braceBefore;
       inTypeScope = scan.inTypeScope;
+      // Update any open brace-delimited symbol ranges whose block just opened or closed on this line.
+      for (let k = openBraces.length - 1; k >= 0; k--) {
+        const ob = openBraces[k];
+        if (!ob.opened && cState.braceDepth > ob.targetDepth) {
+          ob.opened = true;
+        } else if (!ob.opened && cState.braceDepth === ob.targetDepth && trimmed.includes(";")) {
+          openBraces.splice(k, 1);
+          continue;
+        }
+        if (ob.opened && cState.braceDepth <= ob.targetDepth) {
+          if (sp.line > ob.hit.line) ob.hit.endLine = sp.line;
+          openBraces.splice(k, 1);
+        }
+      }
       if (scan.startedInBlock || !scan.hasCode) continue;
     }
 
@@ -779,27 +831,64 @@ export function buildFileOutline(text: string, filePath: string): { text: string
 
     if (matched) {
       totalMatched++;
-      if (hits.length < MAX_OUTLINE_ITEMS) {
-        const display = body.length > MAX_OUTLINE_LINE_LEN ? body.slice(0, MAX_OUTLINE_LINE_LEN - 1) + "…" : body;
-        hits.push(`${sp.line}:${lineHash(body)}|${display}`);
+      if (sp.line >= minLine) {
+        totalVisible++;
+        if (hits.length < maxItems) {
+          const display = body.length > MAX_OUTLINE_LINE_LEN ? body.slice(0, MAX_OUTLINE_LINE_LEN - 1) + "…" : body;
+          const hit: OutlineHit = { line: sp.line, hash: lineHash(body), display };
+          hits.push(hit);
+          if (usesCStyleComments) {
+            const openedOnLine = cState.braceDepth > braceBefore;
+            const hasSingleLineBody = !openedOnLine && body.includes("{") && body.includes("}");
+            if (!hasSingleLineBody && !trimmed.startsWith("#")) {
+              openBraces.push({ hit, targetDepth: braceBefore, opened: openedOnLine });
+            }
+          } else if (lang === "py") {
+            openPyBlocks.push({ hit, indent: body.length - trimmed.length });
+          }
+        }
       }
     }
   }
 
+  // Close any Python blocks reaching EOF.
+  if (lang === "py" && openPyBlocks.length > 0) {
+    let lastNonEmpty = totalLines;
+    while (lastNonEmpty > 1 && clean.slice(spans[lastNonEmpty - 1].start, spans[lastNonEmpty - 1].bodyEnd).trim() === "") {
+      lastNonEmpty--;
+    }
+    for (const ob of openPyBlocks) {
+      if (lastNonEmpty > ob.hit.line) ob.hit.endLine = lastNonEmpty;
+    }
+  }
+
+  const encTag = opts?.encodingLabel ? ` · ${opts.encodingLabel}` : "";
   if (hits.length === 0) {
+    if (minLine > 1 && totalMatched > 0) {
+      return {
+        text: `[outline: no symbols from L${minLine}..${totalLines} (${totalMatched} total symbols${encTag})]`,
+        totalLines,
+        symbols: totalMatched,
+      };
+    }
     // Fallback for plain data/prose files: emit first 10 lines with anchors so caller still gets orientation cheaply.
     const headCount = Math.min(10, totalLines);
+    const sample: string[] = [];
     for (let i = 0; i < headCount; i++) {
       const sp = spans[i];
       const body = clean.slice(sp.start, sp.bodyEnd);
       const display = body.length > MAX_OUTLINE_LINE_LEN ? body.slice(0, MAX_OUTLINE_LINE_LEN - 1) + "…" : body;
-      hits.push(`${sp.line}:${lineHash(body)}|${display}`);
+      sample.push(`${sp.line}:${lineHash(body)}|${display}`);
     }
-    const footer = totalLines > headCount ? `\n[outline: no symbols in ${totalLines} lines; showing L1..${headCount}. Use ranges or offset/limit.]` : "";
-    return { text: hits.join("\n") + footer, totalLines, symbols: 0 };
+    const footer = totalLines > headCount ? `\n[outline: no symbols in ${totalLines} lines${encTag}; showing L1..${headCount}. Use ranges or offset/limit.]` : "";
+    return { text: sample.join("\n") + footer, totalLines, symbols: 0 };
   }
 
-  const extra = totalMatched > hits.length ? `\n... (${totalMatched - hits.length} more symbols omitted)` : "";
-  const header = `[outline: ${totalLines} lines, ${totalMatched} symbols; use read(ranges) or edit(hashlines)]`;
-  return { text: `${header}\n${hits.join("\n")}${extra}`, totalLines, symbols: totalMatched };
+  const formatted = hits.map((h) => `${h.line}:${h.hash}|${h.display}${h.endLine ? `  [..${h.endLine}]` : ""}`);
+  const omitted = totalVisible - hits.length;
+  const nextOffset = omitted > 0 ? hits[hits.length - 1].line + 1 : 0;
+  const extra = omitted > 0 ? `\n... (${omitted} more symbols omitted; pass offset=${nextOffset})` : "";
+  const rangeTag = minLine > 1 ? ` from L${minLine}` : "";
+  const header = `[outline: ${totalLines} lines, ${totalMatched} symbols${rangeTag}${encTag}; use read(ranges) or edit(hashlines)]`;
+  return { text: `${header}\n${formatted.join("\n")}${extra}`, totalLines, symbols: totalMatched };
 }

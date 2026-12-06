@@ -10,7 +10,7 @@ import type {
   ReadOperations,
   WriteOperations,
 } from "@earendil-works/pi-coding-agent";
-import { clearConfigCache, configGeneration, CONFIG_FILENAME, invalidateSiblingInference, type ResolvedConfig } from "./config";
+import { clearConfigCache, configGeneration, CONFIG_FILENAME, invalidateSiblingInference, resolveLocale, type LocaleMode, type ResolvedConfig } from "./config";
 import { effectiveRuleFor, resolveReadPlan, resolveWritePlan, type WritePlan } from "./resolve";
 import { normalizePathKey } from "./path-key";
 import {
@@ -19,12 +19,15 @@ import {
   decodeToUtf8,
   encodeFromUtf8,
   escapeUnmappable,
+  formatUnmappableDetails,
   isGBEncoding,
   isWellFormed,
   normalizeEncoding,
   unmappableChars,
+  unmappableDetails,
 } from "./encoding/converter";
-import { classifyBuffer, containsNul, describeVerdict, invalidateClassifyCache, type Verdict } from "./encoding/classify";
+import { classifyBuffer, containsNul, describeVerdict, invalidateClassifyCache, type Kind, type Verdict } from "./encoding/classify";
+import { sameFileStamp, stampFromStat, type FileStamp } from "./encoding/file-stamp";
 import { fastCanEncodeAll, fastDecodeDbcs, hasCombiningSequences, spliceEditedBytes } from "./encoding/fast-codec";
 import {
   detectLineEndingKind,
@@ -77,6 +80,7 @@ export async function rememberObserved(absPath: string, bytes: Buffer, scope: Re
 export function clearReadBaselines(scope = defaultReadScope): void {
   scope.baselines.clear();
   scope.epoch++;
+  clearDecodedReadCache();
 }
 
 async function canonicalTarget(absPath: string): Promise<string> {
@@ -89,15 +93,115 @@ async function canonicalTarget(absPath: string): Promise<string> {
 const baselineKey = async (absPath: string) => normalizePathKey(await canonicalTarget(absPath));
 const sha1 = (buf: Buffer) => createHash("sha1").update(buf).digest("hex");
 
-function mixedLineEndingError(absPath: string): Error {
+export interface ReadFileMeta {
+  readonly encoding: string;
+  readonly kind: Kind;
+  readonly bom: boolean;
+  readonly lineEnding: LineEndingKind;
+  readonly transcoded: boolean;
+}
+
+interface DecodedReadEntry {
+  readonly stamp: FileStamp;
+  readonly configGen: number;
+  readonly utf8Buf: Buffer;
+  readonly rawSha1: string;
+  readonly key: string;
+  readonly meta: ReadFileMeta;
+  readonly warnings: readonly string[];
+  readonly note: string | null;
+}
+
+// Bounded 16 MiB decoded-read cache validated by nanosecond FileStamp + configGeneration().
+// Eliminates redundant disk reads, classification, DBCS decoding, and SHA-1 hashing on repeated reads of unchanged files.
+const MAX_READ_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_SINGLE_READ_CACHE_BYTES = 4 * 1024 * 1024;
+const decodedReadCache = new Map<string, DecodedReadEntry>();
+let decodedReadCacheBytes = 0;
+
+export function clearDecodedReadCache(): void {
+  decodedReadCache.clear();
+  decodedReadCacheBytes = 0;
+}
+
+export function decodedReadCacheStats(): { entries: number; bytes: number } {
+  return { entries: decodedReadCache.size, bytes: decodedReadCacheBytes };
+}
+
+function invalidateDecodedReadCache(absPath: string): void {
+  const k = normalizePathKey(path.resolve(absPath));
+  const prev = decodedReadCache.get(k);
+  if (prev) {
+    decodedReadCacheBytes -= prev.utf8Buf.length;
+    decodedReadCache.delete(k);
+  }
+}
+
+function stashDecodedRead(cacheKey: string, entry: DecodedReadEntry): void {
+  const size = entry.utf8Buf.length;
+  if (size > MAX_SINGLE_READ_CACHE_BYTES) return;
+  const prev = decodedReadCache.get(cacheKey);
+  if (prev) {
+    decodedReadCacheBytes -= prev.utf8Buf.length;
+    decodedReadCache.delete(cacheKey);
+  }
+  while (decodedReadCacheBytes + size > MAX_READ_CACHE_BYTES && decodedReadCache.size > 0) {
+    const oldestKey = decodedReadCache.keys().next().value!;
+    decodedReadCacheBytes -= decodedReadCache.get(oldestKey)!.utf8Buf.length;
+    decodedReadCache.delete(oldestKey);
+  }
+  decodedReadCache.set(cacheKey, entry);
+  decodedReadCacheBytes += size;
+}
+
+function mixedLineEndingError(absPath: string, locale?: LocaleMode): Error {
+  if (resolveLocale(locale) === "en") {
+    return new Error(
+      `[MIXED_EOL; not_applied] Refused to write ${absPath}: file contains mixed CRLF and LF line endings. ` +
+        `Run /charset-normalize-eol ${absPath} --to crlf|lf before editing.`,
+    );
+  }
   return new Error(
-    `拒写 ${absPath}：文件同时包含 CRLF 与 LF（混合换行）。` +
+    `[MIXED_EOL; not_applied] 拒写 ${absPath}：文件同时包含 CRLF 与 LF（混合换行）。` +
       `直接写入会将全文行尾统一，已拒绝修改；文件仍可正常读取。` +
-      `请先使用编辑器或 dos2unix/unix2dos 统一换行后再修改。`,
+      `请先执行 /charset-normalize-eol ${absPath} --to crlf|lf（或使用编辑器）统一换行后再修改。`,
   );
 }
 
-async function readAsUtf8Buffer(absPath: string, opts?: { observe?: (key: string, hash: string) => void; notify?: (note: string) => void }): Promise<Buffer> {
+async function readAsUtf8Buffer(
+  absPath: string,
+  opts?: {
+    observe?: (key: string, hash: string) => void;
+    notify?: (note: string) => void;
+    onMeta?: (meta: ReadFileMeta) => void;
+  },
+): Promise<Buffer> {
+  const cacheKey = normalizePathKey(path.resolve(absPath));
+  const curGen = configGeneration();
+  let curStamp: FileStamp | null = null;
+  try {
+    const st = await stat(absPath, { bigint: true });
+    if (st.isFile()) curStamp = stampFromStat(st);
+  } catch {
+    curStamp = null;
+  }
+
+  const cached = curStamp ? decodedReadCache.get(cacheKey) : undefined;
+  if (
+    cached &&
+    curStamp &&
+    cached.configGen === curGen &&
+    sameFileStamp(cached.stamp, curStamp) &&
+    (curStamp.size >= 64 * 1024 || Date.now() - curStamp.mtimeMs >= 50)
+  ) {
+    const notify = opts?.notify ?? ((note: string) => pushEncodingNote(absPath, note));
+    for (const warning of cached.warnings) notify(warning);
+    if (cached.note) notify(cached.note);
+    if (opts?.observe) opts.observe(cached.key, cached.rawSha1);
+    opts?.onMeta?.(cached.meta);
+    return cached.utf8Buf;
+  }
+
   const raw = await readFile(absPath);
   if (detectSupportedImageMimeType(raw)) return raw;
 
@@ -106,9 +210,46 @@ async function readAsUtf8Buffer(absPath: string, opts?: { observe?: (key: string
   for (const warning of plan.warnings) notify(warning);
   if (plan.note) notify(plan.note);
   if (plan.verdict.kind === "binary") return raw;
-  if (opts?.observe) opts.observe(await baselineKey(absPath), sha1(raw));
-  if (plan.encoding === "UTF-8" || plan.encoding === "BINARY" || plan.encoding === "UNKNOWN") return raw;
-  return Buffer.from(decodeToUtf8(raw, plan.encoding), "utf-8");
+
+  const key = await baselineKey(absPath);
+  const rawSha1 = sha1(raw);
+  if (opts?.observe) opts.observe(key, rawSha1);
+  const utf8Buf =
+    plan.encoding === "UTF-8" || plan.encoding === "BINARY" || plan.encoding === "UNKNOWN"
+      ? raw
+      : Buffer.from(decodeToUtf8(raw, plan.encoding), "utf-8");
+  const meta: ReadFileMeta = {
+    encoding: plan.encoding,
+    kind: plan.verdict.kind,
+    bom: plan.verdict.bom,
+    lineEnding: detectLineEndingKind(raw, plan.verdict.encoding),
+    transcoded: plan.transcoded,
+  };
+  opts?.onMeta?.(meta);
+  if (curStamp && curStamp.size === raw.length && !plan.rule.adaptive) {
+    stashDecodedRead(cacheKey, {
+      stamp: curStamp,
+      configGen: configGeneration(),
+      utf8Buf,
+      rawSha1,
+      key,
+      meta,
+      warnings: plan.warnings,
+      note: plan.note,
+    });
+  } else if (curStamp && curStamp.size === raw.length && plan.verdict.kind !== "ascii") {
+    stashDecodedRead(cacheKey, {
+      stamp: curStamp,
+      configGen: configGeneration(),
+      utf8Buf,
+      rawSha1,
+      key,
+      meta,
+      warnings: plan.warnings,
+      note: plan.note,
+    });
+  }
+  return utf8Buf;
 }
 
 function isNotFound(e: unknown): boolean {
@@ -116,14 +257,21 @@ function isNotFound(e: unknown): boolean {
 }
 
 /** Replacing a hard-linked path with a fresh inode would silently leave the other names on stale content. */
-function hardLinkError(absPath: string, nlink: number): Error {
+function hardLinkError(absPath: string, nlink: number, locale?: LocaleMode): Error {
+  if (resolveLocale(locale) === "en") {
+    return new Error(
+      `[HARDLINK_REFUSED; not_applied] Refused to write ${absPath}: file has ${nlink} hard links; atomic replacement would detach sibling links.`,
+    );
+  }
   return new Error(
-    `拒写 ${absPath}：该文件有 ${nlink} 个硬链接。替换会断开与其他路径名的关联，已拒绝写入。请直接修改原文件或先解除硬链接。`,
+    `[HARDLINK_REFUSED; not_applied] 拒写 ${absPath}：该文件有 ${nlink} 个硬链接。替换会断开与其他路径名的关联，已拒绝写入。请直接修改原文件或先解除硬链接。`,
   );
 }
 
-const symlinkError = (absPath: string) =>
-  new Error(`拒写 ${absPath}：该路径为符号链接（symlink）。为防止替换符号链接本身或引发安全竞态，已拒绝写入。请直接对目标文件进行修改。`);
+const symlinkError = (absPath: string, locale?: LocaleMode) =>
+  resolveLocale(locale) === "en"
+    ? new Error(`[SYMLINK_REFUSED; not_applied] Refused to write ${absPath}: path is a symbolic link. Edit the link target directly.`)
+    : new Error(`[SYMLINK_REFUSED; not_applied] 拒写 ${absPath}：该路径为符号链接（symlink）。为防止替换符号链接本身或引发安全竞态，已拒绝写入。请直接对目标文件进行修改。`);
 
 /** Read the target file once prior to writing (returns null if the file does not exist yet). Rejects symlinks. */
 async function readExistingOrNull(absPath: string): Promise<Buffer | null> {
@@ -139,19 +287,34 @@ async function readExistingOrNull(absPath: string): Promise<Buffer | null> {
   }
 }
 
-function gate1Message(absPath: string, bad: string[], enc: string, strategy: string): string {
-  const list = charListMessage(bad.slice(0, 12));
-  const more = bad.length > 12 ? `…共 ${bad.length} 个不同字符` : "";
+function gate1Message(
+  absPath: string,
+  text: string,
+  bad: string[],
+  enc: string,
+  strategy: string,
+  locale?: LocaleMode,
+): string {
+  const details = unmappableDetails(text, enc, 12);
+  const list = details.length > 0 ? formatUnmappableDetails(details) : charListMessage(bad.slice(0, 12));
+  const more = bad.length > 12 ? (resolveLocale(locale) === "en" ? `... (${bad.length} distinct chars)` : `…共 ${bad.length} 个不同字符`) : "";
   const isGb = isGBEncoding(enc);
   const isGb18030 = normalizeEncoding(enc) === "GB18030";
 
+  if (resolveLocale(locale) === "en") {
+    const suggestion = isGb && !isGb18030
+      ? `Replace unsupported chars, or set "writeEncoding" to "GB18030" or "UTF-8".`
+      : `Replace unsupported chars, or set "writeEncoding" to "UTF-8".`;
+    return `[GATE1_UNMAPPABLE; not_applied] Refused to write ${absPath}: ${enc} cannot represent ${list}${more}. ${suggestion} (unmappable="${strategy}")`;
+  }
+
   let suggestion: string;
   if (isGb && !isGb18030) {
-    suggestion = `建议将该目录或 pattern 的 "writeEncoding" 改为 "GB18030"（GBK 超集，原 GBK 字节保持不变）或 "UTF-8"。`;
+    suggestion = `建议替换上述字符，或将该目录/pattern 的 "writeEncoding" 改为 "GB18030"（GBK 超集，原 GBK 字节保持不变）或 "UTF-8"。`;
   } else if (isGb18030) {
-    suggestion = `建议将 "writeEncoding" 改为 "UTF-8"。`;
+    suggestion = `建议替换上述字符，或将 "writeEncoding" 改为 "UTF-8"。`;
   } else {
-    suggestion = `建议将 "writeEncoding" 改为可覆盖上述码点的编码（如 UTF-8 或 GB18030）。`;
+    suggestion = `建议替换上述字符，或将 "writeEncoding" 改为可覆盖上述码点的编码（如 UTF-8 或 GB18030）。`;
   }
 
   const stratOptions =
@@ -160,7 +323,7 @@ function gate1Message(absPath: string, bad: string[], enc: string, strategy: str
       : `（当前 unmappable="${strategy}"；也可设为 "escape" 转为 \\uXXXX）`;
 
   return (
-    `闸门 1 拒写 ${absPath}：目标编码 ${enc} 无法表示以下内容（写出将变为 '?'）：` +
+    `[GATE1_UNMAPPABLE; not_applied] 闸门 1 拒写 ${absPath}：目标编码 ${enc} 无法表示以下内容（写出将变为 '?'）：` +
     `${list}${more}。${suggestion}${stratOptions}`
   );
 }
@@ -172,6 +335,7 @@ function applyGate1(
 ): { encoding: string; text: string; note: string | null } {
   const enc = plan.encoding!;
   const strategy = plan.rule?.unmappable ?? "error";
+  const locale = plan.rule?.locale;
   if (canEncodeAll(text, enc)) return { encoding: enc, text, note: null };
   const bad = unmappableChars(text, enc);
   if (bad.length === 0) return { encoding: enc, text, note: null };
@@ -195,9 +359,9 @@ function applyGate1(
           `本次已升为 GB18030 写出`,
       };
     }
-    throw new Error(gate1Message(absPath, unmappableChars(text, "GB18030"), "GB18030", strategy));
+    throw new Error(gate1Message(absPath, text, unmappableChars(text, "GB18030"), "GB18030", strategy, locale));
   }
-  throw new Error(gate1Message(absPath, bad, enc, strategy));
+  throw new Error(gate1Message(absPath, text, bad, enc, strategy, locale));
 }
 
 function encodeForWrite(
@@ -213,7 +377,7 @@ function encodeForWrite(
   // Unified line ending handling across all encodings
   const kind: LineEndingKind | null =
     prevRaw === null ? null : detectLineEndingKind(prevRaw, plan.verdict?.encoding ?? encoding);
-  if (kind === "MIXED") throw mixedLineEndingError(absPath);
+  if (kind === "MIXED") throw mixedLineEndingError(absPath, plan.rule?.locale);
   let restored = body;
   if (kind === "CRLF" || kind === "LF") {
     restored = restoreLineEndings(body, kind);
@@ -224,9 +388,11 @@ function encodeForWrite(
   const upper = encoding.toUpperCase();
   if (!isWellFormed(restored)) {
     throw new Error(
-      upper === "UTF-8"
-        ? `拒写 ${absPath}：内容含孤立 UTF-16 代理项，UTF-8 编码会产生 U+FFFD，已拒绝落盘。`
-        : `拒写 ${absPath}：内容含孤立 UTF-16 代理项，已拒绝落盘。`,
+      resolveLocale(plan.rule?.locale) === "en"
+        ? `[INVALID_UNICODE; not_applied] Refused to write ${absPath}: content contains lone UTF-16 surrogates.`
+        : upper === "UTF-8"
+          ? `[INVALID_UNICODE; not_applied] 拒写 ${absPath}：内容含孤立 UTF-16 代理项，UTF-8 编码会产生 U+FFFD，已拒绝落盘。`
+          : `[INVALID_UNICODE; not_applied] 拒写 ${absPath}：内容含孤立 UTF-16 代理项，已拒绝落盘。`,
     );
   }
   if (upper === "UTF-8") {
@@ -327,7 +493,8 @@ async function writeEncodedLocked(
   // Single pre-write disk read shared across plan resolution, line-ending detection, and SHA-1 baseline check.
   const prevRaw = await readExistingOrNull(absPath);
   const plan = await resolveWritePlan(absPath, utf8content, prevRaw);
-  if (plan.reject) throw new Error(plan.reject);
+  const locale = plan.rule?.locale;
+  if (plan.reject) throw new Error(`[GATE3_REJECTED; not_applied] ${plan.reject}`);
   for (const w of plan.warnings) pushEncodingNote(absPath, w);
 
   const g1 = applyGate1(plan, utf8content, absPath);
@@ -339,13 +506,16 @@ async function writeEncodedLocked(
   if (remembered !== undefined) {
     if (prevRaw === null) {
       throw new Error(
-        `拒写 ${absPath}：文件自上次读取后已被外部删除。请重新确认后再操作。`,
+        resolveLocale(locale) === "en"
+          ? `[STALE_READ; not_applied] Refused to write ${absPath}: file was deleted externally after the last read.`
+          : `[STALE_READ; not_applied] 拒写 ${absPath}：文件自上次读取后已被外部删除。请重新确认后再操作。`,
       );
     }
     if (sha1(prevRaw) !== remembered) {
       throw new Error(
-        `拒写 ${absPath}：文件自上次读取后已被外部修改（磁盘内容与读取基线不一致）。` +
-          `请重新读取该文件后再修改。`,
+        resolveLocale(locale) === "en"
+          ? `[STALE_READ; not_applied] Refused to write ${absPath}: file was modified externally since the last read. Re-read before writing.`
+          : `[STALE_READ; not_applied] 拒写 ${absPath}：文件自上次读取后已被外部修改（磁盘内容与读取基线不一致）。请重新读取该文件后再修改。`,
       );
     }
   }
@@ -356,7 +526,7 @@ async function writeEncodedLocked(
     await seam.writeBytes(absPath, bytes, prevRaw);
   } catch (e) {
     throw new Error(
-      `写入 ${absPath} 失败：${(e as Error).message}。磁盘当前状态未验证，请重新读取确认后再重试。` +
+      `[WRITE_FAILED; unknown] 写入 ${absPath} 失败：${(e as Error).message}。磁盘当前状态未验证，请重新读取确认后再重试。` +
         `${g1.note ? `（${g1.note}）` : ""}`,
     );
   }
@@ -366,7 +536,7 @@ async function writeEncodedLocked(
     const problem = await verifyWritten(absPath, bytes, text, g1.encoding, plan.rule, bomLen, provenLossless);
     if (problem) {
       throw new Error(
-        `闸门 2（写后自校验）失败：${problem}。` +
+        `[GATE2_VERIFY_FAILED; unknown] 闸门 2（写后自校验）失败：${problem}。` +
           (existed
             ? `磁盘内容与本次写入不一致（可能被其它进程改写，外部修改冲突），已保留磁盘现状（未回滚）；请重新读取后决定。`
             : `文件写前不存在，已保留写出的内容供检查（未删除）；请读取核对后决定。`) +
@@ -389,9 +559,10 @@ export async function prepareNewFileWrite(absPath: string, utf8content: string) 
   return { plan, g1, ...encoded };
 }
 
-/** Invalidate every path-scoped cache (classify, directory sibling inference, and config if .pi-charset.json changed). */
+/** Invalidate every path-scoped cache (classify, decoded-read, sibling inference, and config if .pi-charset.json changed). */
 export function invalidatePathCaches(absPath: string): void {
   invalidateClassifyCache(absPath);
+  invalidateDecodedReadCache(absPath);
   invalidateSiblingInference(path.dirname(absPath));
   if (path.basename(absPath) === CONFIG_FILENAME) {
     clearConfigCache();
@@ -409,9 +580,10 @@ export function afterWrite(absPath: string, written: Buffer | null, scope: ReadS
 export function makeReadOperations(
   observe: (key: string, hash: string) => void = (key, hash) => recordBaseline(defaultReadScope, key, hash),
   notify?: (note: string) => void,
+  onMeta?: (meta: ReadFileMeta) => void,
 ): ReadOperations {
   return {
-    readFile: (absPath) => readAsUtf8Buffer(absPath, { observe, notify }),
+    readFile: (absPath) => readAsUtf8Buffer(absPath, { observe, notify, onMeta }),
     access: (absPath) => access(absPath, constants.R_OK),
     detectImageMimeType: detectSupportedImageMimeTypeFromFile,
   };
@@ -681,8 +853,11 @@ export async function prepareEdit(absPath: string, edits: readonly EditReplaceme
   return prepareEditWithPlan(absPath, (before) => planEdits(before, edits), scope);
 }
 
-const unencodableEditError = (sample: string, encoding: string) =>
-  new EditError("UNENCODABLE", `Not lossless in ${encoding}: ${charListMessage(unmappableChars(sample, encoding).slice(0, 12))}`);
+const unencodableEditError = (sample: string, encoding: string) => {
+  const details = unmappableDetails(sample, encoding, 12);
+  const formatted = details.length > 0 ? formatUnmappableDetails(details) : charListMessage(unmappableChars(sample, encoding).slice(0, 12));
+  return new EditError("UNENCODABLE", `Not lossless in ${encoding}: ${formatted}`);
+};
 
 function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
@@ -735,7 +910,7 @@ export function prepareEditOutput(snapshot: FileSnapshot, plan: PlannedText) {
     fastEnc = fastCanEncodeAll(plan.after, snapshot.encoding);
   }
   if (fastEnc === false) {
-    throw unencodableEditError(combining ? plan.after : plan.ranges.map((r) => r.text).join(""), snapshot.encoding);
+    throw unencodableEditError(plan.after, snapshot.encoding);
   }
   // When every scalar value is proven encodable without combining sequences, splice untouched regions
   // directly from snapshot.raw via C++ memcpy and encode only the changed ranges.

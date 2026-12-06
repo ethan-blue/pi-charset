@@ -147,37 +147,53 @@ export async function executeApplyPatch(
       throw new EditError("STALE_PLAN", "Session changed before apply_patch execution.");
     }
 
-    // Phase 1: Validate every file completely in memory. Any error aborts with zero disk mutations.
+    // Phase 1: Validate every file completely in memory and aggregate failures so multi-file errors fix in one turn.
     const staged: PreparedPatchOp[] = [];
+    const preflightErrors: { path: string; error: unknown }[] = [];
     for (const { op, absPath, destAbsPath } of resolvedOps) {
       checkEditAbort(signal);
-      if (op.type === "add") {
-        await assertPathAbsent(absPath);
-        const prepared = await prepareNewFileWrite(absPath, op.content);
-        staged.push({ kind: "add", displayPath: op.path, absPath, key: await canonicalKey(absPath), prepared });
-      } else if (op.type === "delete") {
-        const snapshot = await loadSnapshot(absPath, scope);
-        staged.push({ kind: "delete", displayPath: op.path, absPath: snapshot.absPath, snapshot });
-      } else if (destAbsPath) {
-        await assertPathAbsent(destAbsPath);
-        const prepared = await prepareEditWithPlan(absPath, plannerForPatchOp(op), scope);
-        const { diff } = buildEditDiff(op.moveTo!, prepared.plan);
-        staged.push({
-          kind: "move",
-          displayPath: op.path,
-          moveToDisplay: op.moveTo!,
-          absPath: prepared.snapshot.absPath,
-          destAbsPath,
-          destKey: await canonicalKey(destAbsPath),
-          prepared,
-          diff,
-          isHashline: !!op.hashlines,
-        });
-      } else {
-        const prepared = await prepareEditWithPlan(absPath, plannerForPatchOp(op), scope);
-        const { diff } = buildEditDiff(op.path, prepared.plan);
-        staged.push({ kind: "update", displayPath: op.path, absPath: prepared.snapshot.absPath, prepared, diff, isHashline: !!op.hashlines });
+      try {
+        if (op.type === "add") {
+          await assertPathAbsent(absPath);
+          const prepared = await prepareNewFileWrite(absPath, op.content);
+          staged.push({ kind: "add", displayPath: op.path, absPath, key: await canonicalKey(absPath), prepared });
+        } else if (op.type === "delete") {
+          const snapshot = await loadSnapshot(absPath, scope);
+          staged.push({ kind: "delete", displayPath: op.path, absPath: snapshot.absPath, snapshot });
+        } else if (destAbsPath) {
+          await assertPathAbsent(destAbsPath);
+          const prepared = await prepareEditWithPlan(absPath, plannerForPatchOp(op), scope);
+          const { diff } = buildEditDiff(op.moveTo!, prepared.plan);
+          staged.push({
+            kind: "move",
+            displayPath: op.path,
+            moveToDisplay: op.moveTo!,
+            absPath: prepared.snapshot.absPath,
+            destAbsPath,
+            destKey: await canonicalKey(destAbsPath),
+            prepared,
+            diff,
+            isHashline: !!op.hashlines,
+          });
+        } else {
+          const prepared = await prepareEditWithPlan(absPath, plannerForPatchOp(op), scope);
+          const { diff } = buildEditDiff(op.path, prepared.plan);
+          staged.push({ kind: "update", displayPath: op.path, absPath: prepared.snapshot.absPath, prepared, diff, isHashline: !!op.hashlines });
+        }
+      } catch (err) {
+        preflightErrors.push({ path: op.path, error: err });
       }
+    }
+    if (preflightErrors.length === 1) throw preflightErrors[0].error;
+    if (preflightErrors.length > 1) {
+      const first = preflightErrors[0].error;
+      const code = first instanceof EditError ? first.code : "INVALID_INPUT";
+      const summary = preflightErrors
+        .slice(0, 8)
+        .map(({ path: p, error }) => `- ${p}: ${error instanceof Error ? error.message : String(error)}`)
+        .join("\n");
+      const more = preflightErrors.length > 8 ? `\n... (${preflightErrors.length - 8} more file errors)` : "";
+      throw new EditError(code, `Pre-flight failed for ${preflightErrors.length} file(s); zero files modified:\n${summary}${more}`);
     }
 
     // Phase 2: Commit validated changes atomically per file under one shared undo batchId so a single

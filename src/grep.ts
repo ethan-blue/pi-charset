@@ -175,7 +175,7 @@ export function buildEncodingPasses(found: FoundConfig | null, pattern: string, 
   }
   const { config } = found;
   const declared = new Set<string>();
-  const add = (name: string | undefined | null) => {
+  const add = (name: string | undefined | null, forced = false) => {
     if (!name) return;
     let n: string | null = null;
     try {
@@ -185,15 +185,19 @@ export function buildEncodingPasses(found: FoundConfig | null, pattern: string, 
     }
     if (!n) return;
     if (n.toUpperCase() === "UTF-8") return;
-    if (isSingleByteEncoding(n)) return;
+    // Single-byte encodings (ISO-8859-1, windows-1252) only enter passes when explicitly declared with force:true
+    // and the pattern can be represented in that codepage.
+    if (isSingleByteEncoding(n)) {
+      if (!forced || (!regex && !canEncodeAll(pattern, n))) return;
+    }
     declared.add(n.toUpperCase());
   };
   add(config.sourceEncoding);
   add(config.writeEncoding);
   for (const c of config.autoCandidates ?? []) add(c);
   for (const ov of config.overrides ?? []) {
-    add(ov.encoding);
-    add(ov.writeEncoding);
+    add(ov.encoding, ov.force === true);
+    add(ov.writeEncoding, ov.force === true);
     for (const c of ov.autoCandidates ?? []) add(c);
   }
   const hasSuperset = declared.has(GB_SUPERSET);

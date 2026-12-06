@@ -4,6 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CONFIG_FILENAME } from "./config";
+import { detectProjectHints } from "./maintenance";
 
 export const PRESET_TEMPLATES = ["embedded-c", "legacy-java-web", "mixed-repo", "all-utf8"] as const;
 export type PresetTemplate = (typeof PRESET_TEMPLATES)[number];
@@ -129,10 +130,14 @@ export async function runCharsetInit(cwd: string, rawArgs = ""): Promise<Scaffol
 
   const { code, stdout, stderr } = await runNodeScript(SCANNER_SCRIPT, scriptArgs, cwd);
   const combined = [stdout.trim(), stderr.trim()].filter(Boolean).join("\n");
+  const hints = detectProjectHints(cwd);
+  const hintLine = hints.length ? `\n[项目线索] ${hints.map((h) => `${h.source}: ${h.detail}`).join("；")}` : "";
   const wroteFile = code === 0 && !dryRun && existsSync(target);
   return {
     ok: code === 0,
-    text: wroteFile ? `${combined}\n配置缓存已刷新，当前会话已立即生效。` : combined || "扫描未返回输出。",
+    text: wroteFile
+      ? `${combined}${hintLine}\n配置缓存已刷新，当前会话已立即生效。`
+      : (combined ? `${combined}${hintLine}` : "扫描未返回输出。"),
     wroteFile,
   };
 }

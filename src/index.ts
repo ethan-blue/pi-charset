@@ -13,6 +13,7 @@ import {
   makeWriteOperations,
   createReadScope,
   clearReadBaselines,
+  type ReadFileMeta,
 } from "./operations";
 import { createEncodingGrepDefinition } from "./grep";
 import { createCharsetEditDefinition, resolveEditPath, resolveReadPathCompat } from "./edit/tool";
@@ -28,6 +29,7 @@ import { evaluateShellGuard } from "./shell-guard";
 import { systemNoteFor } from "./sysnote";
 import { clearEncodingNotes, drainEncodingNotes, drainShellNotes, pushEncodingNote, notesToSuffix } from "./notify";
 import { runCharsetInit, runCharsetScan, PRESET_TEMPLATES } from "./scaffold";
+import { convertFileEncoding, explainFileEncoding, normalizeFileLineEndings } from "./maintenance";
 import { journalEntries, undoWrite, UNDO_USAGE } from "./journal";
 import { PLUGIN_VERSION } from "./version";
 
@@ -71,6 +73,19 @@ function normalizeWriteArgs(raw: unknown): Record<string, unknown> | undefined {
   return copy;
 }
 
+function formatCharsetBadge(meta: ReadFileMeta | undefined): string | undefined {
+  if (!meta) return undefined;
+  const isPlainUtf8 = (meta.encoding === "UTF-8" && !meta.bom) && (meta.lineEnding === "LF" || meta.lineEnding === "NONE");
+  if (isPlainUtf8) return undefined;
+  const parts = [meta.encoding + (meta.bom ? " BOM" : "")];
+  if (meta.lineEnding !== "NONE") parts.push(meta.lineEnding);
+  return parts.join(" · ");
+}
+
+function tokenizeCommandArgs(raw: string): string[] {
+  return (raw.trim().match(/(?:"[^"]*"|'[^']*'|[^\s]+)+/g) ?? []).map((t) => t.replace(/^["']|["']$/g, ""));
+}
+
 export default function (pi: ExtensionAPI) {
   const cwd = process.cwd();
 
@@ -99,10 +114,12 @@ export default function (pi: ExtensionAPI) {
     async execute(...args: Parameters<typeof read.execute>) {
       const epoch = scope.epoch;
       let observed: { key: string; version: string } | undefined;
+      let fileMeta: ReadFileMeta | undefined;
       const notes: string[] = [];
       const readOps = makeReadOperations(
         (key, version) => { observed = { key, version }; },
         (note) => { if (notes.length < 6 && !notes.includes(note)) notes.push(note); },
+        (meta) => { fileMeta = meta; },
       );
       const rawInput = normalizeReadArgs(args[1]) as {
         path?: string;
@@ -128,15 +145,21 @@ export default function (pi: ExtensionAPI) {
             scope.baselines.set(observed.key, observed.version);
           }
           const decoded = buf.toString("utf-8");
+          const badge = formatCharsetBadge(fileMeta);
           const view = rawInput.outline === true
-            ? buildFileOutline(decoded, absPath)
+            ? buildFileOutline(decoded, absPath, {
+                offset: rawInput.offset,
+                limit: rawInput.limit,
+                encodingLabel: badge,
+              })
             : formatLineRanges(decoded, rawInput.ranges!, cfgHashlines);
           const suffix = notesToSuffix(notes);
           const text = suffix ? view.text + suffix : view.text;
           const content = [{ type: "text" as const, text }];
+          const charsetDetail = badge && fileMeta ? { charset: { encoding: fileMeta.encoding, lineEnding: fileMeta.lineEnding, bom: fileMeta.bom, badge } } : undefined;
           return {
             content,
-            details: undefined,
+            details: charsetDetail as typeof read.execute extends (...a: any[]) => Promise<infer R> ? R extends { details?: infer D } ? D : undefined : undefined,
             structuredContent: toReadStructuredContent(content),
           };
         }
@@ -163,11 +186,27 @@ export default function (pi: ExtensionAPI) {
       }
       const suffix = notesToSuffix(notes);
       const finalContent = suffix ? [...content, { type: "text" as const, text: suffix }] : content;
+      const badge = formatCharsetBadge(fileMeta);
+      const details = badge && fileMeta
+        ? { ...(result.details ?? {}), charset: { encoding: fileMeta.encoding, lineEnding: fileMeta.lineEnding, bom: fileMeta.bom, badge } }
+        : result.details;
       return {
         ...result,
         content: finalContent,
+        details: details as typeof result.details,
         structuredContent: toReadStructuredContent(finalContent as AnyContentPart[]),
       };
+    },
+    renderResult(result, options, theme, context) {
+      const comp = read.renderResult ? read.renderResult(result, options, theme, context) : undefined;
+      const badge = (result.details as { charset?: { badge?: string } } | undefined)?.charset?.badge;
+      const textComp = comp as unknown as { text?: string; setText?: (t: string) => void } | undefined;
+      if (badge && textComp && typeof textComp.setText === "function" && typeof textComp.text === "string") {
+        if (!textComp.text.includes(`[${badge}]`)) {
+          textComp.setText(`${theme.fg("dim", `[${badge}]`)}${textComp.text}`);
+        }
+      }
+      return comp!;
     },
   });
   const writeOps = makeWriteOperations(undefined, scope);
@@ -211,6 +250,9 @@ export default function (pi: ExtensionAPI) {
     notePromise = null;
   };
 
+  const shellRule = shellRuleFor(cwd);
+  const registeredShellTools = !!shellRule;
+
   const statusHandler = async (_args: string, ctx: any) => {
     const baseCwd = ctx?.cwd || cwd;
     const found = await findNearestConfig(baseCwd);
@@ -222,8 +264,11 @@ export default function (pi: ExtensionAPI) {
         ? `配置: ${cfgFile}`
         : `配置: 零配置自适应模式（未放置 ${CONFIG_FILENAME}，按文件字节与同目录上下文自动读写）`,
       "接管: read（支持 outline、ranges、hashlines）/ write / edit（Search/Replace、Hashline、Patch、Whole File）/ apply_patch / grep（多编码搜索）",
-      `命令: /charset-status | /charset-undo [list|b<批次>|#<序号>|<路径>] | /charset-scan [--damaged] | /charset-init [--dry-run] [${PRESET_TEMPLATES.join("|")}]`,
+      `命令: /charset-status | /charset-explain <路径> | /charset-normalize-eol <路径> --to crlf|lf | /charset-convert <路径> --to <编码> | /charset-undo | /charset-scan | /charset-init`,
     ];
+    if (found?.config.transcodeBash && !registeredShellTools) {
+      lines.push("提示: 配置已开启 transcodeBash，当前会话尚未注册转码 Shell 工具，请执行 /reload 使其生效。");
+    }
     const journal = journalEntries();
     if (journal.length) {
       lines.push(`可撤销写入（本会话）: ${journal.length} 条，最近 ${journal.slice(0, 3).map((e) => `${e.batchId !== undefined ? `[B${e.batchId}] ` : ""}#${e.id} ${e.op} ${path.relative(baseCwd, e.absPath) || e.absPath}`).join("；")}`);
@@ -291,8 +336,81 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
+  pi.registerCommand("charset-explain", {
+    description: "解释指定文件的字节判定、命中规则、读写编码、BOM/EOL 与项目线索",
+    handler: async (args: string, ctx: any) => {
+      const baseCwd = ctx?.cwd || cwd;
+      const toks = tokenizeCommandArgs(args);
+      if (toks.length !== 1 || /^--?h(elp)?$/i.test(toks[0])) {
+        ctx.ui?.notify?.("用法: /charset-explain <文件路径>", "info");
+        return;
+      }
+      const abs = resolveEditPath(toks[0], baseCwd);
+      const res = await explainFileEncoding(abs, baseCwd);
+      ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
+    },
+  });
+
+  pi.registerCommand("charset-normalize-eol", {
+    description: "安全统一混合换行文件（保持原编码与 BOM，可 /charset-undo）",
+    handler: async (args: string, ctx: any) => {
+      const baseCwd = ctx?.cwd || cwd;
+      const toks = tokenizeCommandArgs(args);
+      let filePath = "";
+      let to: "CRLF" | "LF" | null = null;
+      let dryRun = false;
+      for (let i = 0; i < toks.length; i++) {
+        const t = toks[i];
+        if (t === "--dry-run") dryRun = true;
+        else if (t === "--to" && i + 1 < toks.length) {
+          const v = toks[++i].toUpperCase();
+          if (v === "CRLF" || v === "LF") to = v;
+        } else if (!t.startsWith("-") && !filePath) filePath = t;
+      }
+      if (!filePath || !to) {
+        ctx.ui?.notify?.("用法: /charset-normalize-eol <文件路径> --to crlf|lf [--dry-run]", "warning");
+        return;
+      }
+      try {
+        const res = await normalizeFileLineEndings(resolveEditPath(filePath, baseCwd), to, scope, dryRun);
+        ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
+      } catch (e) {
+        ctx.ui?.notify?.(e instanceof Error ? e.message : String(e), "warning");
+      }
+    },
+  });
+
+  pi.registerCommand("charset-convert", {
+    description: "受控转码（带闸门 1/2 预检与 /charset-undo，无需关闭 shellGuard 或手跑 iconv）",
+    handler: async (args: string, ctx: any) => {
+      const baseCwd = ctx?.cwd || cwd;
+      const toks = tokenizeCommandArgs(args);
+      let filePath = "";
+      let to = "";
+      let bom: boolean | undefined;
+      let dryRun = false;
+      for (let i = 0; i < toks.length; i++) {
+        const t = toks[i];
+        if (t === "--dry-run") dryRun = true;
+        else if (t === "--bom") bom = true;
+        else if (t === "--no-bom") bom = false;
+        else if (t === "--to" && i + 1 < toks.length) to = toks[++i];
+        else if (!t.startsWith("-") && !filePath) filePath = t;
+      }
+      if (!filePath || !to) {
+        ctx.ui?.notify?.("用法: /charset-convert <文件路径> --to <UTF-8|GB18030|GBK|UTF-16LE|...> [--bom|--no-bom] [--dry-run]", "warning");
+        return;
+      }
+      try {
+        const res = await convertFileEncoding(resolveEditPath(filePath, baseCwd), to, scope, { bom, dryRun });
+        ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
+      } catch (e) {
+        ctx.ui?.notify?.(e instanceof Error ? e.message : String(e), "warning");
+      }
+    },
+  });
+
   // Register custom bash/powershell tools only when transcodeBash is explicitly enabled in the nearest config.
-  const shellRule = shellRuleFor(cwd);
   if (shellRule) {
     const shell = readPiShellSettings(cwd);
     const localBashOps = createLocalBashOperations(shell.shellPath ? { shellPath: shell.shellPath } : undefined);

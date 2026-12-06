@@ -40,4 +40,7 @@ Follow these rules whenever working in a repository with non-UTF-8 files (`GBK`,
   - Keep replacements ASCII when possible; otherwise ask the user which encoding the file really is and add an `encoding` override for that path. Never guess a family on the user's behalf.
 - **Undo**: every verified `write`/`edit` is journaled for the session. If a change turns out wrong, `/charset-undo` restores the previous bytes (it refuses if the file changed since).
 - **Mixed Line Endings (`CRLF` + `LF`)**:
-  - `read` succeeds, while `edit` and `write` refuse to normalize the whole file silently. Ask the user before normalizing line endings across the file.
+  - `read` succeeds, while `edit` and `write` refuse with `[MIXED_EOL; not_applied]` to avoid silently normalizing the whole file. Ask the user to run `/charset-normalize-eol <path> --to crlf|lf` (never `dos2unix` via shell) before retrying.
+- **Controlled Transcoding & Rule Inspection**:
+  - Use `/charset-explain <path>` to trace why a file resolves to a given encoding/override/EOL.
+  - Use `/charset-convert <path> --to <encoding> [--bom|--no-bom]` when an explicit encoding migration is requested (Gate 1/2 verified and `/charset-undo` journaled; never disable `shellGuard` to run `iconv`).
