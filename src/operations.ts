@@ -723,6 +723,8 @@ async function writeEncodedLocked(
   const verify = plan.rule?.verifyWrite !== false;
   const existed = prevRaw !== null;
   try {
+    // Ensure parent directory exists ONLY after all validation gates (expectedVersion, Gate 3, Gate 1, STALE_READ) pass.
+    if (!existed) await mkdir(path.dirname(absPath), { recursive: true });
     await seam.writeBytes(absPath, bytes, prevRaw);
   } catch (e) {
     if (e instanceof CharsetFault || e instanceof EditError) throw e;

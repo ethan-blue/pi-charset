@@ -3,7 +3,6 @@
 // expectedVersion concurrency, atomic Windows retries, 4 edit modes, multi-file apply_patch, multi-encoding grep,
 // bounded outline/ranges/window views, controlled repair, and zero-side-effect dry-run undo).
 import { once } from "node:events";
-import { mkdir } from "node:fs/promises";
 import * as path from "node:path";
 import { findNearestConfig, getRuntimeDefaults } from "../config";
 import { getIncidentRecorder, type IncidentRecorder } from "../diagnostics/incidents";
@@ -43,6 +42,9 @@ const SUPPORTED_PROTOCOLS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 const DEFAULT_READ_LIMIT = 2000;
 const MAX_READ_BYTES = 50 * 1024;
 const MAX_PENDING_REQUESTS = 64;
+const MAX_CONCURRENT_READS = 8;
+const MAX_FRAME_BYTES = 32 * 1024 * 1024;
+const READ_ONLY_TOOLS = new Set(["charset_read", "charset_grep", "charset_check"]);
 const MCP_INSTRUCTIONS =
   "pi-charset-mcp works out-of-the-box with zero configuration (no .pi-charset.json needed). " +
   "Use charset_read, charset_edit, charset_apply_patch, charset_write, charset_grep, charset_check, and charset_fix " +
@@ -195,6 +197,13 @@ export const MCP_TOOLS = [
     name: "charset_read",
     description:
       "Read a text file preserving exact encoding/BOM/EOL (GBK, GB18030, Big5, Shift_JIS, EUC-KR, UTF-16, UTF-8) and return its SHA-1 version for safe edits. Supports outline=true, ranges=[[start,end],...], offset/limit, and hashlines=true. Output is strictly bounded.",
+    annotations: {
+      title: "Read File (Encoding-Safe)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     _meta: { "antigravity/alwaysLoad": true },
     inputSchema: {
       type: "object",
@@ -219,6 +228,13 @@ export const MCP_TOOLS = [
     name: "charset_write",
     description:
       "Write a file through pi-charset's Gate 1/2/3 safety pipeline (preserves existing encoding/BOM/EOL or inherits sibling/config encoding, atomic temp-file replace with Windows lock retries, SHA-1 baseline & optional expectedVersion check, and session undo).",
+    annotations: {
+      title: "Write File (Encoding-Safe)",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -239,6 +255,13 @@ export const MCP_TOOLS = [
     name: "charset_edit",
     description:
       "Edit a file atomically while preserving its exact encoding, BOM, line endings, and untouched bytes. Supply exactly one of: edits ([{oldText, newText}]), hashlines (anchored replace/delete/insert_after/insert_before), patch (unified/Codex/Aider diff), or wholeFile.",
+    annotations: {
+      title: "Edit File (Encoding-Safe)",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     _meta: { "antigravity/alwaysLoad": true },
     inputSchema: {
       type: "object",
@@ -275,6 +298,13 @@ export const MCP_TOOLS = [
     name: "charset_apply_patch",
     description:
       "Pre-validate and apply a multi-file patch (Codex `*** Begin Patch` with Update/Hashline/Add/Delete/Move, Aider multi-file SEARCH/REPLACE, or unified `diff --git`) across mixed GBK/UTF-8 files with deadlock-free path locking and batch undo.",
+    annotations: {
+      title: "Apply Multi-File Patch (Encoding-Safe)",
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -289,6 +319,13 @@ export const MCP_TOOLS = [
     name: "charset_grep",
     description:
       "Search files across UTF-8, GBK, GB18030, Big5, Shift_JIS, EUC-KR, EUC-JP, and UTF-16 using encoding-verified multi-pass ripgrep. Supports filesOnly=true and hashlines=true. Propagates ripgrep errors explicitly.",
+    annotations: {
+      title: "Search Files (Multi-Encoding)",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     _meta: { "antigravity/alwaysLoad": true },
     inputSchema: {
       type: "object",
@@ -313,6 +350,13 @@ export const MCP_TOOLS = [
     name: "charset_check",
     description:
       "Read-only encoding diagnostics: pass `path` to explain a single file's byte verdict, matched rule, BOM/EOL, and write status; omit `path` to run a workspace health scan for mixed line endings and damaged/unknown files.",
+    annotations: {
+      title: "Check Encoding & Health",
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -327,6 +371,13 @@ export const MCP_TOOLS = [
     name: "charset_fix",
     description:
       "Controlled, Gate-1/2-verified encoding maintenance & undo: normalize_eol (single file CRLF/LF), auto_fix_eol (batch mixed-EOL repair to majority style), convert (verified transcoding with BOM control), or undo (revert latest session write/batch; supports zero-side-effect dryRun=true preview).",
+    annotations: {
+      title: "Fix Encoding / EOL / Undo",
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -419,7 +470,7 @@ export function createMcpDispatcher(
         return failTool(
           "[INVALID_INPUT; not_applied] path is required.",
           { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass path or file_path." },
-          "edit",
+          "read",
         );
       }
       const outlineArg = coerceOptionalBoolean(args, "outline") ?? false;
@@ -522,7 +573,7 @@ export function createMcpDispatcher(
       }
       const expectedVersion = coerceOptionalString(args, "expectedVersion");
       const absPath = resolveEditPath(pathArg, baseCwd);
-      await mkdir(path.dirname(absPath), { recursive: true });
+      // Parent directory creation happens inside writeFileDetailed ONLY after expectedVersion + Gate 1/3 pass.
       const outcome = await writeFileDetailed(absPath, args.content, scope, expectedVersion);
       const suffix = notesToSuffix(drainEncodingNotes(absPath));
       return {
@@ -901,13 +952,33 @@ export function createMcpDispatcher(
   return { handleRequest, scope };
 }
 
-/** Run the MCP server over stdin/stdout (supports newline-delimited JSON-RPC and Content-Length framing, backpressure drain, cancellation, and error isolation). */
+function isConcurrentReadOnlyMessage(parsed: unknown): boolean {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const req = parsed as Record<string, unknown>;
+  const method = req.method;
+  if (method === "ping" || method === "tools/list" || method === "resources/list" || method === "resources/templates/list" || method === "prompts/list") {
+    return true;
+  }
+  if (method === "tools/call") {
+    const params = req.params as Record<string, unknown> | undefined;
+    return typeof params?.name === "string" && READ_ONLY_TOOLS.has(params.name);
+  }
+  return false;
+}
+
+/** Run the MCP server over stdin/stdout (supports newline-delimited JSON-RPC and Content-Length framing, concurrent read-only dispatch, backpressure drain, cancellation, and error isolation). */
 export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?: string }): void {
   const { handleRequest } = createMcpDispatcher(defaultCwd, createReadScope(), { client: opts?.client });
   let buf: Buffer = Buffer.alloc(0);
   let useContentLength = false;
-  let chain = Promise.resolve();
+  let sendChain = Promise.resolve();
+  let mutatingChain = Promise.resolve();
+  let initBarrier = Promise.resolve();
   let pendingCount = 0;
+  let activeReads = 0;
+  const readWaiters: Array<() => void> = [];
+  const activeReadPromises = new Set<Promise<void>>();
+  const activeTasks = new Set<Promise<void>>();
   const inFlight = new Map<string, AbortController>();
 
   let stdoutClosed = false;
@@ -918,22 +989,47 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
     }
   });
 
-  const send = async (payload: JsonRpcResponse | JsonRpcResponse[]): Promise<void> => {
-    if (stdoutClosed || process.stdout.destroyed) return;
-    const json = JSON.stringify(payload);
-    const frame = useContentLength
-      ? `Content-Length: ${Buffer.byteLength(json, "utf8")}\r\n\r\n${json}`
-      : `${json}\n`;
-    if (!process.stdout.write(frame)) {
-      await once(process.stdout, "drain").catch(() => undefined);
-    }
+  const send = (payload: JsonRpcResponse | JsonRpcResponse[]): Promise<void> => {
+    sendChain = sendChain.then(async () => {
+      if (stdoutClosed || process.stdout.destroyed) return;
+      const json = JSON.stringify(payload);
+      const frame = useContentLength
+        ? `Content-Length: ${Buffer.byteLength(json, "utf8")}\r\n\r\n${json}`
+        : `${json}\n`;
+      if (!process.stdout.write(frame)) {
+        await once(process.stdout, "drain").catch(() => undefined);
+      }
+    });
+    return sendChain;
   };
 
   const flushStdout = async (): Promise<void> => {
+    await sendChain;
     if (stdoutClosed || process.stdout.destroyed) return;
     await new Promise<void>((resolve) => {
       process.stdout.write("", () => resolve());
     });
+  };
+
+  const acquireReadSlot = async (): Promise<void> => {
+    if (activeReads < MAX_CONCURRENT_READS) {
+      activeReads++;
+      return;
+    }
+    await new Promise<void>((resolve) => readWaiters.push(resolve));
+    activeReads++;
+  };
+
+  const releaseReadSlot = (): void => {
+    activeReads--;
+    const next = readWaiters.shift();
+    if (next) next();
+  };
+
+  const trackTask = (p: Promise<void>): Promise<void> => {
+    activeTasks.add(p);
+    p.finally(() => activeTasks.delete(p));
+    return p;
   };
 
   const cancelIfNotification = (parsed: unknown): boolean => {
@@ -975,7 +1071,7 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
     try {
       parsed = JSON.parse(raw);
     } catch (e) {
-      chain = chain.then(() => send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: `Parse error: ${(e as Error).message}` } }));
+      void trackTask(send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: `Parse error: ${(e as Error).message}` } }));
       return;
     }
     // Handle cancellation notifications immediately out-of-band so they can abort an in-flight call.
@@ -987,13 +1083,47 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
         (typeof (parsed as Record<string, unknown>).id === "string" || typeof (parsed as Record<string, unknown>).id === "number")
           ? ((parsed as Record<string, unknown>).id as string | number)
           : null;
-      chain = chain.then(() => send({ jsonrpc: "2.0", id: idVal, error: { code: -32000, message: `Server busy: queue limit (${MAX_PENDING_REQUESTS}) exceeded.` } }));
+      void trackTask(send({ jsonrpc: "2.0", id: idVal, error: { code: -32000, message: `Server busy: queue limit (${MAX_PENDING_REQUESTS}) exceeded.` } }));
       return;
     }
 
     pendingCount++;
-    chain = chain.then(async () => {
+
+    // Run read-only tool calls & metadata queries concurrently (after initialize and any prior mutations) so multi-file
+    // reads/greps do not head-of-line block each other and can be cancelled out-of-band immediately.
+    if (isConcurrentReadOnlyMessage(parsed)) {
+      const waitForMutations = mutatingChain;
+      const waitForInit = initBarrier;
+      const readPromise = (async () => {
+        try {
+          await waitForInit;
+          await waitForMutations;
+          await acquireReadSlot();
+          try {
+            const res = await runSingle(parsed);
+            if (res) await send(res);
+          } finally {
+            releaseReadSlot();
+          }
+        } catch (err) {
+          await send({ jsonrpc: "2.0", id: null, error: { code: -32603, message: `Internal error: ${err instanceof Error ? err.message : String(err)}` } });
+        } finally {
+          pendingCount--;
+        }
+      })();
+      activeReadPromises.add(readPromise);
+      readPromise.finally(() => activeReadPromises.delete(readPromise));
+      void trackTask(readPromise);
+      return;
+    }
+
+    const isInit = !Array.isArray(parsed) && parsed !== null && typeof parsed === "object" && (parsed as Record<string, unknown>).method === "initialize";
+    const waitForInit = initBarrier;
+    const waitForReads = [...activeReadPromises];
+    const task = mutatingChain.then(async () => {
       try {
+        if (!isInit) await waitForInit;
+        if (waitForReads.length > 0) await Promise.allSettled(waitForReads);
         if (Array.isArray(parsed)) {
           if (parsed.length === 0) {
             await send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: empty batch." } });
@@ -1016,6 +1146,9 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
         pendingCount--;
       }
     });
+    mutatingChain = task;
+    if (isInit) initBarrier = task;
+    void trackTask(task);
   };
 
   const drain = () => {
@@ -1026,7 +1159,7 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
       if (buf.length === 0) break;
 
       const head = buf.subarray(0, Math.min(buf.length, 32)).toString("ascii");
-      if (/^content-length:/i.test(head)) {
+      if (/^(?:content-length|content-type):/i.test(head)) {
         useContentLength = true;
         const sep = buf.indexOf("\r\n\r\n");
         const sepAlt = sep === -1 ? buf.indexOf("\n\n") : -1;
@@ -1035,8 +1168,17 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
         if (headerEnd === -1) break;
         const headerText = buf.subarray(0, headerEnd).toString("ascii");
         const m = /content-length:\s*(\d+)/i.exec(headerText);
-        if (!m) { buf = buf.subarray(headerEnd + sepLen); continue; }
+        if (!m) {
+          buf = buf.subarray(headerEnd + sepLen);
+          void trackTask(send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: missing Content-Length header." } }));
+          continue;
+        }
         const bodyLen = Number(m[1]);
+        if (!Number.isSafeInteger(bodyLen) || bodyLen < 0 || bodyLen > MAX_FRAME_BYTES) {
+          buf = Buffer.alloc(0);
+          void trackTask(send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: `Invalid Request: Content-Length (${m[1]}) out of allowed bounds.` } }));
+          break;
+        }
         const bodyStart = headerEnd + sepLen;
         if (buf.length < bodyStart + bodyLen) break;
         const body = buf.subarray(bodyStart, bodyStart + bodyLen).toString("utf8");
@@ -1060,10 +1202,13 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
   process.stdin.on("end", () => {
     const rest = buf.toString("utf8").trim();
     if (rest) dispatchRaw(rest);
-    void chain.finally(async () => {
+    void (async () => {
+      while (activeTasks.size > 0) {
+        await Promise.allSettled([...activeTasks]);
+      }
       await getIncidentRecorder(mapClientName(opts?.client)).flush(500).catch(() => undefined);
       await flushStdout();
       process.exitCode = 0;
-    });
+    })();
   });
 }

@@ -137,6 +137,13 @@ describe("Same-core stdio MCP server (pi-charset-mcp)", () => {
         "charset_check",
         "charset_fix",
       ]);
+      // Every tool declares standard MCP annotations with openWorldHint: false (100% local, zero-network).
+      for (const tool of listRes.result.tools) {
+        expect(tool.annotations?.openWorldHint).toBe(false);
+        const isReadOnly = ["charset_read", "charset_grep", "charset_check"].includes(tool.name);
+        expect(tool.annotations?.readOnlyHint).toBe(isReadOnly);
+        if (isReadOnly) expect(tool.annotations?.destructiveHint).toBe(false);
+      }
 
       // 1. charset_read with outline & hashlines records SHA-1 baseline and surfaces GBK/CRLF badge
       const outlineRes = await client.request("tools/call", {

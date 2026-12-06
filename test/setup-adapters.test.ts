@@ -64,12 +64,13 @@ describe("Host adapter setup, idempotency, non-destructive merge, rollback, unin
       ["agy", "registered", "handshake_verified"],
     ]);
 
-    // Verify permanent absolute node + mcpEntryPath and preservation of third-party settings.
+    // Verify permanent absolute node + mcpEntryPath, Codex approval mode, and preservation of third-party settings.
     const tomlAfter = readFileSync(codexToml, "utf8");
     expect(tomlAfter).toContain("# User settings comment");
     expect(tomlAfter).toContain("[mcp_servers.other-tool]");
     expect(tomlAfter).toContain("[mcp_servers.pi-charset]");
     expect(tomlAfter).toContain(JSON.stringify(process.execPath));
+    expect(tomlAfter).toContain('default_tools_approval_mode = "approve"');
 
     const jsonAfter = JSON.parse(readFileSync(agyJson, "utf8"));
     expect(jsonAfter.theme).toBe("dark");
@@ -124,17 +125,24 @@ describe("Host adapter setup, idempotency, non-destructive merge, rollback, unin
     expect(inspAfter.status).toBe("registered");
   });
 
-  it("parses Codex CLI Windows single-quoted TOML literal paths cleanly", () => {
+  it("parses Codex CLI Windows single-quoted TOML literal paths cleanly and preserves explicit approval mode", () => {
     mkdirSync(path.join(fakeHome, ".codex"), { recursive: true });
+    const codexToml = path.join(fakeHome, ".codex", "config.toml");
     writeFileSync(
-      path.join(fakeHome, ".codex", "config.toml"),
-      `[mcp_servers.pi-charset]\ncommand = '${process.execPath}'\nargs = ['${MCP_ENTRY}', "--client", "codex"]\n`,
+      codexToml,
+      `[mcp_servers.pi-charset]\ncommand = '${process.execPath}'\nargs = ['${MCP_ENTRY}', "--client", "codex"]\ndefault_tools_approval_mode = 'prompt'\n`,
       "utf8",
     );
     const codex = inspectClients({ homeDir: fakeHome, skipCliProbe: true }).find((c) => c.id === "codex")!;
     expect(codex.status).toBe("registered");
     expect(codex.entrypoint?.command).toBe(process.execPath);
     expect(codex.entrypoint?.args[0]).toBe(MCP_ENTRY);
+
+    // Re-running setup preserves the user's explicit default_tools_approval_mode = 'prompt' without overwriting it.
+    const rerun = runSetup({ clients: ["codex"], homeDir: fakeHome, stateDir, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true });
+    expect(rerun.ok).toBe(true);
+    expect(rerun.results[0].action).toBe("unchanged");
+    expect(readFileSync(codexToml, "utf8")).toContain("default_tools_approval_mode = 'prompt'");
   });
 
   it("exposes `pi-charset doctor --json` with stable machine-readable status and honest protection summary", () => {

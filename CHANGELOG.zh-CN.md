@@ -8,6 +8,23 @@
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-06
+
+### 新增
+
+- **标准 MCP 工具注解（`src/mcp/server.ts`）**：为全部 7 个 MCP 工具补齐标准 `annotations`（`title`、`readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint: false`），其中 `charset_read`、`charset_grep`、`charset_check` 标记为只读无破坏性，全部工具标记为纯本地零联网。
+- **Codex `default_tools_approval_mode` 自动配置与 `doctor --fix` 升级（`src/setup/adapters.ts`、`tools/pi-charset-cli.mjs`）**：`pi-charset setup` 与 `mcp-config` 写入 `[mcp_servers.pi-charset]` 时默认带上 `default_tools_approval_mode = "approve"`（保留用户手动自定义值与精确回滚），`pi-charset doctor` 会识别缺失该项的旧 Codex 注册为 `degraded` 并支持 `doctor --fix` 一键升级，解决 `workspace-write` / `codex exec` 下的 MCP 审批拦截问题。
+- **9 编码对抗与协议加固回归矩阵（`test/adversarial-matrix.test.ts`）**：新增覆盖 9 种编码（含 GB18030 四字节 `𠮷`/`𠀀`/`€`、Big5、Shift_JIS、EUC-KR、UTF-16LE/BE BOM、UTF-8 BOM/纯文本）读写改 + dry-run/实操逐字节撤销、单次原子补丁跨 5 种编码 + 批量回滚、拒写零残留空目录、`Content-Type` 前置帧、并发读写屏障以及短 GBK 单家族无歧义回归测试。
+
+### 修复
+
+- **短 GBK 跨家族打分双重计分与单家族误报歧义（`src/encoding/classify.ts`）**：当存在韩文时按 `1 - hangulRatio` 对汉字项做凸组合缩放并将长串韩文常用音节门槛提高到 `0.35`，杜绝 EUC-KR 乱码同时叠加汉字+韩文超过 100% 权重；并在全量往返后仅在真正无损通过的家族集合内判定跨家族歧义，彻底消除短 GBK 文件误报歧义拒写（同时完整保留 GBK+日文假名、Big5、Shift_JIS 与 EUC-KR 识别准确率）。
+- **零配置现代 UTF-8 原生格式防误污染保护（`src/config.ts`）**：在零配置混编仓库中，新建或纯 ASCII 的 UTF-8 原生格式（`.json`、`.toml`、`.yaml`、`.yml`、`.ts`、`.tsx`、`.mjs`、`.rs`、`.go`、`.md`、`.svg`）不再从无关的 `.c`/`.h`/`.txt` 兄弟文件误继承旧 CJK 编码（磁盘已有旧编码与显式 `.pi-charset.json` 规则不受影响）。
+- **MCP 读写锁屏障并发调度与多头部帧加固（`src/mcp/server.ts`）**：将全局串行链升级为读写锁屏障（支持最多 8 路并发只读调用与线性一致的写后读/读后写、原子 stdout 帧输出不交错），支持 `Content-Type` 位于 `Content-Length` 之前的标准多头部帧、32 MiB 帧上限防护，并修正 `charset_read` 缺参错误日志误标 `"edit"` 为 `"read"`。
+- **拒写零残留空目录（`src/operations.ts`、`src/mcp/server.ts`）**：将 `mkdir(..., { recursive: true })` 延迟至 `expectedVersion`、Gate 3、Gate 1、NUL 检查与 `STALE_READ` 全部通过之后执行，保证被拒绝的新路径写入零文件系统副作用。
+- **DBCS 编码位图惰性编译与 ASCII 连续扫描优化（`src/encoding/fast-codec.ts`）**：将 65,536 项 `bmpEncodable` 位图改为首次写入校验时惰性构建（消除读/分类/搜索路径上的多余预热），并在 `fastExactRoundTrip` 中提取连续 ASCII 快速跳过内循环。
+- **Windows `.cmd`/`.ps1` CLI 探测修复（`src/setup/adapters.ts`）**：将 `probeBinary` 从慢速 `spawnSync("--version")` 改为直接扫描 `PATH`/`PATHEXT`（含 `.cmd`/`.bat`/`.ps1`），修复 Windows 下 `doctor` 将 `pi`/`codex`/`claude` 误报为 `cliPath: null` 并显著缩短 `doctor` 耗时。
+
 ## [0.1.8] - 2026-12-06
 
 ### 新增

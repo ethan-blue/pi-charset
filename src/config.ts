@@ -528,7 +528,19 @@ function nextParentDir(cur: string): string | null {
  * Scan up to 16 sibling text files in `dir` (falling back up to 3 parent dirs for newly created/empty subdirectories)
  * to infer the dominant encoding and line-ending style when creating a new file or adding non-ASCII text to a pure-ASCII file.
  */
+// Formats whose specifications or modern toolchains mandate UTF-8: in zero-config mode, new or pure-ASCII files
+// with these extensions never inherit legacy CJK encodings from unrelated sibling files (e.g. `.c`/`.h`/`.txt`).
+// Existing files that already contain non-ASCII legacy bytes on disk are still classified by their own bytes.
+const UTF8_NATIVE_EXT = new Set([
+  ".json", ".jsonc", ".json5", ".jsonl",
+  ".toml", ".yaml", ".yml",
+  ".ts", ".tsx", ".mts", ".cts", ".mjs",
+  ".rs", ".go",
+  ".md", ".mdx", ".svg",
+]);
+
 function inferFromSiblings(dir: string, targetExt: string, excludeBase: string): { encoding: string; eol: NewFileLineEnding | null } {
+  if (UTF8_NATIVE_EXT.has(targetExt)) return { encoding: "UTF-8", eol: null };
   let cur: string | null = path.resolve(dir);
   for (let depth = 0; cur && depth <= MAX_PARENT_SIBLING_DEPTH; depth++) {
     if (depth > 0 && isBoundaryDir(cur)) break;
@@ -561,6 +573,7 @@ function inferFromSiblings(dir: string, targetExt: string, excludeBase: string):
 
 /** Non-blocking sibling inference (with parent & project-file fallback for empty/new subdirectories) used on async hot paths. */
 async function inferFromSiblingsAsync(dir: string, targetExt: string, excludeBase: string): Promise<{ encoding: string; eol: NewFileLineEnding | null }> {
+  if (UTF8_NATIVE_EXT.has(targetExt)) return { encoding: "UTF-8", eol: null };
   let cur: string | null = path.resolve(dir);
   for (let depth = 0; cur && depth <= MAX_PARENT_SIBLING_DEPTH; depth++) {
     if (depth > 0 && isBoundaryDir(cur)) break;

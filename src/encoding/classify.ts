@@ -117,7 +117,10 @@ export function decideFamilyFromBuffers(
     // bonuses only count when the decoded script itself looks real: kana capped below a strong hanzi score,
     // Hangul gated by its own frequency skew.
     // Frequency carries twice the weight of commonness: GBK text read as Big5 still looks "common".
-    let score = common / Math.max(1, han) + (2 * top) / Math.max(1, han) - (2 * fffd) / nonAscii;
+    // When Hangul is present, scale the Hanzi term by (1 - hangulRatio) so EUC-KR mojibake (mostly garbage
+    // Hangul plus 2-3 stray Hanja) cannot double-count 100% Hanzi + Hangul bonus above 100% total weight.
+    const hanWeight = hangul > 0 ? 1 - hangulRatio : 1;
+    let score = hanWeight * (common / Math.max(1, han) + (2 * top) / Math.max(1, han)) - (2 * fffd) / nonAscii;
     // Script bonuses need enough evidence: a handful of noise syllables can hit the common set by chance.
     if ((family === "Shift_JIS" || family === "EUC-JP") && kana >= 4) {
       // Kana rows are shared with GB2312, so the kanji decide: real Japanese kanji are common words.
@@ -125,7 +128,7 @@ export function decideFamilyFromBuffers(
     }
     if (family === "EUC-KR" && hangul >= 3) {
       const pure = commonHangul / hangul;
-      score += hangulRatio * ((hangul >= 8 && pure >= 0.2) || pure >= 0.5 ? 1.5 : 0.2);
+      score += hangulRatio * ((hangul >= 8 && pure >= 0.35) || pure >= 0.5 ? 1.5 : 0.2);
     }
     scores.push([family, score]);
   }
@@ -368,13 +371,30 @@ function classifyUncached(B: Buffer, cfg: ClassifyConfig | null, opts: ClassifyO
       return { ...configVerdict(B, pref, "undecidable"), kind: "config" };
     return { kind: "unknown", encoding: "UNKNOWN", ambiguous: false, hasFffd: true, candidates: [], exhaustive: true, bom: false };
   }
-  const chosen = pref && pass.includes(pref) ? pref : pass[0];
+  let finalPass = pass;
+  if (exhaustive && crossFamilyAmbiguous) {
+    const passFamilies = new Set(pass.map(familyOf));
+    if (passFamilies.size <= 1) {
+      // Only a single encoding family round-tripped losslessly; impossible families cannot create cross-family ambiguity.
+      crossFamilyAmbiguous = false;
+      family = [...passFamilies][0] ?? family;
+    } else {
+      // Re-score strictly among families that actually passed lossless round-trip so failing families cannot spoil the margin.
+      const narrowed = decideFamily(B, passFamilies);
+      if (narrowed.confident && narrowed.family) {
+        crossFamilyAmbiguous = false;
+        family = narrowed.family;
+        finalPass = preferFamily(pass, narrowed.family);
+      }
+    }
+  }
+  const chosen = pref && finalPass.includes(pref) ? pref : finalPass[0];
   return {
     kind: "cjk",
     encoding: chosen,
-    ambiguous: exhaustive ? pass.length > 1 : pass.length > 1 || order.length > pass.length,
+    ambiguous: exhaustive ? finalPass.length > 1 : finalPass.length > 1 || order.length > finalPass.length,
     hasFffd: false,
-    candidates: pass,
+    candidates: finalPass,
     exhaustive,
     bom: false,
     family,

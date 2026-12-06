@@ -9,6 +9,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-06
+
+### Added
+
+- **Standard MCP Tool Annotations (`src/mcp/server.ts`)**: Declared MCP `annotations` (`title`, `readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint: false`) across all 7 tools (`charset_read`, `charset_grep`, `charset_check` marked read-only & non-destructive; all tools marked strictly local `openWorldHint: false`).
+- **Codex `default_tools_approval_mode` Auto-Config & `doctor --fix` Upgrade (`src/setup/adapters.ts`, `tools/pi-charset-cli.mjs`)**: `pi-charset setup` and `mcp-config` now emit `default_tools_approval_mode = "approve"` under `[mcp_servers.pi-charset]` (preserving explicit user-configured values and exact rollback), and `pi-charset doctor` detects older Codex entries missing `default_tools_approval_mode` as `degraded` so `doctor --fix` upgrades them seamlessly for `workspace-write` / `codex exec`.
+- **9-Encoding Adversarial & Protocol Hardening Matrix (`test/adversarial-matrix.test.ts`)**: Added end-to-end stdio MCP verification covering 9 encodings (including 4-byte GB18030 `𠮷`/`𠀀`/`€`, Big5, Shift_JIS, EUC-KR, UTF-16LE/BE BOM, UTF-8 BOM/plain), atomic 5-encoding multi-file `apply_patch` + batch undo, zero-orphan-directory rejected writes, `Content-Type`-first multi-header framing, concurrent read/write linearization, and short-GBK ambiguity regression.
+
+### Fixed
+
+- **Short-GBK Cross-Family Scoring & Single-Family Ambiguity (`src/encoding/classify.ts`)**: Eliminated EUC-KR Hangul+Hanja double-counting above 100% total weight by scaling the Hanzi term by `(1 - hangulRatio)` when Hangul is present and raising the 8+ syllable common-Hangul threshold to `0.35`, and narrowed `crossFamilyAmbiguous` strictly to encoding families that actually pass lossless round-trip (eliminating false ambiguity rejections on short GBK files while preserving GBK-with-kana, Big5, Shift_JIS, and EUC-KR accuracy).
+- **Zero-Config UTF-8-Native Format Guard (`src/config.ts`)**: Prevented zero-config sibling inference from inheriting legacy CJK encodings from unrelated `.c`/`.h`/`.txt` siblings onto new or pure-ASCII UTF-8-mandated formats (`.json`, `.toml`, `.yaml`, `.yml`, `.ts`, `.tsx`, `.mjs`, `.rs`, `.go`, `.md`, `.svg`), while preserving existing legacy files and explicit `.pi-charset.json` rules.
+- **Readers-Writer Concurrent MCP Dispatch & Multi-Header Framing (`src/mcp/server.ts`)**: Replaced global FIFO serialization with a Readers-Writer barrier allowing up to 8 concurrent read-only calls (`charset_read`, `charset_grep`, `charset_check`) with linearizable write-after-read / read-after-write ordering, atomic stdout frame serialization, LSP/MCP `Content-Type`-before-`Content-Length` header support, 32 MiB frame bounds checking, and corrected the `charset_read` missing-path fault operation tag (`"read"`).
+- **Zero-Orphan-Directory Non-Destructive Write (`src/operations.ts`, `src/mcp/server.ts`)**: Deferred `mkdir(dirname, { recursive: true })` until after `expectedVersion`, Gate 3, Gate 1, NUL checks, and `STALE_READ` all pass.
+- **Lazy DBCS Encodability Bitset & Fast ASCII-Run DFA Scan (`src/encoding/fast-codec.ts`)**: Deferred the 65,536-iteration `bmpEncodable` table build until first write/edit check (eliminating unnecessary warm-up work on read/classify/grep paths) and hoisted an inner ASCII-run loop in `fastExactRoundTrip`.
+- **Windows `.cmd`/`.ps1` CLI Discovery (`src/setup/adapters.ts`)**: Replaced slow `spawnSync("--version")` probing in `probeBinary` with direct `PATH`/`PATHEXT` resolution (including `.cmd`/`.bat`/`.ps1` on Windows), fixing `cliPath: null` false negatives for `pi`, `codex`, and `claude` on Windows and speeding up `pi-charset doctor`.
+
 ## [0.1.8] - 2026-12-06
 
 ### Added

@@ -84,11 +84,35 @@ function defaultBackupRoot(home: string, stateOverride?: string): string {
   return path.join(process.env.XDG_STATE_HOME || path.join(home, ".local", "state"), "pi-charset", "setup-backups");
 }
 
+/** Resolve a CLI executable from PATH without spawning slow `--version` subprocesses (supports Windows .exe/.cmd/.bat/.ps1 shims). */
 function probeBinary(cmd: string): string | null {
-  try {
-    const r = spawnSync(cmd, ["--version"], { stdio: "ignore", windowsHide: true, timeout: 2500 });
-    if (!r.error && r.status === 0) return cmd;
-  } catch { /* not found */ }
+  const pathEnv = process.env.PATH || process.env.Path || "";
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  if (process.platform === "win32") {
+    const exts = (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD")
+      .split(";")
+      .map((e) => e.trim())
+      .filter(Boolean);
+    if (!exts.some((e) => e.toUpperCase() === ".PS1")) exts.push(".PS1");
+    for (const dir of dirs) {
+      const cleanDir = dir.replace(/^"|"$/g, "");
+      if (!cleanDir) continue;
+      for (const ext of exts) {
+        const candidate = path.join(cleanDir, `${cmd}${ext.toLowerCase()}`);
+        try {
+          if (fs.statSync(candidate).isFile()) return candidate;
+        } catch { /* next */ }
+      }
+    }
+    return null;
+  }
+  for (const dir of dirs) {
+    const candidate = path.join(dir, cmd);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch { /* next */ }
+  }
   return null;
 }
 
@@ -141,6 +165,7 @@ function isRunnableEntrypoint(command: string | undefined, args: readonly string
 interface JsonMcpRecord {
   command?: string;
   args?: string[];
+  defaultToolsApprovalMode?: string;
 }
 
 function readJsonMcpEntry(configPath: string): {
@@ -303,13 +328,16 @@ function parseTomlStringArray(raw: string): string[] | undefined {
 function parseCodexSectionEntry(sectionLines: readonly string[]): JsonMcpRecord | undefined {
   let command: string | undefined;
   let args: string[] | undefined;
+  let defaultToolsApprovalMode: string | undefined;
   for (const line of sectionLines) {
     const cm = /^\s*command\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/.exec(line);
     if (cm) command = parseTomlStringToken(cm[1]);
     const am = /^\s*args\s*=\s*(\[.*\])\s*(?:#.*)?$/.exec(line);
     if (am) args = parseTomlStringArray(am[1]);
+    const dm = /^\s*default_tools_approval_mode\s*=\s*("(?:[^"\\]|\\.)*"|'[^']*')\s*(?:#.*)?$/.exec(line);
+    if (dm) defaultToolsApprovalMode = parseTomlStringToken(dm[1]);
   }
-  return command || args ? { command, args } : undefined;
+  return command || args ? { command, args, ...(defaultToolsApprovalMode ? { defaultToolsApprovalMode } : {}) } : undefined;
 }
 
 function readCodexTomlEntry(configPath: string): { exists: boolean; raw: string; entry?: JsonMcpRecord; sectionText?: string } {
@@ -322,19 +350,23 @@ function readCodexTomlEntry(configPath: string): { exists: boolean; raw: string;
   return { exists: true, raw, entry: parseCodexSectionEntry(sectionLines), sectionText: sectionLines.join("\n") };
 }
 
-function formatCodexSection(desired: { command: string; args: string[] }): string[] {
+function formatCodexSection(desired: { command: string; args: string[]; defaultToolsApprovalMode?: string }): string[] {
   return [
     `[mcp_servers.pi-charset]`,
     `command = ${JSON.stringify(desired.command)}`,
     `args = ${JSON.stringify(desired.args)}`,
+    ...(desired.defaultToolsApprovalMode !== undefined
+      ? [`default_tools_approval_mode = ${JSON.stringify(desired.defaultToolsApprovalMode)}`]
+      : []),
   ];
 }
 
 function updateCodexTomlConfig(
   configPath: string,
   backupRoot: string,
-  desired: { command: string; args: string[] } | null,
+  desired: { command: string; args: string[]; defaultToolsApprovalMode?: string } | null,
   dryRun: boolean,
+  isRollback = false,
 ): { action: SetupActionResult["action"]; detail: string } {
   const cur = readCodexTomlEntry(configPath);
   const eol = cur.raw.includes("\r\n") ? "\r\n" : "\n";
@@ -352,7 +384,18 @@ function updateCodexTomlConfig(
     return { action: "uninstalled", detail: `Removed [mcp_servers.pi-charset] from ${configPath}` };
   }
 
-  if (cur.entry && cur.entry.command === desired.command && sameStringArray(cur.entry.args, desired.args)) {
+  // Default to `approve` so local encoding tools work in Codex `workspace-write` / `codex exec` without spurious blocks,
+  // while preserving any explicit user-chosen `default_tools_approval_mode` (and honoring exact backup values on rollback).
+  const targetApprovalMode = isRollback
+    ? desired.defaultToolsApprovalMode
+    : desired.defaultToolsApprovalMode ?? cur.entry?.defaultToolsApprovalMode ?? "approve";
+
+  if (
+    cur.entry &&
+    cur.entry.command === desired.command &&
+    sameStringArray(cur.entry.args, desired.args) &&
+    cur.entry.defaultToolsApprovalMode === targetApprovalMode
+  ) {
     return { action: "unchanged", detail: `Already registered with current entrypoint in ${configPath}` };
   }
   const action = span ? "updated" : "registered";
@@ -360,7 +403,7 @@ function updateCodexTomlConfig(
     return { action, detail: `[dry-run] Would ${action === "updated" ? "update" : "add"} [mcp_servers.pi-charset] in ${configPath}` };
   }
   saveBackup(backupRoot, "codex", cur.entry ?? null);
-  const block = formatCodexSection(desired);
+  const block = formatCodexSection({ ...desired, defaultToolsApprovalMode: targetApprovalMode });
   let nextLines: string[];
   if (span) {
     nextLines = [...lines.slice(0, span.start), ...block, "", ...lines.slice(span.end)];
@@ -491,14 +534,19 @@ export function inspectClients(opts: { homeDir?: string; skipCliProbe?: boolean 
         continue;
       }
       const runnable = isRunnableEntrypoint(cur.entry.command, cur.entry.args);
+      const missingApprovalMode = runnable && !cur.entry.defaultToolsApprovalMode;
       out.push({
         id,
         label: info.label,
         detected: true,
         cliPath,
         configPath: info.configPath,
-        status: runnable ? "registered" : "degraded",
-        detail: runnable ? "Registered in ~/.codex/config.toml (MCP guarded; native tools require rules/hooks)" : "Registered entrypoint is missing or stale; run `pi-charset doctor --fix`",
+        status: !runnable || missingApprovalMode ? "degraded" : "registered",
+        detail: !runnable
+          ? "Registered entrypoint is missing or stale; run `pi-charset doctor --fix`"
+          : missingApprovalMode
+            ? "Missing `default_tools_approval_mode` in ~/.codex/config.toml (Codex workspace-write/exec may block MCP calls); run `pi-charset doctor --fix`"
+            : `Registered in ~/.codex/config.toml (approval=${cur.entry.defaultToolsApprovalMode}; MCP guarded; native tools require rules/hooks)`,
         entrypoint: cur.entry.command && cur.entry.args ? { command: cur.entry.command, args: cur.entry.args } : undefined,
       });
       continue;
@@ -586,10 +634,10 @@ export function runSetup(opts: SetupOptions = {}): {
         results.push({ id, label: info.label, configPath: info.configPath, action: "skipped", status: "unregistered", detail: `No setup backup found for ${info.label}` });
         continue;
       }
-      const prev = bak.previous as { command: string; args: string[] } | null;
+      const prev = bak.previous as { command: string; args: string[]; defaultToolsApprovalMode?: string } | null;
       const upd =
         id === "codex"
-          ? updateCodexTomlConfig(info.configPath, backupRoot, prev, dryRun)
+          ? updateCodexTomlConfig(info.configPath, backupRoot, prev, dryRun, true)
           : updateJsonMcpConfig(id, info.configPath, backupRoot, prev, dryRun);
       results.push({
         id,

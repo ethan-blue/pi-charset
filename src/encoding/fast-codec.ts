@@ -53,8 +53,10 @@ interface CompiledDbcs {
   dfa: Int16Array[];
   asciiFast: boolean;
   gb18030: Gb18030Ranges | null;
+  decodeTables: number[][];
   encodeTable: (number[] | undefined)[];
-  bmpEncodable: Uint8Array;
+  /** Lazily populated 8 KiB BMP round-trip encodability bitset (only needed on write/edit, never on read/classify). */
+  bmpEncodable: Uint8Array | null;
   hasEncodeSeq: boolean;
   asciiEncodable: boolean;
   /** Lazily populated flat BMP -> 1/2-byte DBCS table (0 means NUL or fallback to iconv). */
@@ -205,8 +207,42 @@ function compileDbcs(encoding: string): CompiledDbcs | null {
     }
   }
 
-  const bmpEncodable = new Uint8Array(8192);
   let asciiIdentity = true;
+  let asciiEncodable = true;
+  const asciiBucket = encodeTable[0];
+  for (let cp = 0; cp < 128; cp++) {
+    const mb = asciiBucket !== undefined ? asciiBucket[cp] : UNASSIGNED;
+    if (mb !== cp) asciiIdentity = false;
+    let ok = false;
+    if (mb >= 0 && (gb18030 || mb < 0x1000000)) {
+      ok = decodeMbCode(decodeTables, mb) === cp;
+    } else if (mb === UNASSIGNED && gb18030) {
+      ok = gb18030CodePointEncodable(cp, gb18030, encodeTable);
+    }
+    if (!ok) asciiEncodable = false;
+  }
+
+  const compiled: CompiledDbcs = {
+    dfa,
+    asciiFast,
+    gb18030,
+    decodeTables,
+    encodeTable,
+    bmpEncodable: null,
+    hasEncodeSeq,
+    asciiEncodable,
+    bmpToMb: null,
+    asciiIdentity,
+    icuDecoder,
+  };
+  compiledCache.set(encoding, compiled);
+  return compiled;
+}
+
+function getBmpEncodable(c: CompiledDbcs): Uint8Array {
+  if (c.bmpEncodable) return c.bmpEncodable;
+  const bits = new Uint8Array(8192);
+  const { encodeTable, decodeTables, gb18030 } = c;
   for (let cp = 0; cp < 0x10000; cp++) {
     if (cp >= 0xd800 && cp <= 0xdfff) continue;
     const bucket = encodeTable[cp >> 8];
@@ -217,32 +253,10 @@ function compileDbcs(encoding: string): CompiledDbcs | null {
     } else if (mb === UNASSIGNED && gb18030) {
       ok = gb18030CodePointEncodable(cp, gb18030, encodeTable);
     }
-    if (ok) bmpEncodable[cp >> 3] |= 1 << (cp & 7);
-    if (cp < 128 && mb !== cp) asciiIdentity = false;
+    if (ok) bits[cp >> 3] |= 1 << (cp & 7);
   }
-
-  let asciiEncodable = true;
-  for (let cp = 0; cp < 128; cp++) {
-    if ((bmpEncodable[cp >> 3] & (1 << (cp & 7))) === 0) {
-      asciiEncodable = false;
-      break;
-    }
-  }
-
-  const compiled: CompiledDbcs = {
-    dfa,
-    asciiFast,
-    gb18030,
-    encodeTable,
-    bmpEncodable,
-    hasEncodeSeq,
-    asciiEncodable,
-    bmpToMb: null,
-    asciiIdentity,
-    icuDecoder,
-  };
-  compiledCache.set(encoding, compiled);
-  return compiled;
+  c.bmpEncodable = bits;
+  return bits;
 }
 
 function getBmpEncodeTable(c: CompiledDbcs): Uint16Array {
@@ -271,28 +285,56 @@ export function fastExactRoundTrip(buf: Buffer, encoding: string): boolean | nul
   const root = dfa[0];
   let node = root;
   const len = buf.length;
-  const asciiFast = c.asciiFast;
   let icuSafe = c.icuDecoder !== null;
-  for (let i = 0; i < len; i++) {
-    const b = buf[i];
-    if (asciiFast && node === root && b < 0x80) continue;
-    const v = node[b];
-    if (v === DFA_VALID) {
-      node = root;
-    } else if (v < 0) {
-      node = dfa[-v];
-    } else if (v === DFA_VALID_ICU_DIFF) {
-      icuSafe = false;
-      node = root;
-    } else if (v === DFA_GB18030 && c.gb18030 && i >= 3) {
-      icuSafe = false;
-      const ptr = (buf[i - 3] - 0x81) * 12600 + (buf[i - 2] - 0x30) * 1260 + (buf[i - 1] - 0x81) * 10 + (b - 0x30);
-      if (!gb18030PtrValid(ptr, c.gb18030, c.encodeTable)) return false;
-      node = root;
-    } else if (v === DFA_FALLBACK) {
-      return null;
-    } else {
-      return false;
+  if (c.asciiFast) {
+    let i = 0;
+    while (i < len) {
+      if (node === root) {
+        while (i < len && buf[i] < 0x80) i++;
+        if (i >= len) break;
+      }
+      const b = buf[i];
+      const v = node[b];
+      if (v === DFA_VALID) {
+        node = root;
+      } else if (v < 0) {
+        node = dfa[-v];
+      } else if (v === DFA_VALID_ICU_DIFF) {
+        icuSafe = false;
+        node = root;
+      } else if (v === DFA_GB18030 && c.gb18030 && i >= 3) {
+        icuSafe = false;
+        const ptr = (buf[i - 3] - 0x81) * 12600 + (buf[i - 2] - 0x30) * 1260 + (buf[i - 1] - 0x81) * 10 + (b - 0x30);
+        if (!gb18030PtrValid(ptr, c.gb18030, c.encodeTable)) return false;
+        node = root;
+      } else if (v === DFA_FALLBACK) {
+        return null;
+      } else {
+        return false;
+      }
+      i++;
+    }
+  } else {
+    for (let i = 0; i < len; i++) {
+      const b = buf[i];
+      const v = node[b];
+      if (v === DFA_VALID) {
+        node = root;
+      } else if (v < 0) {
+        node = dfa[-v];
+      } else if (v === DFA_VALID_ICU_DIFF) {
+        icuSafe = false;
+        node = root;
+      } else if (v === DFA_GB18030 && c.gb18030 && i >= 3) {
+        icuSafe = false;
+        const ptr = (buf[i - 3] - 0x81) * 12600 + (buf[i - 2] - 0x30) * 1260 + (buf[i - 1] - 0x81) * 10 + (b - 0x30);
+        if (!gb18030PtrValid(ptr, c.gb18030, c.encodeTable)) return false;
+        node = root;
+      } else if (v === DFA_FALLBACK) {
+        return null;
+      } else {
+        return false;
+      }
     }
   }
   if (node !== root) return false;
@@ -428,7 +470,7 @@ export function fastCanEncodeAll(text: string, encoding: string): boolean | null
   const c = compileDbcs(encoding);
   if (!c || c.hasEncodeSeq) return null;
   if (c.asciiEncodable && !NON_ASCII_STR.test(text)) return true;
-  const bits = c.bmpEncodable;
+  const bits = getBmpEncodable(c);
   const asciiOk = c.asciiEncodable;
   const len = text.length;
   for (let i = 0; i < len; i++) {
