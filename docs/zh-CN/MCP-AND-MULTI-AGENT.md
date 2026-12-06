@@ -18,14 +18,29 @@
 
 如果你希望为纯 GBK 老工程锁定默认编码/行尾且**不想在仓库里新建 JSON 文件**，直接通过启动参数（`--encoding GBK --eol CRLF --prefer-legacy --hashlines --auto-commit`）或 `PI_CHARSET_*` 环境变量传入即可。
 
-一键打印安装命令或配置片段：
+推荐使用一条命令自动完成无损注册（写入永久绝对路径的 `node` + `pi-charset-mcp.mjs`，不覆盖第三方 MCP 与用户设置，并在隔离临时目录执行合成 GBK/CRLF 读写撤回自检）：
 
 ```bash
+# 自动探测并注册已安装的 Codex / Antigravity / Claude / Cursor
+npx pi-charset setup --dry-run
+npx pi-charset setup
+npx pi-charset setup --uninstall
+npx pi-charset setup --rollback
+
+# 结构化环境体检与仅限工具自有失效条目的安全修复
+npx pi-charset doctor --json
+npx pi-charset doctor --fix
+
+# 纯本地脱敏故障诊断（默认零联网、零源码/路径收集；设 PI_CHARSET_DIAGNOSTICS=0 可彻底关闭）
+npx pi-charset feedback list
+npx pi-charset feedback preview <fingerprint>
+npx pi-charset feedback issue-url <fingerprint>
+
+# 或手动打印配置片段
 npx pi-charset mcp-config --client codex
 npx pi-charset mcp-config --client cursor --local
 npx pi-charset mcp-config --client antigravity
 npx pi-charset mcp-config --client claude
-npx pi-charset doctor
 ```
 
 ### Codex（一条命令装好，无需手改配置，也无需 `.pi-charset.json`）

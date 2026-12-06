@@ -30,7 +30,7 @@ function readPackageVersion() {
 async function loadCore() {
   const distClassify = path.join(DIST_ROOT, "encoding", "classify.js");
   if (fs.existsSync(distClassify)) {
-    const [configMod, classifyMod, convMod, eolMod, maintMod, grepMod, verMod] = await Promise.all([
+    const [configMod, classifyMod, convMod, eolMod, maintMod, grepMod, verMod, diagMod, setupMod] = await Promise.all([
       import(pathToFileURL(path.join(DIST_ROOT, "config.js")).href),
       import(pathToFileURL(distClassify).href),
       import(pathToFileURL(path.join(DIST_ROOT, "encoding", "converter.js")).href),
@@ -38,8 +38,10 @@ async function loadCore() {
       import(pathToFileURL(path.join(DIST_ROOT, "maintenance.js")).href),
       import(pathToFileURL(path.join(DIST_ROOT, "grep-core.js")).href),
       import(pathToFileURL(path.join(DIST_ROOT, "version.js")).href),
+      import(pathToFileURL(path.join(DIST_ROOT, "diagnostics", "incidents.js")).href),
+      import(pathToFileURL(path.join(DIST_ROOT, "setup", "adapters.js")).href),
     ]);
-    return { runtimeMode: "dist", ...configMod, ...classifyMod, ...convMod, ...eolMod, ...maintMod, ...grepMod, ...verMod };
+    return { runtimeMode: "dist", ...configMod, ...classifyMod, ...convMod, ...eolMod, ...maintMod, ...grepMod, ...verMod, ...diagMod, ...setupMod };
   }
   if (!ROOT.split(path.sep).includes("node_modules") && fs.existsSync(path.join(SRC_ROOT, "config.ts"))) {
     const { registerHooks } = await import("node:module");
@@ -57,7 +59,7 @@ async function loadCore() {
         return nextResolve(specifier, context);
       },
     });
-    const [configMod, classifyMod, convMod, eolMod, maintMod, grepMod, verMod] = await Promise.all([
+    const [configMod, classifyMod, convMod, eolMod, maintMod, grepMod, verMod, diagMod, setupMod] = await Promise.all([
       import(pathToFileURL(path.join(SRC_ROOT, "config.ts")).href),
       import(pathToFileURL(path.join(SRC_ROOT, "encoding", "classify.ts")).href),
       import(pathToFileURL(path.join(SRC_ROOT, "encoding", "converter.ts")).href),
@@ -65,8 +67,10 @@ async function loadCore() {
       import(pathToFileURL(path.join(SRC_ROOT, "maintenance.ts")).href),
       import(pathToFileURL(path.join(SRC_ROOT, "grep-core.ts")).href),
       import(pathToFileURL(path.join(SRC_ROOT, "version.ts")).href),
+      import(pathToFileURL(path.join(SRC_ROOT, "diagnostics", "incidents.ts")).href),
+      import(pathToFileURL(path.join(SRC_ROOT, "setup", "adapters.ts")).href),
     ]);
-    return { runtimeMode: "src-dev", ...configMod, ...classifyMod, ...convMod, ...eolMod, ...maintMod, ...grepMod, ...verMod };
+    return { runtimeMode: "src-dev", ...configMod, ...classifyMod, ...convMod, ...eolMod, ...maintMod, ...grepMod, ...verMod, ...diagMod, ...setupMod };
   }
   console.error(`[pi-charset] Compiled runtime missing at ${distClassify}. Run "npm run build" or reinstall pi-charset.`);
   process.exit(1);
@@ -569,48 +573,248 @@ function runMcpConfig(args) {
   process.exit(0);
 }
 
-async function runDoctor(args, core) {
-  if (args.includes("--help") || args.includes("-h")) {
-    console.log("Usage: pi-charset doctor [dir]");
-    process.exit(0);
+async function runSetupCmd(args, core) {
+  let dryRun = false;
+  let uninstall = false;
+  let rollback = false;
+  let jsonOut = false;
+  let preferLegacy = false;
+  let hashlines = false;
+  let autoCommit = false;
+  let encoding;
+  let eol;
+  let clients;
+  const ALLOWED_CLIENTS = new Set(["pi", "codex", "agy", "antigravity", "claude", "cursor"]);
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--help" || a === "-h") {
+      console.log(
+        [
+          "Usage: pi-charset setup [options]",
+          "Idempotently register permanent absolute node + pi-charset-mcp entrypoints across detected clients (Codex, Antigravity, Claude, Cursor).",
+          "Options:",
+          "  --clients <list>     Comma-separated clients (codex,agy,claude,cursor,pi)",
+          "  --dry-run            Preview planned changes without writing any files",
+          "  --uninstall          Remove ONLY pi-charset entries (preserves third-party MCPs & settings)",
+          "  --rollback           Restore prior pi-charset config snapshot from local backup",
+          "  --encoding <enc>     Optional default encoding flag for registered MCP servers",
+          "  --eol <CRLF|LF>      Optional default new-file EOL flag",
+          "  --prefer-legacy      Pass --prefer-legacy to registered MCP servers",
+          "  --hashlines          Pass --hashlines to registered MCP servers",
+          "  --auto-commit        Pass --auto-commit to registered MCP servers",
+          "  --json               Emit machine-readable JSON summary",
+        ].join("\n"),
+      );
+      process.exit(0);
+    } else if (a === "--dry-run") dryRun = true;
+    else if (a === "--uninstall") uninstall = true;
+    else if (a === "--rollback") rollback = true;
+    else if (a === "--json") jsonOut = true;
+    else if (a === "--prefer-legacy") preferLegacy = true;
+    else if (a === "--hashlines") hashlines = true;
+    else if (a === "--auto-commit") autoCommit = true;
+    else if (a === "--encoding") { encoding = requireVal(args, a, i); i++; }
+    else if (a === "--eol") {
+      const v = requireVal(args, a, i).toUpperCase();
+      i++;
+      if (v !== "CRLF" && v !== "LF") failArg(`Invalid --eol "${v}". Expected CRLF or LF.`);
+      eol = v;
+    } else if (a === "--clients") {
+      const raw = requireVal(args, a, i).split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
+      i++;
+      for (const c of raw) {
+        if (!ALLOWED_CLIENTS.has(c)) failArg(`Unknown client "${c}". Use pi, codex, agy, claude, or cursor.`);
+      }
+      clients = [...new Set(raw.map((c) => (c === "antigravity" ? "agy" : c)))];
+    } else {
+      failArg(`Unknown option for setup: ${a}`);
+    }
   }
-  const targetDir = path.resolve(process.cwd(), args.find((a) => !a.startsWith("-")) || ".");
+
+  const mcpEntryPath = path.join(HERE, "pi-charset-mcp.mjs");
+  const out = core.runSetup({
+    clients,
+    dryRun,
+    uninstall,
+    rollback,
+    encoding,
+    eol,
+    preferLegacy,
+    hashlines,
+    autoCommit,
+    mcpEntryPath,
+  });
+
+  if (jsonOut) {
+    console.log(JSON.stringify(out, null, 2));
+    process.exit(out.ok ? 0 : 1);
+  }
+
+  console.log(`pi-charset setup (v${core.PLUGIN_VERSION}, Node ${out.node.current})`);
+  if (out.results.length === 0) {
+    console.log("  No supported MCP client config directories auto-detected.");
+    console.log("  Pass --clients codex,agy,claude,cursor to register explicitly.");
+  } else {
+    for (const r of out.results) {
+      console.log(`  ${r.label.padEnd(18)} ${r.status.padEnd(19)} (${r.action}) — ${r.detail}`);
+    }
+  }
+  if (out.smoke) {
+    console.log(`  ${"GBK self-test".padEnd(18)} ${out.smoke.ok ? "verified" : "FAILED"} — ${out.smoke.detail}`);
+  }
+  console.log(`  ${"Protection".padEnd(18)} MCP guarded; native tool calls require host rules/hooks or pre-commit gate`);
+  console.log(`  ${"Diagnostics".padEnd(18)} local only; no upload`);
+  process.exit(out.ok ? 0 : 1);
+}
+
+async function runDoctor(args, core) {
+  let jsonOut = false;
+  let fix = false;
+  let targetArg = ".";
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--help" || a === "-h") {
+      console.log("Usage: pi-charset doctor [dir] [--json] [--fix]");
+      process.exit(0);
+    } else if (a === "--json") jsonOut = true;
+    else if (a === "--fix") fix = true;
+    else if (!a.startsWith("-")) targetArg = a;
+    else failArg(`Unknown option for doctor: ${a}`);
+  }
+
+  const targetDir = path.resolve(process.cwd(), targetArg);
+  const nodeReq = core.checkNodeRequirement();
+  const mcpEntryPath = path.join(HERE, "pi-charset-mcp.mjs");
+  let repaired = [];
+  if (fix) {
+    repaired = core.repairDegradedRegistrations({ mcpEntryPath });
+  }
   const found = await core.findNearestConfig(targetDir);
   const rg = await core.findRgAsync();
   const hints = core.detectProjectHints(found?.configDir ?? targetDir);
-  let gitInfo = "not a git repository";
+  const clients = core.inspectClients();
+  const smoke = core.verifyMcpSmoke(process.execPath, mcpEntryPath);
+  const recorder = core.getIncidentRecorder("generic");
+  const incidents = await recorder.list();
+
+  let gitHook = { inGitRepo: false, hooksDir: null, customHooksPath: null, preCommitState: "not_applicable" };
   try {
     const { hooksDir, customHooksPath } = resolveEffectiveHooksDir(targetDir);
     const hookFile = path.join(hooksDir, "pre-commit");
-    const hookState = fs.existsSync(hookFile)
-      ? (fs.readFileSync(hookFile, "utf8").includes("# pi-charset-managed-hook") ? "installed (pi-charset managed)" : "present (custom hook)")
-      : "not installed";
-    gitInfo = `hooksDir=${hooksDir}${customHooksPath ? ` (core.hooksPath=${customHooksPath})` : ""} | pre-commit: ${hookState}`;
+    const preCommitState = fs.existsSync(hookFile)
+      ? (fs.readFileSync(hookFile, "utf8").includes("# pi-charset-managed-hook") ? "enforced_managed" : "custom_hook")
+      : "not_installed";
+    gitHook = { inGitRepo: true, hooksDir, customHooksPath, preCommitState };
   } catch { /* not a git repo */ }
+
+  const payload = {
+    version: core.PLUGIN_VERSION,
+    node: nodeReq.current,
+    nodeSupported: nodeReq.ok,
+    runtimeMode: core.runtimeMode,
+    workspace: targetDir,
+    config: found ? (found.configPath ?? path.join(found.configDir, CONFIG_NAME)) : null,
+    ripgrep: rg,
+    gitHook,
+    projectHints: hints,
+    mcpSmoke: smoke,
+    clients: clients.map((c) => ({
+      ...c,
+      status: c.status === "registered" && smoke.ok ? "handshake_verified" : c.status,
+    })),
+    repaired,
+    diagnostics: {
+      enabled: recorder.enabled,
+      stateRoot: recorder.root,
+      incidentCount: incidents.length,
+      networkUpload: false,
+    },
+    protectionSummary:
+      gitHook.preCommitState === "enforced_managed"
+        ? "MCP registered + Git pre-commit staged-blob gate active"
+        : "MCP only (native client tools require host rules/hooks or `pi-charset install-hook`)",
+  };
+
+  if (jsonOut) {
+    console.log(JSON.stringify(payload, null, 2));
+    process.exit(nodeReq.ok && smoke.ok ? 0 : 1);
+  }
 
   console.log(
     [
-      `pi-charset v${core.PLUGIN_VERSION} (Node ${process.version}, runtime=${core.runtimeMode})`,
-      `Workspace: ${targetDir}`,
-      `Config: ${found ? (found.configPath ?? path.join(found.configDir, CONFIG_NAME)) : "zero-config adaptive mode"}`,
-      `ripgrep (rg): ${rg ?? "NOT FOUND (grep will fail or fall back)"}`,
-      `Git hook: ${gitInfo}`,
-      `Project hints: ${hints.length ? hints.map((h) => `${h.source}(${h.detail})`).join("; ") : "none"}`,
+      `pi-charset v${payload.version} (Node ${payload.node} [${payload.nodeSupported ? "OK" : `requires ${nodeReq.required}`}], runtime=${payload.runtimeMode})`,
+      `Workspace:   ${payload.workspace}`,
+      `Config:      ${payload.config ?? "zero-config adaptive mode"}`,
+      `ripgrep:     ${payload.ripgrep ?? "NOT FOUND (grep will fail or fall back)"}`,
+      `MCP smoke:   ${smoke.ok ? `OK — ${smoke.detail}` : `FAILED — ${smoke.detail}`}`,
+      `Git hook:    ${gitHook.inGitRepo ? `${gitHook.hooksDir}${gitHook.customHooksPath ? ` (core.hooksPath=${gitHook.customHooksPath})` : ""} [${gitHook.preCommitState}]` : "not a git repository"}`,
+      `Clients:`,
+      ...payload.clients.map((c) => `  - ${c.label.padEnd(16)} ${c.status.padEnd(19)} ${c.detail}`),
+      ...(repaired.length ? [`Repaired:`, ...repaired.map((r) => `  - ${r.label}: ${r.action} (${r.detail})`)] : []),
+      `Diagnostics: ${payload.diagnostics.enabled ? `local only (${payload.diagnostics.incidentCount} record(s) at ${payload.diagnostics.stateRoot})` : "disabled"}`,
+      `Protection:  ${payload.protectionSummary}`,
+      `Hints:       ${hints.length ? hints.map((h) => `${h.source}(${h.detail})`).join("; ") : "none"}`,
     ].join("\n"),
   );
-  process.exit(0);
+  process.exit(nodeReq.ok && smoke.ok ? 0 : 1);
+}
+
+async function runFeedbackCmd(args, core) {
+  const [sub = "help", arg] = args;
+  const recorder = core.getIncidentRecorder("generic");
+  if (sub === "list") {
+    console.log(JSON.stringify(await recorder.list(), null, 2));
+    process.exit(0);
+  }
+  if (sub === "preview" || sub === "issue-url") {
+    if (!/^[a-f0-9]{32}$/.test(arg ?? "")) {
+      failArg(`Usage: pi-charset feedback ${sub} <32-hex-fingerprint>`);
+    }
+    const item = (await recorder.list()).find((x) => x.report.fingerprint === arg);
+    if (!item) {
+      console.error(`[pi-charset feedback] No matching local diagnostic for fingerprint ${arg}.`);
+      process.exit(1);
+    }
+    if (sub === "preview") {
+      const draft = core.issueDraft(item.report);
+      console.log(`# ${draft.title}\n\n${draft.body}`);
+    } else {
+      console.log(core.buildIssueUrl(item.report));
+    }
+    process.exit(0);
+  }
+  if (sub === "prune") {
+    await recorder.prune();
+    console.log("[pi-charset feedback] Expired diagnostic records pruned (local only).");
+    process.exit(0);
+  }
+  if (sub === "clear") {
+    const n = await recorder.clear();
+    console.log(`[pi-charset feedback] Cleared ${n} local diagnostic record(s).`);
+    process.exit(0);
+  }
+  console.log(
+    [
+      "Usage: pi-charset feedback <list | preview <fingerprint> | issue-url <fingerprint> | prune | clear>",
+      "Local only — never sends network requests, opens browsers, or includes source code/paths/secrets.",
+    ].join("\n"),
+  );
+  process.exit(sub === "help" || sub === "--help" || sub === "-h" ? 0 : 2);
 }
 
 const [cmd, ...rest] = process.argv.slice(2);
 if (!cmd || cmd === "--help" || cmd === "-h") {
   console.log([
-    `pi-charset v${readPackageVersion()} — encoding governance, pre-commit hook, doctor & MCP setup`,
+    `pi-charset v${readPackageVersion()} — encoding governance, one-command setup, pre-commit hook, doctor & local diagnostics`,
     "Usage:",
+    "  pi-charset setup [--clients codex,agy,claude,cursor] [--dry-run] [--uninstall] [--rollback] [--json]",
+    "  pi-charset doctor [dir] [--json] [--fix]",
     "  pi-charset check [--staged | --diff <ref> | <paths...>] [--encoding <enc>] [--eol CRLF|LF] [--prefer-legacy] [--strict-eol] [--json]",
     "  pi-charset install-hook [--encoding <enc>] [--eol CRLF|LF] [--prefer-legacy] [--strict-eol] [--force]",
     "  pi-charset mcp-config [--client codex|antigravity|cursor|windsurf|claude|generic] [--local] [--cwd <dir>] [...]",
+    "  pi-charset feedback <list | preview <fp> | issue-url <fp> | prune | clear>",
     "  pi-charset explain <file>",
-    "  pi-charset doctor [dir]",
     "  pi-charset scan [dir] [--init [--force]] [--dry-run] [--damaged] [--list-unknown]",
     "  pi-charset hints [dir]",
     "  pi-charset --version",
@@ -630,12 +834,18 @@ else if (cmd === "scan") {
   } catch (e) {
     process.exit(e.status ?? 1);
   }
+} else if (cmd === "setup") {
+  const core = await loadCore();
+  await runSetupCmd(rest, core);
 } else if (cmd === "check") {
   const core = await loadCore();
   await runCheck(rest, core);
 } else if (cmd === "doctor") {
   const core = await loadCore();
   await runDoctor(rest, core);
+} else if (cmd === "feedback") {
+  const core = await loadCore();
+  await runFeedbackCmd(rest, core);
 } else if (cmd === "explain") {
   if (rest.includes("--help") || rest.includes("-h") || rest.length === 0) {
     console.log("Usage: pi-charset explain <file>");

@@ -6,10 +6,12 @@ import { once } from "node:events";
 import { mkdir } from "node:fs/promises";
 import * as path from "node:path";
 import { findNearestConfig, getRuntimeDefaults } from "../config";
+import { getIncidentRecorder, type IncidentRecorder } from "../diagnostics/incidents";
 import { containsNul } from "../encoding/classify";
 import { detectSupportedImageMimeType } from "../encoding/mime";
 import { compactRangeDiff, executeApplyPatch } from "../edit/apply-patch-core";
 import { EditError } from "../edit/diagnostics";
+import { CharsetFault, isCharsetFault, REPORTABLE_FAULT_CODES, toMcpErrorEnvelope, type FaultMetadata } from "../faults";
 import { formatUpdatedHashlines, planHashlineEdits, type HashlineOp } from "../edit/hashline";
 import { planPatchEdits } from "../edit/patch";
 import { resolveEditPath, resolveReadPathCompat } from "../edit/paths";
@@ -47,11 +49,68 @@ const MCP_INSTRUCTIONS =
   "for all text file operations to preserve exact encodings (GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8), BOM, and CRLF/LF line endings. " +
   "When multiple agents share a workspace, pass the `version` returned by charset_read as `expectedVersion` to charset_write/charset_edit.";
 
-class InputValidationError extends Error {
+class InputValidationError extends CharsetFault {
   constructor(message: string) {
-    super(`[INVALID_INPUT; not_applied] ${message}`);
+    super(`[INVALID_INPUT; not_applied] ${message}`, {
+      code: "INVALID_INPUT",
+      category: "input",
+      phase: "validate",
+      outcome: "not_applied",
+      retryable: false,
+      actionHint: "Fix the tool input parameters and retry.",
+    });
     this.name = "InputValidationError";
   }
+}
+
+function mapClientName(raw: unknown): string {
+  if (typeof raw !== "string") return "generic";
+  const s = raw.trim().toLowerCase();
+  if (s.includes("codex")) return "codex";
+  if (s.includes("antigravity-ide")) return "antigravity-ide";
+  if (s.includes("antigravity-app")) return "antigravity-app";
+  if (s.includes("antigravity") || s === "agy") return "agy";
+  if (s.includes("claude")) return "claude";
+  if (s.includes("cursor")) return "cursor";
+  if (s.includes("windsurf")) return "windsurf";
+  if (s === "pi") return "pi";
+  return "generic";
+}
+
+function toolToOperation(toolName: string): string {
+  switch (toolName) {
+    case "charset_read": return "read";
+    case "charset_write": return "write";
+    case "charset_edit": return "edit";
+    case "charset_apply_patch": return "apply_patch";
+    case "charset_grep": return "grep";
+    case "charset_check": return "check";
+    case "charset_fix": return "fix";
+    default: return "unknown";
+  }
+}
+
+function faultFromCaught(err: unknown): FaultMetadata {
+  if (isCharsetFault(err)) return err.fault;
+  if (err instanceof EditError) return err.toFaultMetadata();
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ENOENT") {
+    return { code: "NOT_FOUND", category: "io", phase: "detect", outcome: "not_applied", retryable: false, actionHint: "Check the file path and retry." };
+  }
+  if (code === "EACCES" || code === "EPERM") {
+    return { code: "PERMISSION_DENIED", category: "io", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Check file permissions and retry." };
+  }
+  if (code === "EBUSY") {
+    return { code: "LOCK_BUSY", category: "io", phase: "commit", retryable: true, outcome: "not_applied", actionHint: "Close external editors locking the file and retry." };
+  }
+  return {
+    code: "INTERNAL",
+    category: "engine",
+    phase: "unknown",
+    outcome: "unknown",
+    retryable: false,
+    actionHint: "Re-read the target file to verify on-disk state; run `pi-charset feedback list` to inspect sanitized local diagnostics.",
+  };
 }
 
 function coercePathArg(args: Record<string, unknown>): string | undefined {
@@ -136,6 +195,7 @@ export const MCP_TOOLS = [
     name: "charset_read",
     description:
       "Read a text file preserving exact encoding/BOM/EOL (GBK, GB18030, Big5, Shift_JIS, EUC-KR, UTF-16, UTF-8) and return its SHA-1 version for safe edits. Supports outline=true, ranges=[[start,end],...], offset/limit, and hashlines=true. Output is strictly bounded.",
+    _meta: { "antigravity/alwaysLoad": true },
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -179,6 +239,7 @@ export const MCP_TOOLS = [
     name: "charset_edit",
     description:
       "Edit a file atomically while preserving its exact encoding, BOM, line endings, and untouched bytes. Supply exactly one of: edits ([{oldText, newText}]), hashlines (anchored replace/delete/insert_after/insert_before), patch (unified/Codex/Aider diff), or wholeFile.",
+    _meta: { "antigravity/alwaysLoad": true },
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -228,6 +289,7 @@ export const MCP_TOOLS = [
     name: "charset_grep",
     description:
       "Search files across UTF-8, GBK, GB18030, Big5, Shift_JIS, EUC-KR, EUC-JP, and UTF-16 using encoding-verified multi-pass ripgrep. Supports filesOnly=true and hashlines=true. Propagates ripgrep errors explicitly.",
+    _meta: { "antigravity/alwaysLoad": true },
     inputSchema: {
       type: "object",
       additionalProperties: false,
@@ -314,7 +376,35 @@ function validateRpcEnvelope(
   return { ok: true, req: obj as unknown as JsonRpcRequest };
 }
 
-export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = createReadScope()) {
+export function createMcpDispatcher(
+  defaultCwd: string,
+  scope: ReadScope = createReadScope(),
+  opts?: { client?: string; recorder?: IncidentRecorder },
+) {
+  let activeClient = mapClientName(opts?.client);
+  const recordFault = (fault: FaultMetadata, operation: string) => {
+    if (!REPORTABLE_FAULT_CODES.has(fault.code)) return;
+    const rec = opts?.recorder ?? getIncidentRecorder(activeClient);
+    rec.record({
+      code: fault.code,
+      operation,
+      phase: fault.phase,
+      outcome: fault.outcome,
+      encoding: fault.encoding,
+      eol: fault.eol,
+      fileBytes: fault.fileBytes,
+    });
+  };
+
+  const failTool = (message: string, fault: FaultMetadata, operation: string): ToolCallOutcome => {
+    recordFault(fault, operation);
+    return {
+      text: message,
+      isError: true,
+      structuredContent: toMcpErrorEnvelope(fault) as unknown as Record<string, unknown>,
+    };
+  };
+
   const resolveCwd = (args: Record<string, unknown>) => {
     const cwdArg = coerceOptionalString(args, "cwd");
     return cwdArg && cwdArg.trim() ? path.resolve(defaultCwd, cwdArg) : defaultCwd;
@@ -326,7 +416,11 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
     if (name === "charset_read") {
       const pathArg = coercePathArg(args);
       if (!pathArg) {
-        return { text: "[INVALID_INPUT; not_applied] path is required.", isError: true };
+        return failTool(
+          "[INVALID_INPUT; not_applied] path is required.",
+          { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass path or file_path." },
+          "edit",
+        );
       }
       const outlineArg = coerceOptionalBoolean(args, "outline") ?? false;
       const hashlinesOpt = coerceOptionalBoolean(args, "hashlines");
@@ -346,18 +440,18 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
       );
       const buf = await readOps.readFile(absPath);
       if (detectSupportedImageMimeType(buf)) {
-        return {
-          text: `[BINARY_IMAGE] ${absPath} (${buf.length}B) is an image file; use a binary/image reader.`,
-          isError: true,
-          structuredContent: { path: absPath, kind: "image", bytesOnDisk: buf.length },
-        };
+        return failTool(
+          `[BINARY_IMAGE] ${absPath} (${buf.length}B) is an image file; use a binary/image reader.`,
+          { code: "BINARY_FILE", category: "policy", phase: "detect", outcome: "not_applied", retryable: false, actionHint: "Use an image/binary reader for image files.", fileBytes: buf.length },
+          "read",
+        );
       }
       if (containsNul(buf)) {
-        return {
-          text: `[BINARY_FILE] ${absPath} (${buf.length}B) contains NUL bytes and cannot be displayed as text.`,
-          isError: true,
-          structuredContent: { path: absPath, kind: "binary", bytesOnDisk: buf.length },
-        };
+        return failTool(
+          `[BINARY_FILE] ${absPath} (${buf.length}B) contains NUL bytes and cannot be displayed as text.`,
+          { code: "BINARY_FILE", category: "policy", phase: "detect", outcome: "not_applied", retryable: false, actionHint: "Binary files are refused by text tools.", fileBytes: buf.length },
+          "read",
+        );
       }
       if (scope.epoch === epoch && observed) scope.baselines.set(observed.key, observed.version);
 
@@ -420,7 +514,11 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
     if (name === "charset_write") {
       const pathArg = coercePathArg(args);
       if (!pathArg || typeof args.content !== "string") {
-        return { text: "[INVALID_INPUT; not_applied] path and content are required.", isError: true };
+        return failTool(
+          "[INVALID_INPUT; not_applied] path and content are required.",
+          { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass path (or file_path) and content." },
+          "write",
+        );
       }
       const expectedVersion = coerceOptionalString(args, "expectedVersion");
       const absPath = resolveEditPath(pathArg, baseCwd);
@@ -436,7 +534,11 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
     if (name === "charset_edit") {
       const pathArg = coercePathArg(args);
       if (!pathArg) {
-        return { text: "[INVALID_INPUT; not_applied] path is required.", isError: true };
+        return failTool(
+          "[INVALID_INPUT; not_applied] path is required.",
+          { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass path or file_path." },
+          "edit",
+        );
       }
       const expectedVersion = coerceOptionalString(args, "expectedVersion");
       const presentModes = [
@@ -446,10 +548,11 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
         args.wholeFile !== undefined ? "wholeFile" : null,
       ].filter((m): m is "edits" | "hashlines" | "patch" | "wholeFile" => m !== null);
       if (presentModes.length !== 1) {
-        return {
-          text: "[INVALID_INPUT; not_applied] Supply exactly one of: edits, hashlines, patch, or wholeFile.",
-          isError: true,
-        };
+        return failTool(
+          "[INVALID_INPUT; not_applied] Supply exactly one of: edits, hashlines, patch, or wholeFile.",
+          { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass exactly one edit payload: edits, hashlines, patch, or wholeFile." },
+          "edit",
+        );
       }
       const mode = presentModes[0];
       const editsArg = mode === "edits" ? coerceArrayArg<EditReplacement>(args.edits, "edits", true) : undefined;
@@ -494,7 +597,11 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
 
     if (name === "charset_apply_patch") {
       if (typeof args.patch !== "string" || !args.patch.trim()) {
-        return { text: "[INVALID_INPUT; not_applied] patch is required.", isError: true };
+        return failTool(
+          "[INVALID_INPUT; not_applied] patch is required.",
+          { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass a non-empty patch string." },
+          "apply_patch",
+        );
       }
       const res = await executeApplyPatch(baseCwd, args.patch, scope, signal);
       return {
@@ -513,7 +620,11 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
 
     if (name === "charset_grep") {
       if (typeof args.pattern !== "string" || !args.pattern) {
-        return { text: "[INVALID_INPUT; not_applied] pattern is required.", isError: true };
+        return failTool(
+          "[INVALID_INPUT; not_applied] pattern is required.",
+          { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass a non-empty search pattern." },
+          "grep",
+        );
       }
       const ignoreCase = coerceOptionalBoolean(args, "ignoreCase") ?? false;
       const literal = coerceOptionalBoolean(args, "literal") ?? false;
@@ -539,23 +650,21 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
         signal,
       );
       if (!res) {
-        return {
-          text: "[GREP_UNAVAILABLE] ripgrep (rg) was not found or search path is invalid.",
-          isError: true,
-          structuredContent: { status: "failed", error: "ripgrep unavailable or invalid path" },
-        };
+        return failTool(
+          "[GREP_UNAVAILABLE] ripgrep (rg) was not found or search path is invalid.",
+          { code: "SEARCH_ENGINE_FAILED", category: "compatibility", phase: "search", outcome: "not_applied", retryable: false, actionHint: "Run `pi-charset doctor` to verify ripgrep availability and search path." },
+          "grep",
+        );
       }
       if (res.status === "failed") {
-        return {
-          text: res.text,
-          isError: true,
-          structuredContent: {
-            status: "failed",
-            error: res.error,
-            searchedWith: res.searchedWith,
-            failedPasses: res.failedPasses,
-          },
-        };
+        const isSyntax = /regex parse error/i.test(res.error ?? "");
+        return failTool(
+          res.text,
+          isSyntax
+            ? { code: "INVALID_INPUT", category: "input", phase: "search", outcome: "not_applied", retryable: false, actionHint: "Fix the regular expression or pass literal=true." }
+            : { code: "SEARCH_ENGINE_FAILED", category: "compatibility", phase: "search", outcome: "not_applied", retryable: true, actionHint: "Check search pattern and ripgrep status via `pi-charset doctor`." },
+          "grep",
+        );
       }
       return {
         text: res.text,
@@ -598,7 +707,11 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
       if (action === "normalize_eol") {
         const to = (toArg ?? "").toUpperCase();
         if (!pathArg || (to !== "CRLF" && to !== "LF")) {
-          return { text: "[INVALID_INPUT; not_applied] normalize_eol requires path and to='CRLF'|'LF'.", isError: true };
+          return failTool(
+            "[INVALID_INPUT; not_applied] normalize_eol requires path and to='CRLF'|'LF'.",
+            { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass path and to='CRLF' or to='LF'." },
+            "fix",
+          );
         }
         const absPath = resolveEditPath(pathArg, baseCwd);
         const res = await normalizeFileLineEndings(absPath, to, scope, dryRun);
@@ -610,7 +723,11 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
       }
       if (action === "convert") {
         if (!pathArg || !toArg || !toArg.trim()) {
-          return { text: "[INVALID_INPUT; not_applied] convert requires path and to='<encoding>'.", isError: true };
+          return failTool(
+            "[INVALID_INPUT; not_applied] convert requires path and to='<encoding>'.",
+            { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass path and target encoding in to." },
+            "fix",
+          );
         }
         const absPath = resolveEditPath(pathArg, baseCwd);
         const res = await convertFileEncoding(absPath, toArg, scope, { bom, dryRun });
@@ -636,7 +753,20 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
           return {
             text: res.reason,
             isError: true,
-            structuredContent: { ok: false, action: "undo", dryRun, applied: false, reason: res.reason },
+            structuredContent: {
+              ...toMcpErrorEnvelope({
+                code: "CONFLICT",
+                category: "conflict",
+                phase: "rollback",
+                outcome: "not_applied",
+                retryable: false,
+                actionHint: "Inspect the file and session journal before retrying undo.",
+              }),
+              ok: false,
+              action: "undo",
+              dryRun,
+              reason: res.reason,
+            },
           };
         }
         const items = res.entries ?? [{ entry: res.entry, action: res.action }];
@@ -663,10 +793,18 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
           },
         };
       }
-      return { text: `[INVALID_INPUT; not_applied] Unknown action "${action}".`, isError: true };
+      return failTool(
+        `[INVALID_INPUT; not_applied] Unknown action "${action}".`,
+        { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Use action: normalize_eol, convert, auto_fix_eol, or undo." },
+        "fix",
+      );
     }
 
-    return { text: `Unknown tool: ${name}`, isError: true };
+    return failTool(
+      `[INVALID_INPUT; not_applied] Unknown tool: ${name}`,
+      { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Call tools/list to inspect available tool names." },
+      "unknown",
+    );
   }
 
   async function handleRequest(rawReq: unknown, signal?: AbortSignal): Promise<JsonRpcResponse | null> {
@@ -680,6 +818,10 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
       return null;
     }
     if (req.method === "initialize") {
+      if (!opts?.client) {
+        const clientInfo = req.params?.clientInfo as Record<string, unknown> | undefined;
+        activeClient = mapClientName(clientInfo?.name);
+      }
       const requested = typeof req.params?.protocolVersion === "string" ? req.params.protocolVersion : "2024-11-05";
       const protocolVersion = SUPPORTED_PROTOCOLS.has(requested) ? requested : "2024-11-05";
       return {
@@ -732,7 +874,9 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
               },
             };
       } catch (err) {
-        const msg = err instanceof EditError || err instanceof InputValidationError || err instanceof Error ? err.message : String(err);
+        const fault = faultFromCaught(err);
+        recordFault(fault, toolToOperation(toolName));
+        const msg = err instanceof EditError || err instanceof CharsetFault || err instanceof Error ? err.message : String(err);
         return isNotification
           ? null
           : {
@@ -740,6 +884,7 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
               id: id ?? null,
               result: {
                 content: [{ type: "text", text: msg }],
+                structuredContent: toMcpErrorEnvelope(fault),
                 isError: true,
               },
             };
@@ -757,8 +902,8 @@ export function createMcpDispatcher(defaultCwd: string, scope: ReadScope = creat
 }
 
 /** Run the MCP server over stdin/stdout (supports newline-delimited JSON-RPC and Content-Length framing, backpressure drain, cancellation, and error isolation). */
-export function startMcpStdioServer(defaultCwd = process.cwd()): void {
-  const { handleRequest } = createMcpDispatcher(defaultCwd);
+export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?: string }): void {
+  const { handleRequest } = createMcpDispatcher(defaultCwd, createReadScope(), { client: opts?.client });
   let buf: Buffer = Buffer.alloc(0);
   let useContentLength = false;
   let chain = Promise.resolve();
@@ -916,6 +1061,7 @@ export function startMcpStdioServer(defaultCwd = process.cwd()): void {
     const rest = buf.toString("utf8").trim();
     if (rest) dispatchRaw(rest);
     void chain.finally(async () => {
+      await getIncidentRecorder(mapClientName(opts?.client)).flush(500).catch(() => undefined);
       await flushStdout();
       process.exitCode = 0;
     });

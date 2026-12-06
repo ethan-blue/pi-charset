@@ -45,6 +45,7 @@ import {
 import iconv from "iconv-lite";
 import { planEdits, type EditReplacement, type PlannedText } from "./edit/plan";
 import { EditError } from "./edit/diagnostics";
+import { CharsetFault } from "./faults";
 import { pushEncodingNote } from "./notify";
 import { autoCommit, recordWrite } from "./journal";
 import {
@@ -193,19 +194,24 @@ function isFreshCacheHit(entry: DecodedReadEntry | undefined, curStamp: FileStam
   );
 }
 
-function mixedLineEndingError(absPath: string, locale?: LocaleMode, suggested?: "CRLF" | "LF"): Error {
+function mixedLineEndingError(absPath: string, locale?: LocaleMode, suggested?: "CRLF" | "LF"): CharsetFault {
   const rec = (suggested ?? "lf").toLowerCase();
-  if (resolveLocale(locale) === "en") {
-    return new Error(
-      `[MIXED_EOL; not_applied] Refused to write ${absPath}: file contains mixed CRLF and LF line endings. ` +
-        `Run /charset fix ${absPath} (or /charset-normalize-eol ${absPath} --to ${rec}) before editing.`,
-    );
-  }
-  return new Error(
-    `[MIXED_EOL; not_applied] 拒写 ${absPath}：文件同时包含 CRLF 与 LF（混合换行）。` +
-      `直接写入会将全文行尾统一，已拒绝修改；文件仍可正常读取。` +
-      `请先执行 /charset fix（或 /charset-normalize-eol ${absPath} --to ${rec}）一键统一为多数行尾后再修改。`,
-  );
+  const msg =
+    resolveLocale(locale) === "en"
+      ? `[MIXED_EOL; not_applied] Refused to write ${absPath}: file contains mixed CRLF and LF line endings. ` +
+        `Run /charset fix ${absPath} (or /charset-normalize-eol ${absPath} --to ${rec}) before editing.`
+      : `[MIXED_EOL; not_applied] 拒写 ${absPath}：文件同时包含 CRLF 与 LF（混合换行）。` +
+        `直接写入会将全文行尾统一，已拒绝修改；文件仍可正常读取。` +
+        `请先执行 /charset fix（或 /charset-normalize-eol ${absPath} --to ${rec}）一键统一为多数行尾后再修改。`;
+  return new CharsetFault(msg, {
+    code: "MIXED_EOL",
+    category: "policy",
+    phase: "validate",
+    outcome: "not_applied",
+    retryable: false,
+    actionHint: `Normalize line endings first via charset_fix(action='normalize_eol', to='${(suggested ?? "LF").toUpperCase()}').`,
+    eol: "MIXED",
+  });
 }
 
 async function readAsUtf8Buffer(
@@ -286,21 +292,35 @@ function isNotFound(e: unknown): boolean {
 }
 
 /** Replacing a hard-linked path with a fresh inode would silently leave the other names on stale content. */
-function hardLinkError(absPath: string, nlink: number, locale?: LocaleMode): Error {
-  if (resolveLocale(locale) === "en") {
-    return new Error(
-      `[HARDLINK_REFUSED; not_applied] Refused to write ${absPath}: file has ${nlink} hard links; atomic replacement would detach sibling links.`,
-    );
-  }
-  return new Error(
-    `[HARDLINK_REFUSED; not_applied] 拒写 ${absPath}：该文件有 ${nlink} 个硬链接。替换会断开与其他路径名的关联，已拒绝写入。请直接修改原文件或先解除硬链接。`,
-  );
+function hardLinkError(absPath: string, nlink: number, locale?: LocaleMode): CharsetFault {
+  const msg =
+    resolveLocale(locale) === "en"
+      ? `[HARDLINK_REFUSED; not_applied] Refused to write ${absPath}: file has ${nlink} hard links; atomic replacement would detach sibling links.`
+      : `[HARDLINK_REFUSED; not_applied] 拒写 ${absPath}：该文件有 ${nlink} 个硬链接。替换会断开与其他路径名的关联，已拒绝写入。请直接修改原文件或先解除硬链接。`;
+  return new CharsetFault(msg, {
+    code: "UNSUPPORTED_FILE",
+    category: "policy",
+    phase: "validate",
+    outcome: "not_applied",
+    retryable: false,
+    actionHint: "Unlink extra hard links or modify a single-link file directly.",
+  });
 }
 
-const symlinkError = (absPath: string, locale?: LocaleMode) =>
-  resolveLocale(locale) === "en"
-    ? new Error(`[SYMLINK_REFUSED; not_applied] Refused to write ${absPath}: path is a symbolic link. Edit the link target directly.`)
-    : new Error(`[SYMLINK_REFUSED; not_applied] 拒写 ${absPath}：该路径为符号链接（symlink）。为防止替换符号链接本身或引发安全竞态，已拒绝写入。请直接对目标文件进行修改。`);
+const symlinkError = (absPath: string, locale?: LocaleMode): CharsetFault =>
+  new CharsetFault(
+    resolveLocale(locale) === "en"
+      ? `[SYMLINK_REFUSED; not_applied] Refused to write ${absPath}: path is a symbolic link. Edit the link target directly.`
+      : `[SYMLINK_REFUSED; not_applied] 拒写 ${absPath}：该路径为符号链接（symlink）。为防止替换符号链接本身或引发安全竞态，已拒绝写入。请直接对目标文件进行修改。`,
+    {
+      code: "UNSUPPORTED_FILE",
+      category: "policy",
+      phase: "validate",
+      outcome: "not_applied",
+      retryable: false,
+      actionHint: "Resolve and target the real file behind the symbolic link.",
+    },
+  );
 
 /** Read the target file once prior to writing (returns null if the file does not exist yet). Rejects symlinks. */
 async function readExistingOrNull(absPath: string): Promise<Buffer | null> {
@@ -388,9 +408,25 @@ function applyGate1(
           `本次已升为 GB18030 写出`,
       };
     }
-    throw new Error(gate1Message(absPath, text, unmappableChars(text, "GB18030"), "GB18030", strategy, locale));
+    throw new CharsetFault(gate1Message(absPath, text, unmappableChars(text, "GB18030"), "GB18030", strategy, locale), {
+      code: "UNMAPPABLE",
+      category: "policy",
+      phase: "encode",
+      outcome: "not_applied",
+      retryable: false,
+      actionHint: "Replace unsupported characters or change target encoding explicitly.",
+      encoding: "GB18030",
+    });
   }
-  throw new Error(gate1Message(absPath, text, bad, enc, strategy, locale));
+  throw new CharsetFault(gate1Message(absPath, text, bad, enc, strategy, locale), {
+    code: "UNMAPPABLE",
+    category: "policy",
+    phase: "encode",
+    outcome: "not_applied",
+    retryable: false,
+    actionHint: `Replace unsupported characters for ${enc} or change target encoding explicitly.`,
+    encoding: enc,
+  });
 }
 
 function encodeForWrite(
@@ -419,12 +455,21 @@ function encodeForWrite(
 
   const upper = encoding.toUpperCase();
   if (!isWellFormed(restored)) {
-    throw new Error(
+    throw new CharsetFault(
       resolveLocale(plan.rule?.locale) === "en"
         ? `[INVALID_UNICODE; not_applied] Refused to write ${absPath}: content contains lone UTF-16 surrogates.`
         : upper === "UTF-8"
           ? `[INVALID_UNICODE; not_applied] 拒写 ${absPath}：内容含孤立 UTF-16 代理项，UTF-8 编码会产生 U+FFFD，已拒绝落盘。`
           : `[INVALID_UNICODE; not_applied] 拒写 ${absPath}：内容含孤立 UTF-16 代理项，已拒绝落盘。`,
+      {
+        code: "UNMAPPABLE",
+        category: "input",
+        phase: "encode",
+        outcome: "not_applied",
+        retryable: false,
+        actionHint: "Remove lone UTF-16 surrogate code units from the text before writing.",
+        encoding,
+      },
     );
   }
   if (upper === "UTF-8") {
@@ -432,10 +477,19 @@ function encodeForWrite(
     const bodyBytes = Buffer.from(restored, "utf-8");
     const out = bom.length ? Buffer.concat([bom, bodyBytes]) : bodyBytes;
     if (bom.length === 0 && containsNul(out)) {
-      throw new Error(
+      throw new CharsetFault(
         resolveLocale(plan.rule?.locale) === "en"
           ? `[UNENCODABLE; not_applied] Refused to write ${absPath}: content contains NUL bytes and would classify as binary.`
           : `[UNENCODABLE; not_applied] 拒写 ${absPath}：内容包含 NUL 字节，落盘后将被判为二进制文件，已拒绝写入。`,
+        {
+          code: "UNMAPPABLE",
+          category: "policy",
+          phase: "encode",
+          outcome: "not_applied",
+          retryable: false,
+          actionHint: "Remove NUL (0x00) characters before writing text files.",
+          encoding: "UTF-8",
+        },
       );
     }
     return { bytes: out, text: restored, bomLen: bom.length, provenLossless: true };
@@ -446,18 +500,36 @@ function encodeForWrite(
     plan.addBom === "utf16le" ? BOM_BYTES.utf16le : plan.addBom === "utf16be" ? BOM_BYTES.utf16be : Buffer.alloc(0);
   const out = bom.length ? Buffer.concat([bom, bytes]) : bytes;
   if ((bom.length === 0 && containsNul(out)) || (upper === "UTF-16LE" && bom.length > 0 && restored.startsWith("\u0000"))) {
-    throw new Error(
+    throw new CharsetFault(
       resolveLocale(plan.rule?.locale) === "en"
         ? `[UNENCODABLE; not_applied] Refused to write ${absPath}: encoded output contains NUL bytes that would classify as binary.`
         : `[UNENCODABLE; not_applied] 拒写 ${absPath}：编码输出包含 NUL 字节，落盘后将被判为二进制文件，已拒绝写入。`,
+      {
+        code: "UNMAPPABLE",
+        category: "policy",
+        phase: "encode",
+        outcome: "not_applied",
+        retryable: false,
+        actionHint: "Remove NUL (0x00) characters before writing text files.",
+        encoding,
+      },
     );
   }
   // When fastCanEncodeAll already proved every scalar value round-trips cleanly without combining sequences,
   // decoding the full output buffer again is redundant.
   const fastOk = fastCanEncodeAll(restored, encoding) === true;
   if (!fastOk && decodeToUtf8(out.subarray(bom.length), encoding) !== restored) {
-    throw new Error(
+    throw new CharsetFault(
       `拒写 ${absPath}：内容经 ${encoding} 编码后解码不一致，已拒绝落盘。可将 writeEncoding 改为 UTF-8 或 GB18030。`,
+      {
+        code: "UNMAPPABLE",
+        category: "policy",
+        phase: "encode",
+        outcome: "not_applied",
+        retryable: false,
+        actionHint: `Replace characters that do not round-trip in ${encoding}, or change target encoding.`,
+        encoding,
+      },
     );
   }
   return { bytes: out, text: restored, bomLen: bom.length, provenLossless: true };
@@ -569,16 +641,42 @@ async function writeEncodedLocked(
   if (expectedVersion !== undefined) {
     const actualVersion = prevRaw === null ? "absent" : sha1(prevRaw);
     if (actualVersion !== expectedVersion) {
-      throw new Error(
+      throw new CharsetFault(
         resolveLocale() === "en"
           ? `[STALE_VERSION; not_applied] Refused to write ${absPath}: expectedVersion=${expectedVersion} does not match on-disk version (${actualVersion}). Re-read before writing.`
           : `[STALE_VERSION; not_applied] 拒写 ${absPath}：请求版本 ${expectedVersion} 与磁盘当前版本（${actualVersion}）不一致。请重新读取后再写入。`,
+        {
+          code: "STALE_VERSION",
+          category: "conflict",
+          phase: "validate",
+          outcome: "not_applied",
+          retryable: true,
+          actionHint: "Re-read using charset_read, then retry with the latest version.",
+          fileBytes: prevRaw?.length,
+        },
       );
     }
   }
   const plan = await resolveWritePlan(absPath, utf8content, prevRaw);
   const locale = plan.rule?.locale;
-  if (plan.reject) throw new Error(`[GATE3_REJECTED; not_applied] ${plan.reject}`);
+  if (plan.reject) {
+    const rejectCode =
+      plan.kind === "binary"
+        ? "BINARY_FILE"
+        : plan.verdict?.crossFamilyAmbiguous
+          ? "AMBIGUOUS_ENCODING"
+          : "UNKNOWN_ENCODING";
+    throw new CharsetFault(`[GATE3_REJECTED; not_applied] ${plan.reject}`, {
+      code: rejectCode,
+      category: "policy",
+      phase: "detect",
+      outcome: "not_applied",
+      retryable: false,
+      actionHint: "Inspect the file with charset_check and resolve or declare its encoding before writing.",
+      encoding: plan.verdict?.encoding,
+      fileBytes: prevRaw?.length,
+    });
+  }
   for (const w of plan.warnings) pushEncodingNote(absPath, w);
 
   const g1 = applyGate1(plan, utf8content, absPath);
@@ -589,17 +687,34 @@ async function writeEncodedLocked(
     const remembered = scope.baselines.get(key);
     if (remembered !== undefined) {
       if (prevRaw === null) {
-        throw new Error(
+        throw new CharsetFault(
           resolveLocale(locale) === "en"
             ? `[STALE_READ; not_applied] Refused to write ${absPath}: file was deleted externally after the last read.`
             : `[STALE_READ; not_applied] 拒写 ${absPath}：文件自上次读取后已被外部删除。请重新确认后再操作。`,
+          {
+            code: "STALE_VERSION",
+            category: "conflict",
+            phase: "validate",
+            outcome: "not_applied",
+            retryable: true,
+            actionHint: "Verify file existence and re-read before writing.",
+          },
         );
       }
       if (sha1(prevRaw) !== remembered) {
-        throw new Error(
+        throw new CharsetFault(
           resolveLocale(locale) === "en"
             ? `[STALE_READ; not_applied] Refused to write ${absPath}: file was modified externally since the last read. Re-read before writing.`
             : `[STALE_READ; not_applied] 拒写 ${absPath}：文件自上次读取后已被外部修改（磁盘内容与读取基线不一致）。请重新读取该文件后再修改。`,
+          {
+            code: "STALE_VERSION",
+            category: "conflict",
+            phase: "validate",
+            outcome: "not_applied",
+            retryable: true,
+            actionHint: "Re-read using charset_read, then rebuild the write.",
+            fileBytes: prevRaw.length,
+          },
         );
       }
     }
@@ -610,11 +725,23 @@ async function writeEncodedLocked(
   try {
     await seam.writeBytes(absPath, bytes, prevRaw);
   } catch (e) {
-    throw new Error(
+    if (e instanceof CharsetFault || e instanceof EditError) throw e;
+    throw new CharsetFault(
       resolveLocale(locale) === "en"
         ? `[WRITE_FAILED; unknown] Failed writing ${absPath}: ${(e as Error).message}. Disk state is unverified; re-read before retrying.`
         : `[WRITE_FAILED; unknown] 写入 ${absPath} 失败：${(e as Error).message}。磁盘当前状态未验证，请重新读取确认后再重试。` +
           `${g1.note ? `（${g1.note}）` : ""}`,
+      {
+        code: "WRITE_FAILED",
+        category: "io",
+        phase: "commit",
+        outcome: "uncertain",
+        retryable: false,
+        actionHint: "Re-read the file to confirm on-disk state before retrying.",
+        encoding: g1.encoding,
+        eol: detectLineEndingKind(bytes, g1.encoding),
+        fileBytes: prevRaw?.length ?? bytes.length,
+      },
     );
   }
   const entry = await recordWrite(absPath, prevRaw, bytes, "write");
@@ -623,7 +750,7 @@ async function writeEncodedLocked(
     const problem = await verifyWritten(absPath, bytes, text, g1.encoding, plan.rule, bomLen, provenLossless);
     if (problem) {
       invalidatePathCaches(absPath);
-      throw new Error(
+      throw new CharsetFault(
         resolveLocale(locale) === "en"
           ? `[GATE2_VERIFY_FAILED; unknown] Post-write verification failed for ${absPath}: ${problem}. On-disk state was preserved without rollback and nothing was auto-committed; re-read before retrying.`
           : `[GATE2_VERIFY_FAILED; unknown] 闸门 2（写后自校验）失败：${problem}。` +
@@ -631,6 +758,20 @@ async function writeEncodedLocked(
               ? `磁盘内容与本次写入不一致（可能被其它进程改写，外部修改冲突），已保留磁盘现状（未回滚、未自动提交）；请重新读取后决定。`
               : `文件写前不存在，已保留写出的内容供检查（未删除、未自动提交）；请读取核对后决定。`) +
             `${g1.note ? `（${g1.note}）` : ""}`,
+        {
+          code: "WRITE_VERIFY_FAILED",
+          category: "engine",
+          phase: "verify",
+          outcome: "uncertain",
+          retryable: false,
+          applied: false,
+          verified: false,
+          committed: false,
+          actionHint: "Re-read the file to inspect on-disk bytes; nothing was auto-committed.",
+          encoding: g1.encoding,
+          eol: detectLineEndingKind(bytes, g1.encoding),
+          fileBytes: prevRaw?.length ?? bytes.length,
+        },
       );
     }
   }

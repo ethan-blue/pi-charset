@@ -1,7 +1,26 @@
+import type { FaultMetadata } from "../faults";
+
 export type EditErrorCode =
   | "INVALID_INPUT" | "NOT_FOUND" | "AMBIGUOUS_MATCH" | "OVERLAPPING_EDITS" | "HASH_MISMATCH"
   | "UNSUPPORTED_FILE" | "UNENCODABLE" | "AMBIGUOUS_ENCODING" | "STALE_READ" | "STALE_PLAN"
   | "CANCELLED" | "TEMP_WRITE_FAILED" | "VERIFY_FAILED" | "COMMIT_UNKNOWN";
+
+const EDIT_ERROR_MAP: Readonly<Record<EditErrorCode, Omit<FaultMetadata, "outcome" | "applied" | "verified" | "committed">>> = {
+  INVALID_INPUT: { code: "INVALID_INPUT", category: "input", phase: "validate", retryable: false, actionHint: "Fix the edit input parameters and retry." },
+  NOT_FOUND: { code: "NOT_FOUND", category: "conflict", phase: "validate", retryable: true, actionHint: "Re-read the file with charset_read to confirm target text or path." },
+  AMBIGUOUS_MATCH: { code: "CONFLICT", category: "conflict", phase: "validate", retryable: true, actionHint: "Provide more context or use hashlines anchors for an exact match." },
+  OVERLAPPING_EDITS: { code: "INVALID_INPUT", category: "input", phase: "validate", retryable: false, actionHint: "Make edit ranges disjoint and retry." },
+  HASH_MISMATCH: { code: "STALE_VERSION", category: "conflict", phase: "validate", retryable: true, actionHint: "Re-read the file with hashlines=true and use the updated anchors." },
+  UNSUPPORTED_FILE: { code: "UNSUPPORTED_FILE", category: "policy", phase: "detect", retryable: false, actionHint: "Inspect the file with charset_check; symlinks, hardlinks, read-only, and binary files are refused." },
+  UNENCODABLE: { code: "UNMAPPABLE", category: "policy", phase: "encode", retryable: false, actionHint: "Replace unmappable characters or convert the file encoding explicitly via charset_fix." },
+  AMBIGUOUS_ENCODING: { code: "AMBIGUOUS_ENCODING", category: "policy", phase: "detect", retryable: false, actionHint: "Inspect with charset_check and declare the intended encoding before non-ASCII writes." },
+  STALE_READ: { code: "STALE_VERSION", category: "conflict", phase: "validate", retryable: true, actionHint: "Re-read using charset_read, then rebuild the edit with the latest version." },
+  STALE_PLAN: { code: "CONFLICT", category: "conflict", phase: "commit", retryable: true, actionHint: "Re-read using charset_read and retry the edit against the current file state." },
+  CANCELLED: { code: "CANCELLED", category: "io", phase: "commit", retryable: true, actionHint: "Retry if the cancellation was unintentional." },
+  TEMP_WRITE_FAILED: { code: "WRITE_FAILED", category: "io", phase: "commit", retryable: true, actionHint: "Check directory permissions and free disk space, then retry." },
+  VERIFY_FAILED: { code: "WRITE_VERIFY_FAILED", category: "engine", phase: "verify", retryable: false, actionHint: "Re-read the file to inspect on-disk state before retrying; use charset_fix(action='undo') if needed." },
+  COMMIT_UNKNOWN: { code: "WRITE_FAILED", category: "io", phase: "commit", retryable: false, actionHint: "Re-read the file to confirm on-disk state before retrying." },
+};
 
 export class EditError extends Error {
   readonly code: EditErrorCode;
@@ -11,6 +30,18 @@ export class EditError extends Error {
     this.code = code;
     this.commitState = commitState;
     this.name = "EditError";
+  }
+
+  toFaultMetadata(): FaultMetadata {
+    const base = EDIT_ERROR_MAP[this.code];
+    const outcome = this.commitState === "not_applied" ? "not_applied" : "uncertain";
+    return {
+      ...base,
+      outcome,
+      applied: false,
+      verified: false,
+      committed: false,
+    };
   }
 }
 

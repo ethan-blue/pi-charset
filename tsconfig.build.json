@@ -15,6 +15,7 @@
   },
   "include": [
     "src/version.ts",
+    "src/faults.ts",
     "src/path-key.ts",
     "src/notify.ts",
     "src/config.ts",
@@ -24,6 +25,8 @@
     "src/maintenance.ts",
     "src/read-view.ts",
     "src/grep-core.ts",
+    "src/diagnostics/**/*.ts",
+    "src/setup/**/*.ts",
     "src/encoding/**/*.ts",
     "src/edit/paths.ts",
     "src/edit/plan.ts",

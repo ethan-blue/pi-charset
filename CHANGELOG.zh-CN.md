@@ -8,6 +8,16 @@
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-06
+
+### 新增
+
+- **统一类型化故障契约（`src/faults.ts`）**：在核心 I/O（`src/operations.ts`）、编辑诊断（`src/edit/diagnostics.ts`）与 MCP 服务（`src/mcp/server.ts`）全链路落地 `CharsetFault` / `FaultMetadata`（`code`、`category`、`phase`、`outcome`、`retryable`、`actionHint`），确保所有失败分支均返回稳定结构化错误信封（`status: "failed"`、`error`、`applied`、`verified`、`committed`、`outcome`、`actionHint`），彻底消除从人类文本反推错误码。
+- **隐私优先本地诊断记录器（`src/diagnostics/incidents.ts`）与 `pi-charset feedback`**：集成零联网、有界内存与磁盘配额的纯白名单本地故障记录器（严禁记录源码、路径、原始异常文本、提示词或凭据；自动忽略正常安全拒绝；支持独立 OS 进程跨进程去重、每日槽位上限、14 天留存清理、篡改指纹校验及无 hardlink 文件系统安全回退；设 `PI_CHARSET_DIAGNOSTICS=0` 可彻底关闭），并在 CLI 新增 `pi-charset feedback list | preview <指纹> | issue-url <指纹> | prune | clear`。
+- **Host Adapter Registry 与真正的一键 `pi-charset setup`（`src/setup/adapters.ts`）**：为 Codex（`~/.codex/config.toml`）、Antigravity（`~/.gemini/config/mcp_config.json`）、Claude Code 与 Cursor 提供幂等、原子、无损的 `setup` / `--dry-run` / `--uninstall` / `--rollback`，写入永久绝对路径的 `node` + `pi-charset-mcp.mjs` 入口（完整保留第三方 MCP 配置，遇非法 JSON 拒绝覆盖），并在隔离临时目录执行合成 GBK+CRLF `read`/`edit`/`undo` 端到端自检。
+- **升级 `pi-charset doctor --json` / `--fix` 与 AGY 选择性 `_meta`**：`doctor --json` 输出稳定的机器可读诊断状态（严格区分 `not_installed` / `unregistered` / `registered` / `handshake_verified` / `degraded` 与真实防护边界）；`doctor --fix` 仅安全修复 `pi-charset` 自有失效条目，绝不触碰用户源码或自定义钩子；在 3 个高频核心 MCP 工具（`charset_read`、`charset_edit`、`charset_grep`）上选择性标记 `_meta: { "antigravity/alwaysLoad": true }`。
+- **独立多进程并发与全套硬化回归测试**：新增双独立 OS 进程 `pi-charset-mcp` 并发 `expectedVersion` 验证、中文/空格/括号/方括号复杂路径测试、隐私与跨进程去重测试以及隔离 `HOME` 安装/回滚/卸载测试（`test/diagnostics-incidents.test.ts`、`test/setup-adapters.test.ts`、`test/cross-process-and-faults.test.ts`）。
+
 ## [0.1.7] - 2026-12-06
 
 ### 修复

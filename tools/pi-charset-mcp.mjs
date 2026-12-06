@@ -25,6 +25,7 @@ function failArg(msg) {
 
 const argv = process.argv.slice(2);
 let cwd = process.cwd();
+let clientName;
 const rawEnvEol = (process.env.PI_CHARSET_EOL ?? "").trim();
 if (rawEnvEol && !/^(CRLF|LF)$/i.test(rawEnvEol)) {
   failArg(`Invalid PI_CHARSET_EOL="${rawEnvEol}". Expected CRLF or LF.`);
@@ -77,6 +78,7 @@ for (let i = 0; i < argv.length; i++) {
     process.exit(0);
   }
   if (a === "--cwd") { cwd = path.resolve(requireValue(a, i)); i++; }
+  else if (a === "--client") { clientName = requireValue(a, i); i++; }
   else if (a === "--encoding") { defaults.sourceEncoding = requireValue(a, i); i++; }
   else if (a === "--write-encoding") { defaults.writeEncoding = requireValue(a, i); i++; }
   else if (a === "--eol") {
@@ -137,4 +139,4 @@ if (fs.existsSync(distServer) && fs.existsSync(distConfig)) {
 }
 
 setRuntimeDefaults(defaults);
-startMcpStdioServer(cwd);
+startMcpStdioServer(cwd, clientName ? { client: clientName } : undefined);

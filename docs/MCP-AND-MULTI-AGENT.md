@@ -18,14 +18,29 @@ When a team maintains a permanent legacy-encoded codebase (such as GBK embedded 
 
 If you want to pin defaults for a strict GBK repo **without adding a `.pi-charset.json` file**, pass CLI flags (`--encoding GBK --eol CRLF --prefer-legacy --hashlines --auto-commit`) or `PI_CHARSET_*` environment variables directly to `pi-charset-mcp`.
 
-Print ready-to-paste snippets or one-command installs:
+Print ready-to-paste snippets or run one-command idempotent setup (registers permanent absolute `node` + `pi-charset-mcp.mjs` paths without touching third-party MCP servers, and verifies GBK/CRLF round-trip in an isolated temp dir):
 
 ```bash
+# Automatic detection & registration for Codex / Antigravity / Claude / Cursor
+npx pi-charset setup --dry-run
+npx pi-charset setup
+npx pi-charset setup --uninstall
+npx pi-charset setup --rollback
+
+# Diagnostics, health JSON, and safe repair of stale pi-charset entries
+npx pi-charset doctor --json
+npx pi-charset doctor --fix
+
+# Local-only sanitized incident feedback (never uploads or opens browsers; set PI_CHARSET_DIAGNOSTICS=0 to disable)
+npx pi-charset feedback list
+npx pi-charset feedback preview <fingerprint>
+npx pi-charset feedback issue-url <fingerprint>
+
+# Or print config snippets manually
 npx pi-charset mcp-config --client codex
 npx pi-charset mcp-config --client cursor --local
 npx pi-charset mcp-config --client antigravity
 npx pi-charset mcp-config --client claude
-npx pi-charset doctor
 ```
 
 ### Codex (one-command CLI or `~/.codex/config.toml`)

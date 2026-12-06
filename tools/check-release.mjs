@@ -204,6 +204,9 @@ if (!skipPack) {
       "src/index.ts",
       "dist/mcp/server.js",
       "dist/config.js",
+      "dist/faults.js",
+      "dist/diagnostics/incidents.js",
+      "dist/setup/adapters.js",
       "dist/encoding/classify.js",
       "dist/operations.js",
       "dist/grep-core.js",
@@ -312,6 +315,15 @@ if (!skipPack) {
       const cliRun = spawnSync(process.execPath, [cliBin, "check", "--json", workDir], { encoding: "utf8", windowsHide: true, timeout: 10000 });
       if (cliRun.status !== 0) {
         throw new Error(`Installed node_modules CLI check failed (${cliRun.status}): ${cliRun.stderr || cliRun.stdout}`);
+      }
+      const fbRun = spawnSync(process.execPath, [cliBin, "feedback", "list"], {
+        env: { ...process.env, PI_CHARSET_DIAGNOSTICS_DIR: path.join(tmpSandbox, "diag") },
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 10000,
+      });
+      if (fbRun.status !== 0 || fbRun.stdout.trim() !== "[]") {
+        throw new Error(`Installed node_modules CLI feedback list failed (${fbRun.status}): ${fbRun.stderr || fbRun.stdout}`);
       }
     } finally {
       fs.rmSync(tmpSandbox, { recursive: true, force: true });

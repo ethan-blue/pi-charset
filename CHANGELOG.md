@@ -9,6 +9,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-06
+
+### Added
+
+- **Unified Typed Fault Contract (`src/faults.ts`)**: Replaced ad-hoc string errors across core I/O (`src/operations.ts`), edit/patch diagnostics (`src/edit/diagnostics.ts`), and MCP (`src/mcp/server.ts`) with typed `CharsetFault` / `FaultMetadata` (`code`, `category`, `phase`, `outcome`, `retryable`, `actionHint`) and a consistent machine-readable MCP error envelope (`status: "failed"`, `error`, `applied`, `verified`, `committed`, `outcome`, `actionHint`) on every failure branch.
+- **Privacy-First Local Incident Recorder (`src/diagnostics/incidents.ts`) & `pi-charset feedback`**: Integrated a zero-network, bounded, allowlist-only local diagnostic recorder (never records source code, paths, raw exception strings, prompts, or secrets; ignores expected operational rejections; deduplicates across independent OS processes with daily slot caps, 14-day retention pruning, fingerprint tamper verification, and safe fallback on filesystems without hard-link support; disable via `PI_CHARSET_DIAGNOSTICS=0`). Added `pi-charset feedback list | preview <fp> | issue-url <fp> | prune | clear`.
+- **Host Adapter Registry & One-Command `pi-charset setup` (`src/setup/adapters.ts`)**: Added idempotent, atomic, non-destructive setup, `--dry-run`, `--uninstall`, and `--rollback` for Codex (`~/.codex/config.toml`), Antigravity (`~/.gemini/config/mcp_config.json`), Claude Code, and Cursor using permanent absolute `node` + `pi-charset-mcp.mjs` entrypoints (preserving all third-party MCP servers and refusing to overwrite invalid JSON), paired with an isolated temp-dir synthetic GBK+CRLF `read`/`edit`/`undo` smoke test.
+- **Upgraded `pi-charset doctor --json` / `--fix` & Selective AGY `_meta`**: `doctor --json` now reports Node compatibility, live MCP smoke verification, honest per-client status (`not_installed` / `unregistered` / `registered` / `handshake_verified` / `degraded`), Git hook enforcement, and local diagnostics state; `doctor --fix` repairs only broken `pi-charset`-owned MCP entries. Added selective `_meta: { "antigravity/alwaysLoad": true }` to the 3 high-frequency core MCP tools (`charset_read`, `charset_edit`, `charset_grep`).
+- **Cross-Process & Windows Path Hardening Tests**: Added independent multi-OS-process `pi-charset-mcp` concurrency tests (`expectedVersion` across separate processes), complex Chinese/space/parenthesis/bracket path tests, full privacy/dedup/retention tests, and isolated `HOME` adapter setup/rollback tests (`test/diagnostics-incidents.test.ts`, `test/setup-adapters.test.ts`, `test/cross-process-and-faults.test.ts`).
+
 ## [0.1.7] - 2026-12-06
 
 ### Fixed
