@@ -397,7 +397,7 @@ it("checks dense grep context against independently rendered blocks", async () =
 
 it("exercises the tools on isolated repository samples", async () => {
   const names = ["version.ts", "grep.ts", "CONFIG-GUIDE.md"];
-  const paths = ["src/version.ts", "src/grep.ts", "docs/CONFIG-GUIDE.md"];
+  const paths = ["src/version.ts", "src/grep-core.ts", "docs/CONFIG-GUIDE.md"];
   const original = paths.map(p => readFileSync(join(prevCwd, p)));
   names.forEach((name, i) => writeFileSync(join(root, name), original[i]));
   writeFileSync(join(root, ".ignore"), "ignored.ts\n");

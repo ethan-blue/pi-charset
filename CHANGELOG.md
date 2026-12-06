@@ -7,6 +7,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- Add same-core zero-dependency stdio MCP server (`src/mcp/server.ts`, `tools/pi-charset-mcp.mjs`, `bin.pi-charset-mcp`) exposing `charset_read`, `charset_write`, `charset_edit`, `charset_apply_patch`, `charset_grep`, `charset_check`, and `charset_fix` so Codex, Antigravity, Claude Code, and Cursor run on the exact same Pi-independent core (`src/grep-core.ts`, `src/edit/paths.ts`, `src/edit/apply-patch-core.ts`) without installing Pi.
+- Add opt-in `preferSourceOverUtf8` config/override option (and JSON Schema + CLI parity) to prevent tiny BOM-less GBK headers whose bytes accidentally satisfy UTF-8 grammar from being hijacked as UTF-8.
+- Add `pi-charset install-hook [--strict-eol] [--force]` (worktree-safe Git `pre-commit` gate installer) and `pi-charset mcp-config [--client codex|antigravity|claude|generic]` to `tools/pi-charset-cli.mjs`, plus bilingual multi-agent guide (`docs/MCP-AND-MULTI-AGENT.md` / `docs/zh-CN/MCP-AND-MULTI-AGENT.md`).
+
 ## [0.1.5] - 2026-12-06
 
 ### Changed

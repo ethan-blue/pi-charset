@@ -151,6 +151,8 @@ export interface ClassifyConfig {
   sourceEncoding?: string | null;
   autoCandidates?: string[];
   force?: boolean;
+  /** Prefer configured non-UTF-8 CJK sourceEncoding over BOM-less UTF-8 when bytes satisfy both (guards short GBK headers). */
+  preferSourceOverUtf8?: boolean;
 }
 
 export interface ClassifyOptions {
@@ -305,6 +307,16 @@ function classifyUncached(B: Buffer, cfg: ClassifyConfig | null, opts: ClassifyO
       try { pref = normalizeEncoding(cfg.sourceEncoding); } catch { pref = null; }
       if (pref) return configVerdict(B, pref, "force");
     }
+    // Optional legacy-first tie-breaker: on BOM-less files whose bytes satisfy both UTF-8 and the declared
+    // multi-byte CJK sourceEncoding (e.g. tiny GBK headers whose 6-byte sequences form valid UTF-8), prefer
+    // sourceEncoding instead of letting protectUtf8 lock the file as UTF-8. Real non-GBK UTF-8 stays UTF-8.
+    if (quick.kind === "utf8" && !quick.bom && cfg?.preferSourceOverUtf8 && cfg.sourceEncoding) {
+      let pref: string | null = null;
+      try { pref = normalizeEncoding(cfg.sourceEncoding); } catch { pref = null; }
+      if (pref && pref !== "UTF-8" && !isSingleByteEncoding(pref) && !isStatefulEncoding(pref) && exactRoundTrip(B, pref)) {
+        return makeVerdict("cjk", pref, { candidates: [pref], exhaustive: false });
+      }
+    }
     return quick;
   }
   let pref: string | null = null;
@@ -381,7 +393,7 @@ const CFG_SEP = "\u0000";
 
 function cfgKeyPart(cfg: ClassifyConfig | null): string {
   if (!cfg) return "-";
-  return `${cfg.sourceEncoding ?? "-"}|${(cfg.autoCandidates ?? []).join(",")}|${cfg.force ? 1 : 0}`;
+  return `${cfg.sourceEncoding ?? "-"}|${(cfg.autoCandidates ?? []).join(",")}|${cfg.force ? 1 : 0}|${cfg.preferSourceOverUtf8 ? 1 : 0}`;
 }
 
 export interface ClassifiedFile {

@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// pi-charset team CI & pre-commit gate CLI:
+// pi-charset team CI, pre-commit hook & MCP setup CLI:
 // - `pi-charset check [--staged | --diff <ref> | <paths...>] [--strict-eol] [--json]`
+// - `pi-charset install-hook [--strict-eol] [--force]`
+// - `pi-charset mcp-config [--client codex|antigravity|claude|generic]`
 // - `pi-charset scan [scan-encoding.mjs args...]`
 // - `pi-charset hints [dir]`
 import { execFileSync } from "node:child_process";
@@ -75,6 +77,7 @@ function ruleForFile(absPath, found) {
     sourceEncoding,
     writeEncoding,
     protectUtf8: best?.protectUtf8 ?? cfg.protectUtf8 ?? true,
+    preferSourceOverUtf8: best?.preferSourceOverUtf8 ?? cfg.preferSourceOverUtf8 ?? false,
     force: best?.force === true,
     newFileLineEnding: best?.newFileLineEnding ?? cfg.newFileLineEnding ?? null,
     autoCandidates: best?.autoCandidates ?? cfg.autoCandidates ?? CANDIDATES,
@@ -154,7 +157,10 @@ function runCheck(args) {
     let buf;
     try { buf = fs.readFileSync(abs); } catch { continue; }
     const orderedCandidates = [rule.sourceEncoding, ...rule.autoCandidates].filter((e, idx, arr) => e && arr.indexOf(e) === idx);
-    const v = classifyBufferCore(buf, orderedCandidates);
+    const v = classifyBufferCore(buf, orderedCandidates, {
+      sourceEncoding: rule.sourceEncoding,
+      preferSourceOverUtf8: rule.preferSourceOverUtf8,
+    });
     if (v.kind === "binary") continue;
     checked++;
     const rel = path.relative(baseDir, abs).replace(/\\/g, "/");
@@ -195,17 +201,117 @@ function runCheck(args) {
   process.exit(violations.length === 0 ? 0 : 1);
 }
 
+function runInstallHook(args) {
+  const cwd = process.cwd();
+  const strictEol = args.includes("--strict-eol");
+  const force = args.includes("--force");
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log("Usage: pi-charset install-hook [--strict-eol] [--force]");
+    process.exit(0);
+  }
+  let gitCommonDir;
+  try {
+    gitCommonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], { cwd, encoding: "utf8", windowsHide: true }).trim();
+  } catch {
+    console.error("[pi-charset install-hook] Not inside a Git repository.");
+    process.exit(1);
+  }
+  const hooksDir = path.resolve(cwd, gitCommonDir, "hooks");
+  fs.mkdirSync(hooksDir, { recursive: true });
+  const hookPath = path.join(hooksDir, "pre-commit");
+  const MARKER = "# pi-charset-managed-hook";
+  if (fs.existsSync(hookPath) && !force) {
+    const existing = fs.readFileSync(hookPath, "utf8");
+    if (!existing.includes(MARKER)) {
+      console.error(
+        `[pi-charset install-hook] Refused to overwrite existing custom hook: ${hookPath}\n` +
+          `Append 'npx --no-install pi-charset check --staged${strictEol ? " --strict-eol" : ""}' manually or re-run with --force.`,
+      );
+      process.exit(1);
+    }
+  }
+  const cliPosix = path.join(HERE, "pi-charset-cli.mjs").replace(/\\/g, "/");
+  const extraFlags = strictEol ? " --strict-eol" : "";
+  const script = [
+    "#!/bin/sh",
+    MARKER,
+    "set -e",
+    `if [ -f "${cliPosix}" ]; then`,
+    `  node "${cliPosix}" check --staged${extraFlags}`,
+    "else",
+    `  npx --no-install pi-charset check --staged${extraFlags}`,
+    "fi",
+    "",
+  ].join("\n");
+  fs.writeFileSync(hookPath, script, { encoding: "utf8", mode: 0o755 });
+  try { fs.chmodSync(hookPath, 0o755); } catch { /* Windows NTFS ignores POSIX mode bits */ }
+  console.log(`[pi-charset install-hook] Installed pre-commit encoding gate at ${hookPath}${strictEol ? " (--strict-eol)" : ""}.`);
+  process.exit(0);
+}
+
+function runMcpConfig(args) {
+  let client = "generic";
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--client" && i + 1 < args.length) client = args[++i].toLowerCase();
+    else if (!args[i].startsWith("-")) client = args[i].toLowerCase();
+  }
+  const mcpBinPosix = path.join(HERE, "pi-charset-mcp.mjs").replace(/\\/g, "/");
+  const blocks = [];
+  if (client === "codex" || client === "generic") {
+    blocks.push([
+      "# Codex (~/.codex/config.toml):",
+      "[mcp_servers.pi-charset]",
+      'command = "npx"',
+      'args = ["-y", "-p", "pi-charset", "pi-charset-mcp"]',
+      `# Or local checkout: command = "node", args = ["${mcpBinPosix}"]`,
+    ].join("\n"));
+  }
+  if (client === "antigravity" || client === "generic") {
+    blocks.push([
+      "// Antigravity / Cursor / Windsurf (mcp_config.json):",
+      JSON.stringify(
+        {
+          mcpServers: {
+            "pi-charset": {
+              command: "npx",
+              args: ["-y", "-p", "pi-charset", "pi-charset-mcp"],
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    ].join("\n"));
+  }
+  if (client === "claude" || client === "generic") {
+    blocks.push([
+      "# Claude Code CLI:",
+      "claude mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp",
+    ].join("\n"));
+  }
+  if (blocks.length === 0) {
+    console.error(`Unknown client "${client}". Use codex | antigravity | claude | generic.`);
+    process.exit(2);
+  }
+  console.log(blocks.join("\n\n"));
+  process.exit(0);
+}
+
 const [cmd, ...rest] = process.argv.slice(2);
 if (!cmd || cmd === "--help" || cmd === "-h") {
   console.log([
-    "pi-charset CLI — encoding governance & CI gate",
+    "pi-charset CLI — encoding governance, pre-commit hook & MCP setup",
     "  pi-charset check [--staged | --diff <ref> | <paths...>] [--strict-eol] [--json]",
+    "  pi-charset install-hook [--strict-eol] [--force]",
+    "  pi-charset mcp-config [--client codex|antigravity|claude|generic]",
     "  pi-charset scan [dir] [--init [--force]] [--dry-run] [--damaged] [--list-unknown]",
     "  pi-charset hints [dir]",
   ].join("\n"));
   process.exit(0);
 }
 if (cmd === "check") runCheck(rest);
+else if (cmd === "install-hook") runInstallHook(rest);
+else if (cmd === "mcp-config") runMcpConfig(rest);
 else if (cmd === "scan") {
   try {
     execFileSync(process.execPath, [SCANNER, ...rest], { stdio: "inherit" });

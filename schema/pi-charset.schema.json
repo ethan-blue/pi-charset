@@ -41,6 +41,11 @@
       "default": true,
       "description": "Keep valid UTF-8 files as UTF-8 even inside a legacy sourceEncoding workspace."
     },
+    "preferSourceOverUtf8": {
+      "type": "boolean",
+      "default": false,
+      "description": "On BOM-less files whose bytes satisfy both UTF-8 and the declared multi-byte CJK sourceEncoding (e.g. tiny GBK headers), classify as sourceEncoding instead of UTF-8."
+    },
     "autoCandidates": {
       "type": "array",
       "items": { "type": "string" },
@@ -103,6 +108,7 @@
           "unmappable": { "type": "string", "enum": ["error", "escape", "drop-to-gb18030"] },
           "autoCandidates": { "type": "array", "items": { "type": "string" } },
           "protectUtf8": { "type": "boolean" },
+          "preferSourceOverUtf8": { "type": "boolean" },
           "verifyWrite": { "type": "boolean" },
           "newFileLineEnding": { "type": "string", "enum": ["CRLF", "LF"] }
         }

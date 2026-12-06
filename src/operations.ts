@@ -462,6 +462,7 @@ export async function verifyWritten(
     sourceEncoding: encoding,
     autoCandidates: rule.autoCandidates,
     force: false,
+    preferSourceOverUtf8: rule.preferSourceOverUtf8,
   });
   const encU = encoding.toUpperCase();
   const okKind =
@@ -965,6 +966,7 @@ function sameResolvedRule(a: ResolvedConfig, b: ResolvedConfig): boolean {
     a.unmappable === b.unmappable &&
     a.verifyWrite === b.verifyWrite &&
     a.protectUtf8 === b.protectUtf8 &&
+    a.preferSourceOverUtf8 === b.preferSourceOverUtf8 &&
     a.force === b.force &&
     a.newFileLineEnding === b.newFileLineEnding &&
     a.matchedPattern === b.matchedPattern &&

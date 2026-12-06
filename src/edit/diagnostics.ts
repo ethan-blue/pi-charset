@@ -4,9 +4,12 @@ export type EditErrorCode =
   | "CANCELLED" | "TEMP_WRITE_FAILED" | "VERIFY_FAILED" | "COMMIT_UNKNOWN";
 
 export class EditError extends Error {
-  constructor(readonly code: EditErrorCode, message: string,
-    readonly commitState: "not_applied" | "unknown" = "not_applied") {
+  readonly code: EditErrorCode;
+  readonly commitState: "not_applied" | "unknown";
+  constructor(code: EditErrorCode, message: string, commitState: "not_applied" | "unknown" = "not_applied") {
     super(`[${code}; ${commitState}] ${message}`);
+    this.code = code;
+    this.commitState = commitState;
     this.name = "EditError";
   }
 }

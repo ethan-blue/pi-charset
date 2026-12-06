@@ -2,12 +2,14 @@ import iconv from "iconv-lite";
 import { fastCanEncodeAll, fastDecodeDbcs, fastEncodeDbcs } from "./fast-codec";
 
 export class UnsupportedEncodingError extends Error {
-  constructor(public readonly label: string) {
+  public readonly label: string;
+  constructor(label: string) {
     super(
       `不支持的编码 "${label}"：iconv-lite 未收录该编码。` +
         `可用编码示例：UTF-8 / GB18030 / GBK / GB2312 / Big5 / Shift_JIS / EUC-KR / EUC-JP / ` +
         `ISO-8859-1 / windows-1252 / UTF-16LE / UTF-16BE / UTF-32LE。`,
     );
+    this.label = label;
     this.name = "UnsupportedEncodingError";
   }
 }

@@ -61,6 +61,8 @@ export interface OverrideRule {
   unmappable?: UnmappableStrategy;
   autoCandidates?: string[];
   protectUtf8?: boolean;
+  /** Prefer configured non-UTF-8 CJK encoding over BOM-less UTF-8 when bytes satisfy both (guards short GBK headers). */
+  preferSourceOverUtf8?: boolean;
   verifyWrite?: boolean;
   newFileLineEnding?: NewFileLineEnding;
 }
@@ -72,6 +74,8 @@ export interface EncodingConfig {
   unmappable?: UnmappableStrategy;
   verifyWrite?: boolean;
   protectUtf8?: boolean;
+  /** Prefer configured non-UTF-8 CJK encoding over BOM-less UTF-8 when bytes satisfy both (guards short GBK headers). */
+  preferSourceOverUtf8?: boolean;
   autoCandidates?: string[];
   /** Shell output transcoding mode: false (default) | true/"auto" | explicit encoding name. */
   transcodeBash?: BashTranscodeMode;
@@ -115,6 +119,7 @@ export interface ResolvedConfig {
   unmappable: UnmappableStrategy;
   verifyWrite: boolean;
   protectUtf8: boolean;
+  preferSourceOverUtf8?: boolean;
   autoCandidates: string[];
   force: boolean;
   newFileLineEnding: NewFileLineEnding | null;
@@ -136,6 +141,7 @@ interface ConfigDefaults {
   unmappable: UnmappableStrategy;
   verifyWrite: boolean;
   protectUtf8: boolean;
+  preferSourceOverUtf8?: boolean;
   autoCandidates: string[];
   transcodeBash: BashTranscodeMode;
   bashFileDump: boolean;
@@ -774,6 +780,7 @@ function validateConfig(parsed: Record<string, unknown>, where: string): { confi
   merged.transcodeBash = normalizeBashMode(parsed.transcodeBash, where, warnings);
   merged.autoCommit = checkBool("autoCommit", parsed.autoCommit, false);
   merged.hashlines = checkBool("hashlines", parsed.hashlines, false);
+  merged.preferSourceOverUtf8 = checkBool("preferSourceOverUtf8", parsed.preferSourceOverUtf8, false);
   merged.shellGuard = checkEnum("shellGuard", parsed.shellGuard, ["block", "warn", "off"] as const, DEFAULTS.shellGuard);
   merged.locale = parsed.locale === undefined ? undefined : checkEnum("locale", parsed.locale, ["auto", "en", "zh-CN"] as const, "auto");
   merged.newFileLineEnding = normalizeNewFileLineEnding(parsed.newFileLineEnding, where, warnings);
@@ -916,6 +923,7 @@ export function resolveFileRule(absFilePath: string, found: FoundConfig): Resolv
     unmappable: rule?.unmappable ?? config.unmappable ?? DEFAULTS.unmappable,
     verifyWrite: rule?.verifyWrite ?? config.verifyWrite ?? DEFAULTS.verifyWrite,
     protectUtf8: rule?.protectUtf8 ?? config.protectUtf8 ?? DEFAULTS.protectUtf8,
+    preferSourceOverUtf8: rule?.preferSourceOverUtf8 ?? config.preferSourceOverUtf8 ?? false,
     autoCandidates: rule?.autoCandidates?.length
       ? (rule.autoCandidates.map((c) => safeNormalize(String(c))).filter(Boolean) as string[])
       : config.autoCandidates ?? DEFAULTS.autoCandidates,

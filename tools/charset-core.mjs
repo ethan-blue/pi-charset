@@ -164,7 +164,7 @@ function pickBestCandidate(b, pass) {
 }
 
 /** Deterministic byte classifier matching src/encoding/classify.ts semantics. */
-export function classifyBufferCore(b, candidates = CANDIDATES) {
+export function classifyBufferCore(b, candidates = CANDIDATES, opts = {}) {
   if (b.length === 0) return { kind: "empty", enc: "UTF-8", pass: [], familyWinner: null };
   if (startsWith(b, [0x00, 0x00, 0xfe, 0xff]) || startsWith(b, [0xff, 0xfe, 0x00, 0x00])) {
     return { kind: "binary", enc: "BINARY", pass: [], familyWinner: null };
@@ -186,7 +186,13 @@ export function classifyBufferCore(b, candidates = CANDIDATES) {
   }
   if (hasNul(b)) return { kind: "binary", enc: "BINARY", pass: [], familyWinner: null };
   if (isAscii(b)) return { kind: "ascii", enc: "UTF-8", pass: [], familyWinner: null };
-  if (isUtf8(b)) return { kind: "utf8", enc: "UTF-8", pass: [], familyWinner: null };
+  if (isUtf8(b)) {
+    const pref = opts.preferSourceOverUtf8 && opts.sourceEncoding ? normEnc(opts.sourceEncoding) : null;
+    if (pref && pref.toUpperCase() !== "UTF-8" && CANDIDATES.includes(pref) && roundTrips(b, pref)) {
+      return { kind: "cjk", enc: pref, pass: [pref], familyWinner: null };
+    }
+    return { kind: "utf8", enc: "UTF-8", pass: [], familyWinner: null };
+  }
   const pass = candidates.filter((e) => e.toUpperCase() !== "UTF-8" && roundTrips(b, e));
   if (pass.length === 0) return { kind: "unknown", enc: "UNKNOWN", pass: [], familyWinner: null };
   const { enc, familyWinner } = pickBestCandidate(b, pass);

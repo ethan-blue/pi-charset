@@ -148,6 +148,8 @@ node tools/scan-encoding.mjs /path/to/project --init
 
 ```bash
 npx pi-charset check --staged --strict-eol        # 拦截损坏字节、混合换行或编码漂移
+npx pi-charset install-hook --strict-eol          # 一键安装 Git pre-commit 编码质检钩子（自动兼容 git worktree）
+npx pi-charset mcp-config                         # 输出 Codex / Antigravity / Claude Code 的 pi-charset-mcp 配置
 npx pi-charset hints                              # 读取 .editorconfig / .gitattributes / pom.xml / CMakeLists.txt 线索
 ```
 
@@ -166,6 +168,7 @@ npx pi-charset hints                              # 读取 .editorconfig / .gita
 
 - [安装说明](./docs/zh-CN/INSTALL.md)
 - [配置指南](./docs/zh-CN/CONFIG-GUIDE.md)
+- [多工具协同与同源 MCP 指南](./docs/zh-CN/MCP-AND-MULTI-AGENT.md)
 - [宿主兼容矩阵](./docs/zh-CN/COMPATIBILITY.md)
 - [验收与测试矩阵](./docs/zh-CN/ACCEPTANCE.md)
 - [发布规范](./docs/zh-CN/RELEASING.md)

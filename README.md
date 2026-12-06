@@ -148,6 +148,8 @@ Run in CI or Git pre-commit hooks (uses the same `.pi-charset.json` rules, plus 
 
 ```bash
 npx pi-charset check --staged --strict-eol        # Fail CI/pre-commit on damaged bytes, mixed EOL, or encoding drift
+npx pi-charset install-hook --strict-eol          # Install managed Git pre-commit gate (worktree-safe)
+npx pi-charset mcp-config                         # Print Codex / Antigravity / Claude Code MCP config for pi-charset-mcp
 npx pi-charset hints                              # Show .editorconfig / .gitattributes / pom.xml / CMakeLists.txt hints
 ```
 
@@ -166,6 +168,7 @@ Atomic replacement avoids partially written files, but it is not a cross-process
 
 - [Installation Guide](./docs/INSTALL.md)
 - [Configuration Guide](./docs/CONFIG-GUIDE.md)
+- [Multi-Agent & Same-Core MCP Guide](./docs/MCP-AND-MULTI-AGENT.md)
 - [Host Compatibility Matrix](./docs/COMPATIBILITY.md)
 - [Acceptance & Test Matrix](./docs/ACCEPTANCE.md)
 - [Release Guide](./docs/RELEASING.md)

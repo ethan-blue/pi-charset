@@ -38,6 +38,7 @@ function classifyWithRule(raw: Buffer, rule: ResolvedConfig): Verdict {
     sourceEncoding: rule.sourceEncoding,
     autoCandidates: rule.autoCandidates,
     force: rule.force,
+    preferSourceOverUtf8: rule.preferSourceOverUtf8,
   });
 }
 

@@ -34,7 +34,8 @@
     "node": ">=22.19.0"
   },
   "bin": {
-    "pi-charset": "./tools/pi-charset-cli.mjs"
+    "pi-charset": "./tools/pi-charset-cli.mjs",
+    "pi-charset-mcp": "./tools/pi-charset-mcp.mjs"
   },
   "files": [
     "src",
@@ -53,7 +54,8 @@
     "examples",
     "tools/charset-core.mjs",
     "tools/scan-encoding.mjs",
-    "tools/pi-charset-cli.mjs"
+    "tools/pi-charset-cli.mjs",
+    "tools/pi-charset-mcp.mjs"
   ],
   "publishConfig": {
     "access": "public"

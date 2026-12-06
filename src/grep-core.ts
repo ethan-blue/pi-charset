@@ -1,0 +1,687 @@
+// Pure, Pi-independent multi-encoding ripgrep core shared by the Pi grep tool and pi-charset-mcp:
+// - Runs per-encoding ripgrep passes (UTF-8 + encodable CJK families in zero-config mode, or all configured encodings).
+// - Verifies matches against each file's classified encoding and deduplicates by file:line.
+import { execFile, spawn, spawnSync } from "node:child_process";
+import { accessSync, constants, existsSync, readFileSync } from "node:fs";
+import { access, stat } from "node:fs/promises";
+import { createRequire } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import { findNearestConfig, resolveFileRule, type FoundConfig } from "./config";
+import { classifyFileWithRaw } from "./encoding/classify";
+import { sameFileStamp, type FileStamp } from "./encoding/file-stamp";
+import { canEncodeAll, decodeToUtf8, isSingleByteEncoding, isStatefulEncoding, normalizeEncoding } from "./encoding/converter";
+import { lineHash } from "./edit/hashline";
+import { resolveEditPath } from "./edit/paths";
+
+export interface GrepInput {
+  pattern: string;
+  path?: string;
+  glob?: string;
+  ignoreCase?: boolean;
+  literal?: boolean;
+  context?: number;
+  limit?: number;
+  hashlines?: boolean;
+  filesOnly?: boolean;
+}
+
+export interface HeadTruncation {
+  content: string;
+  truncated: boolean;
+  truncatedBy: "lines" | "bytes" | null;
+  totalLines: number;
+  totalBytes: number;
+  outputLines: number;
+  outputBytes: number;
+  lastLinePartial: boolean;
+  firstLineExceedsLimit: boolean;
+  maxLines: number;
+  maxBytes: number;
+}
+
+const DEFAULT_EXCLUDE_DIRS = [".git", ".svn", ".hg", "node_modules"];
+const DEFAULT_LIMIT = 100;
+const GREP_MAX_LINE_LENGTH = 500;
+export const DEFAULT_GREP_MAX_BYTES = 50 * 1024;
+
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+function truncateLine(line: string, maxChars = GREP_MAX_LINE_LENGTH): { text: string; wasTruncated: boolean } {
+  if (line.length <= maxChars) return { text: line, wasTruncated: false };
+  return { text: `${line.slice(0, maxChars)}... [truncated]`, wasTruncated: true };
+}
+
+function truncateHead(content: string, opts?: { maxLines?: number; maxBytes?: number }): HeadTruncation {
+  const maxLines = opts?.maxLines ?? 2000;
+  const maxBytes = opts?.maxBytes ?? DEFAULT_GREP_MAX_BYTES;
+  const totalBytes = Buffer.byteLength(content, "utf-8");
+  const lines = content.split("\n");
+  const totalLines = lines.length;
+  if (totalLines <= maxLines && totalBytes <= maxBytes) {
+    return {
+      content, truncated: false, truncatedBy: null, totalLines, totalBytes,
+      outputLines: totalLines, outputBytes: totalBytes, lastLinePartial: false,
+      firstLineExceedsLimit: false, maxLines, maxBytes,
+    };
+  }
+  const firstBytes = Buffer.byteLength(lines[0], "utf-8");
+  if (firstBytes > maxBytes) {
+    return {
+      content: "", truncated: true, truncatedBy: "bytes", totalLines, totalBytes,
+      outputLines: 0, outputBytes: 0, lastLinePartial: false,
+      firstLineExceedsLimit: true, maxLines, maxBytes,
+    };
+  }
+  const kept: string[] = [];
+  let outputBytes = 0;
+  let truncatedBy: "lines" | "bytes" = "lines";
+  for (let i = 0; i < lines.length && i < maxLines; i++) {
+    const lineBytes = Buffer.byteLength(lines[i], "utf-8") + (i > 0 ? 1 : 0);
+    if (outputBytes + lineBytes > maxBytes) {
+      truncatedBy = "bytes";
+      break;
+    }
+    kept.push(lines[i]);
+    outputBytes += lineBytes;
+  }
+  return {
+    content: kept.join("\n"),
+    truncated: true,
+    truncatedBy,
+    totalLines,
+    totalBytes,
+    outputLines: kept.length,
+    outputBytes,
+    lastLinePartial: false,
+    firstLineExceedsLimit: false,
+    maxLines,
+    maxBytes,
+  };
+}
+
+let _rgCache: string | null | undefined;
+let _rgPromise: Promise<string | null> | null = null;
+
+function tryRg(cmd: string): boolean {
+  try {
+    const r = spawnSync(cmd, ["--version"], { stdio: "ignore", windowsHide: true, timeout: 5000 });
+    return !r.error && r.status === 0;
+  } catch { return false; }
+}
+
+const tryRgAsync = (cmd: string): Promise<boolean> =>
+  new Promise((resolve) => execFile(cmd, ["--version"], { windowsHide: true, timeout: 5000 }, (err) => resolve(!err)));
+
+const esmRequire = createRequire(import.meta.url);
+
+function piAgentRgCandidates(): string[] {
+  const exe = process.platform === "win32" ? "rg.exe" : "rg";
+  return [os.homedir(), process.env.USERPROFILE, process.env.HOME]
+    .filter((h): h is string => Boolean(h))
+    .map((h) => path.join(h, ".pi", "agent", "bin", exe));
+}
+
+function vscodeRgCandidates(): string[] {
+  const dirs = ["@vscode/ripgrep"];
+  if (process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, "npm", "node_modules", "@vscode", "ripgrep"));
+  dirs.push(path.join(path.dirname(process.execPath), "node_modules", "@vscode", "ripgrep"));
+  const bins: string[] = [];
+  for (const dir of dirs) {
+    try {
+      const { rgPath } = esmRequire(dir);
+      if (rgPath) bins.push(rgPath);
+    } catch { /* next */ }
+  }
+  return bins;
+}
+
+function firstExecutableSync(paths: readonly string[]): string | null {
+  for (const bin of paths) {
+    if (!existsSync(bin)) continue;
+    try { accessSync(bin, constants.X_OK); return bin; } catch { /* next */ }
+  }
+  return null;
+}
+
+async function firstExecutableAsync(paths: readonly string[]): Promise<string | null> {
+  for (const bin of paths) {
+    try { await access(bin, constants.X_OK); return bin; } catch { /* next */ }
+  }
+  return null;
+}
+
+export function findRg(): string | null {
+  if (_rgCache !== undefined) return _rgCache;
+  _rgCache = firstExecutableSync(piAgentRgCandidates()) ?? (tryRg("rg") ? "rg" : firstExecutableSync(vscodeRgCandidates()));
+  return _rgCache;
+}
+
+/** Non-blocking ripgrep discovery used on async search paths; shares the cached path with findRg(). */
+export async function findRgAsync(): Promise<string | null> {
+  if (_rgCache !== undefined) return _rgCache;
+  if (!_rgPromise) {
+    _rgPromise = (async () => {
+      const found =
+        (await firstExecutableAsync(piAgentRgCandidates())) ??
+        ((await tryRgAsync("rg")) ? "rg" : await firstExecutableAsync(vscodeRgCandidates()));
+      _rgCache = found;
+      _rgPromise = null;
+      return found;
+    })();
+  }
+  return _rgPromise;
+}
+
+export function resetRgCache(): void {
+  _rgCache = undefined;
+  _rgPromise = null;
+}
+
+const GB_SUPERSET = "GB18030";
+const GB_FAMILY = new Set(["GBK", "GB2312", "GB_2312", "HZ-GB-2312", "CP936", "WINDOWS-936"]);
+const ZERO_CONFIG_CJK = ["GB18030", "BIG5", "SHIFT_JIS", "EUC-KR", "EUC-JP"] as const;
+
+export function buildEncodingPasses(found: FoundConfig | null, pattern: string, regex = false): string[] {
+  const passes = ["UTF-8"];
+  const hasNonAscii = /[^\x00-\x7f]/.test(pattern);
+  if (!regex && !hasNonAscii) return passes;
+  if (!found) {
+    if (!hasNonAscii) {
+      passes.push(GB_SUPERSET);
+      return passes;
+    }
+    for (const enc of ZERO_CONFIG_CJK) {
+      if (isEncodingPassPossible(pattern, enc, !regex)) passes.push(enc);
+    }
+    if (passes.length === 1) passes.push(GB_SUPERSET);
+    return passes;
+  }
+  const { config } = found;
+  const declared = new Set<string>();
+  const add = (name: string | undefined | null, forced = false) => {
+    if (!name) return;
+    let n: string | null = null;
+    try { n = normalizeEncoding(name); } catch { n = null; }
+    if (!n || n.toUpperCase() === "UTF-8") return;
+    if (isSingleByteEncoding(n)) {
+      if (!forced || (!regex && !canEncodeAll(pattern, n))) return;
+    }
+    declared.add(n.toUpperCase());
+  };
+  add(config.sourceEncoding);
+  add(config.writeEncoding);
+  for (const c of config.autoCandidates ?? []) add(c);
+  for (const ov of config.overrides ?? []) {
+    add(ov.encoding, ov.force === true);
+    add(ov.writeEncoding, ov.force === true);
+    for (const c of ov.autoCandidates ?? []) add(c);
+  }
+  const hasSuperset = declared.has(GB_SUPERSET);
+  for (const enc of [...declared].sort()) {
+    if (hasSuperset && GB_FAMILY.has(enc)) continue;
+    passes.push(enc);
+  }
+  return passes;
+}
+
+const REGEX_META = /[\\^$.*+?()[\]{}|]/;
+
+function isEncodingPassPossible(pattern: string, enc: string, literal: boolean | undefined): boolean {
+  if (enc.toUpperCase() === "UTF-8") return true;
+  if (!literal && REGEX_META.test(pattern)) return true;
+  let caselessNonAscii = "";
+  for (const ch of pattern) {
+    if ((ch.codePointAt(0) ?? 0) > 0x7f && ch.toLowerCase() === ch.toUpperCase()) {
+      caselessNonAscii += ch;
+    }
+  }
+  return caselessNonAscii.length === 0 || canEncodeAll(caselessNonAscii, enc);
+}
+
+function rgEncodingLabel(encoding: string): string | null {
+  const up = encoding.toUpperCase();
+  if (up === "UTF-8" || up === "UTF8") return null;
+  return encoding.toLowerCase();
+}
+
+interface RawMatch {
+  file: string;
+  line: number;
+  text: string | undefined;
+  encoding: string;
+  asciiLine?: boolean;
+  rgTextTrusted?: boolean;
+}
+
+const ASCII_LINE = /^[\x00-\x7f]*$/;
+const PUA_OR_VERTICAL = /[\ue000-\uf8ff\ufe10-\ufe19\ufffd]/;
+
+function buildRgArgs(input: GrepInput, encoding: string, searchPath: string): string[] {
+  const args: string[] = ["--no-config", "--json", "--line-number", "--color=never", "--hidden"];
+  const enc = rgEncodingLabel(encoding);
+  if (enc) args.push("--encoding", enc);
+  if (input.ignoreCase) args.push("--ignore-case");
+  if (input.literal) args.push("--fixed-strings");
+  if (input.glob) args.push("--glob", input.glob);
+  for (const d of DEFAULT_EXCLUDE_DIRS) args.push("--glob", `!**/${d}/**`);
+  args.push("--", input.pattern, searchPath);
+  return args;
+}
+
+export interface GrepDetails {
+  truncation?: HeadTruncation;
+  matchLimitReached?: number;
+  linesTruncated?: boolean;
+  searchedWith?: string[];
+  skippedPasses?: string[];
+}
+
+function runRgPass(
+  rg: string,
+  args: string[],
+  limit: number,
+  accept: (match: RawMatch) => boolean,
+  signal?: AbortSignal,
+  stop?: AbortSignal,
+): Promise<{ matches: RawMatch[]; error: string | null; hitLimit: boolean }> {
+  return new Promise((resolve, reject) => {
+    const matches: RawMatch[] = [];
+    let stderr = "";
+    let hitLimit = false;
+    let settled = false;
+    const stopNow = () => { hitLimit = true; child.kill(); };
+    const done = (error: string | null) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", abort);
+      stop?.removeEventListener("abort", stopNow);
+      resolve({ matches, error, hitLimit });
+    };
+    const child = spawn(rg, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const abort = () => child.kill();
+    let carry = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      if (settled || hitLimit || signal?.aborted) return;
+      const text = carry ? carry + chunk : chunk;
+      carry = "";
+      let pos = 0;
+      for (;;) {
+        const nl = text.indexOf("\n", pos);
+        if (nl < 0) { carry = text.slice(pos); break; }
+        const line = text.slice(pos, nl);
+        pos = nl + 1;
+        if (!line) continue;
+        let ev: { type?: string; data?: { path?: { text?: string }; line_number?: number; lines?: { text?: string } } };
+        try { ev = JSON.parse(line); } catch { continue; }
+        if (ev.type !== "match") continue;
+        const match: RawMatch = {
+          file: ev.data?.path?.text ?? "",
+          line: ev.data?.line_number as number,
+          text: ev.data?.lines?.text,
+          encoding: "",
+        };
+        try {
+          if (!accept(match)) continue;
+        } catch (err) {
+          settled = true;
+          signal?.removeEventListener("abort", abort);
+          stop?.removeEventListener("abort", stopNow);
+          child.kill();
+          reject(err);
+          return;
+        }
+        matches.push(match);
+        if (limit > 0 && matches.length >= limit) {
+          hitLimit = true;
+          child.kill();
+          return;
+        }
+      }
+    });
+    child.stderr?.on("data", (c: Buffer) => (stderr += c.toString()));
+    child.on("error", (e) => done(e.message));
+    child.on("close", (code) => {
+      const ok = code === 0 || code === 1 || hitLimit;
+      done(ok ? null : stderr.trim() || `rg exited with code ${code}`);
+    });
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    stop?.addEventListener("abort", stopNow, { once: true });
+    if (stop?.aborted) stopNow();
+  });
+}
+
+function ruleContextFor(abs: string, found: FoundConfig | null) {
+  if (!found) return null;
+  const rule = resolveFileRule(abs, found);
+  return {
+    sourceEncoding: rule.sourceEncoding,
+    autoCandidates: rule.autoCandidates,
+    force: rule.force,
+    preferSourceOverUtf8: rule.preferSourceOverUtf8,
+  };
+}
+
+function sameDecodeFamily(vEncoding: string, passEncoding: string): boolean {
+  const a = normalizeEncoding(vEncoding);
+  const b = normalizeEncoding(passEncoding);
+  if (!a || !b) return false;
+  const up = (x: string) => x.toUpperCase();
+  if (up(a) === up(b)) return true;
+  return (up(a) === GB_SUPERSET && GB_FAMILY.has(up(b))) || (up(b) === GB_SUPERSET && GB_FAMILY.has(up(a)));
+}
+
+export interface SearchResult {
+  text: string;
+  details: GrepDetails;
+  searchedWith: string[];
+  skippedPasses: string[];
+}
+
+export async function searchFiles(rootAbs: string, input: GrepInput, signal?: AbortSignal): Promise<SearchResult | null> {
+  const rg = await findRgAsync();
+  if (!rg) return null;
+
+  let searchPath: string;
+  try { searchPath = resolveEditPath(input.path || ".", rootAbs); } catch { return null; }
+  let isDir = true;
+  try { isDir = (await stat(searchPath)).isDirectory(); } catch { return null; }
+  const found = await findNearestConfig(isDir ? searchPath : path.dirname(searchPath));
+
+  const allPasses = buildEncodingPasses(found, input.pattern, !input.literal);
+  const passes = allPasses.filter((enc) => isEncodingPassPossible(input.pattern, enc, input.literal));
+  const effectiveLimit = Math.max(1, input.limit ?? DEFAULT_LIMIT);
+  const filesOnly = input.filesOnly === true;
+  const collected: RawMatch[] = [];
+  const seen = new Set<string>();
+  const matchedFiles = new Set<string>();
+  const used: string[] = [];
+  const skipped: string[] = [];
+
+  const MAX_RAW_CACHE_BYTES = 16 * 1024 * 1024;
+  const MAX_SINGLE_RAW_BYTES = 4 * 1024 * 1024;
+  const rawCache = new Map<string, { raw: Buffer; stamp: FileStamp | null }>();
+  let rawCacheBytes = 0;
+  const stashRaw = (abs: string, raw: Buffer, stamp: FileStamp | null) => {
+    if (raw.length > MAX_SINGLE_RAW_BYTES) return;
+    const prev = rawCache.get(abs);
+    if (prev) { rawCacheBytes -= prev.raw.length; rawCache.delete(abs); }
+    while (rawCacheBytes + raw.length > MAX_RAW_CACHE_BYTES && rawCache.size > 0) {
+      const oldestKey = rawCache.keys().next().value!;
+      rawCacheBytes -= rawCache.get(oldestKey)!.raw.length;
+      rawCache.delete(oldestKey);
+    }
+    rawCache.set(abs, { raw, stamp });
+    rawCacheBytes += raw.length;
+  };
+  const takeRaw = (abs: string, stamp: FileStamp | null): Buffer | undefined => {
+    const cached = rawCache.get(abs);
+    if (!cached) return undefined;
+    rawCache.delete(abs);
+    rawCacheBytes -= cached.raw.length;
+    if (stamp && cached.stamp && !sameFileStamp(stamp, cached.stamp)) return undefined;
+    return cached.raw;
+  };
+  const classifyHit = (abs: string) => {
+    const res = classifyFileWithRaw(abs, ruleContextFor(abs, found), { exhaustive: false });
+    if (res.raw) stashRaw(abs, res.raw, res.stamp);
+    return res.verdict.kind === "binary" || res.verdict.kind === "unknown" ? null : res;
+  };
+  const verdictFor = (abs: string) => classifyHit(abs)?.verdict ?? null;
+  let source: LineSource | null = null;
+  const sourceFor = (abs: string): LineSource | null => {
+    if (source && source.abs === abs) return source;
+    const hit = classifyHit(abs);
+    if (!hit) return null;
+    source = lineSourceFor(abs, hit.verdict.encoding, takeRaw(abs, hit.stamp), hit.stamp);
+    return source;
+  };
+
+  const literalHitsLine = (line: string): boolean => input.ignoreCase
+    ? line.toLowerCase().includes(input.pattern.toLowerCase())
+    : line.includes(input.pattern);
+
+  const trusted = (abs: string, m: RawMatch): boolean => {
+    if (m.text !== undefined && ASCII_LINE.test(m.text)) {
+      m.asciiLine = true;
+      return true;
+    }
+    const v = verdictFor(abs);
+    if (!v) return false;
+    if (m.encoding === "UTF-8" && (v.kind === "utf16le" || v.kind === "utf16be")) {
+      if (m.text !== undefined && !m.text.includes("\ufffd")) m.rgTextTrusted = true;
+      return true;
+    }
+    if (v.kind === "ascii" || sameDecodeFamily(v.encoding, m.encoding)) {
+      if (m.text !== undefined) {
+        const exactCodec = v.kind === "utf8" || v.kind === "utf8-bom" || v.kind === "ascii";
+        if (exactCodec ? !m.text.includes("\ufffd") : !PUA_OR_VERTICAL.test(m.text)) {
+          m.rgTextTrusted = true;
+        }
+      }
+      return true;
+    }
+    if (isUtf16Or32Encoding(v.encoding) || isUtf16Or32Encoding(m.encoding)) return false;
+    if (!input.literal) return false;
+    const line = sourceFor(abs)?.text(m.line);
+    return line !== undefined && literalHitsLine(line);
+  };
+
+  const full = new AbortController();
+  let accepted = 0;
+  await Promise.all(passes.map(async (enc) => {
+    if (signal?.aborted) return;
+    const passKeys = new Set<string>();
+    const passStop = new AbortController();
+    const onFull = () => passStop.abort();
+    full.signal.addEventListener("abort", onFull, { once: true });
+    if (full.signal.aborted) passStop.abort();
+    const passLimit = filesOnly ? 0 : effectiveLimit;
+    const { matches, error } = await runRgPass(rg, buildRgArgs(input, enc, searchPath), passLimit, (match) => {
+      if (signal?.aborted || !match.file || typeof match.line !== "number") return false;
+      match.file = path.resolve(searchPath, match.file);
+      if (filesOnly) {
+        if (!matchedFiles.has(match.file) && matchedFiles.size >= effectiveLimit) {
+          passStop.abort();
+          return false;
+        }
+      } else if (accepted >= effectiveLimit) {
+        return false;
+      }
+      match.encoding = enc;
+      const key = `${match.file}:${match.line}`;
+      if (seen.has(key) || passKeys.has(key) || !trusted(match.file, match)) return false;
+      passKeys.add(key);
+      seen.add(key);
+      if (filesOnly) matchedFiles.add(match.file);
+      else if (++accepted >= effectiveLimit) full.abort();
+      return true;
+    }, signal, passStop.signal);
+    full.signal.removeEventListener("abort", onFull);
+    if (error) {
+      skipped.push(`${enc}（${error.slice(0, 60)}）`);
+      for (const key of passKeys) seen.delete(key);
+      if (!filesOnly) accepted -= passKeys.size;
+      return;
+    }
+    used.push(enc);
+    for (const match of matches) collected.push(match);
+  }));
+  const passOrder = (a: string, b: string) => passes.indexOf(a) - passes.indexOf(b);
+  used.sort(passOrder);
+  skipped.sort(passOrder);
+
+  const emitHashlines = input.hashlines !== undefined ? input.hashlines : found?.config.hashlines === true;
+  return formatLikeBuiltin(searchPath, isDir, collected, effectiveLimit, input, used, skipped, {
+    text: (abs, line) => sourceFor(abs)?.text(line),
+    count: (abs) => sourceFor(abs)?.count ?? 0,
+  }, emitHashlines);
+}
+
+function formatLikeBuiltin(
+  searchPath: string,
+  isDir: boolean,
+  matches: RawMatch[],
+  effectiveLimit: number,
+  input: GrepInput,
+  used: string[],
+  skipped: string[],
+  lines: { text(abs: string, line: number): string | undefined; count(abs: string): number },
+  emitHashlines = false,
+): SearchResult {
+  const details: SearchResult["details"] = {};
+  if (matches.length === 0) {
+    return { text: "No matches found", details, searchedWith: used, skippedPasses: skipped };
+  }
+  matches.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  const formatPath = (f: string) => {
+    if (isDir) {
+      const rel = path.relative(searchPath, f);
+      if (rel && rel !== ".." && !rel.startsWith(".." + path.sep)) return rel.replace(/\\/g, "/");
+    }
+    return path.basename(f);
+  };
+  if (input.filesOnly) {
+    const counts = new Map<string, number>();
+    for (const m of matches) {
+      const rel = formatPath(m.file);
+      counts.set(rel, (counts.get(rel) ?? 0) + 1);
+    }
+    const rows = [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([rel, n]) => `${rel} (${n})`);
+    const truncation = truncateHead(rows.join("\n"), { maxLines: Number.MAX_SAFE_INTEGER });
+    let output = truncation.content;
+    const notices: string[] = [];
+    if (counts.size >= effectiveLimit) {
+      notices.push(`${effectiveLimit} files limit reached. Use limit=${effectiveLimit * 2} for more, or refine pattern`);
+      details.matchLimitReached = effectiveLimit;
+    }
+    if (truncation.truncated) {
+      notices.push(`${formatSize(DEFAULT_GREP_MAX_BYTES)} limit reached`);
+      details.truncation = truncation;
+    }
+    if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
+    return { text: output, details, searchedWith: used, skippedPasses: skipped };
+  }
+  const contextValue = input.context && input.context > 0 ? input.context : 0;
+  let linesTruncated = false;
+  const outputLines: string[] = [];
+  let totalBytes = 0;
+  let totalLines = 0;
+  const appendLine = (line: string) => {
+    if (totalBytes <= DEFAULT_GREP_MAX_BYTES) outputLines.push(line);
+    totalBytes += Buffer.byteLength(line) + (totalLines ? 1 : 0);
+    totalLines++;
+    for (let pos = line.indexOf("\n"); pos !== -1; pos = line.indexOf("\n", pos + 1)) totalLines++;
+  };
+  const formatHit = (rel: string, lineNum: number, rawLine: string, truncatedText: string, isMatch: boolean) => {
+    if (emitHashlines) {
+      const cleanLine = lineNum === 1 && rawLine.charCodeAt(0) === 0xfeff ? rawLine.slice(1) : rawLine;
+      const cleanDisplay = lineNum === 1 && truncatedText.charCodeAt(0) === 0xfeff ? truncatedText.slice(1) : truncatedText;
+      const h = lineHash(cleanLine);
+      return isMatch ? `${rel}:${lineNum}:${h}| ${cleanDisplay}` : `${rel}-${lineNum}-${h}| ${cleanDisplay}`;
+    }
+    return isMatch ? `${rel}:${lineNum}: ${truncatedText}` : `${rel}-${lineNum}- ${truncatedText}`;
+  };
+  for (const m of matches) {
+    const rel = formatPath(m.file);
+    if (contextValue === 0) {
+      const lineText = m.asciiLine || m.rgTextTrusted ? m.text! : lines.text(m.file, m.line) ?? m.text ?? "";
+      const sanitized = lineText.replace(/\r\n/g, "\n").replace(/\r/g, "").replace(/\n$/, "");
+      const { text: t, wasTruncated } = truncateLine(sanitized);
+      if (wasTruncated) linesTruncated = true;
+      appendLine(formatHit(rel, m.line, sanitized, t, true));
+      continue;
+    }
+    const total = lines.count(m.file);
+    if (!total) {
+      const ownRaw = m.asciiLine ? m.text!.replace(/\r\n/g, "\n").replace(/\r/g, "").replace(/\n$/, "") : undefined;
+      const own = ownRaw !== undefined ? truncateLine(ownRaw) : undefined;
+      appendLine(own ? formatHit(rel, m.line, ownRaw!, own.text, true) : `${rel}:${m.line}: (unable to read file)`);
+      if (own?.wasTruncated) linesTruncated = true;
+      continue;
+    }
+    const start = Math.max(1, m.line - contextValue);
+    const end = Math.min(total, m.line + contextValue);
+    for (let cur = start; cur <= end; cur++) {
+      const sanitized = (lines.text(m.file, cur) ?? "").replace(/\r/g, "");
+      const { text: t, wasTruncated } = truncateLine(sanitized);
+      if (wasTruncated) linesTruncated = true;
+      appendLine(formatHit(rel, cur, sanitized, t, cur === m.line));
+    }
+  }
+  const truncation = truncateHead(outputLines.join("\n"), { maxLines: Number.MAX_SAFE_INTEGER });
+  if (truncation.truncated) {
+    truncation.totalBytes = totalBytes;
+    truncation.totalLines = totalLines;
+  }
+  let output = truncation.content;
+  const notices: string[] = [];
+  if (matches.length >= effectiveLimit) {
+    notices.push(`${effectiveLimit} matches limit reached. Use limit=${effectiveLimit * 2} for more, or refine pattern`);
+    details.matchLimitReached = effectiveLimit;
+  }
+  if (truncation.truncated) {
+    notices.push(`${formatSize(DEFAULT_GREP_MAX_BYTES)} limit reached`);
+    details.truncation = truncation;
+  }
+  if (linesTruncated) {
+    notices.push(`Some lines truncated to ${GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines`);
+    details.linesTruncated = true;
+  }
+  if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
+  return { text: output, details, searchedWith: used, skippedPasses: skipped };
+}
+
+interface LineSource {
+  abs: string;
+  encoding: string;
+  stamp: FileStamp | null;
+  count: number;
+  text(line: number): string | undefined;
+}
+
+const WHOLE_DECODE_LIMIT = 64 * 1024;
+const WHOLE_DECODE_AFTER = 64;
+
+function lineSourceFor(abs: string, encoding: string, preloadedRaw?: Buffer, stamp: FileStamp | null = null): LineSource | null {
+  let raw: Buffer;
+  if (preloadedRaw) raw = preloadedRaw;
+  else { try { raw = readFileSync(abs); } catch { return null; } }
+  const whole = (): LineSource | null => {
+    try {
+      const rows = decodeToUtf8(raw, encoding).split("\n");
+      return { abs, encoding, stamp, count: rows.length, text: (line) => rows[line - 1] };
+    } catch { return null; }
+  };
+  if (raw.length <= WHOLE_DECODE_LIMIT || isUtf16Or32Encoding(encoding) || isStatefulEncoding(encoding)) return whole();
+  const starts: number[] = [0];
+  for (let i = 0; i < raw.length; i++) if (raw[i] === 0x0a) starts.push(i + 1);
+  let requests = 0;
+  let rows: string[] | null = null;
+  return {
+    abs, encoding, stamp, count: starts.length,
+    text: (line) => {
+      const from = starts[line - 1];
+      if (from === undefined) return undefined;
+      if (rows) return rows[line - 1];
+      const to = starts[line] ?? raw.length;
+      const decoded = decodeToUtf8(raw.subarray(from, to), encoding);
+      if (++requests >= WHOLE_DECODE_AFTER) {
+        try { rows = decodeToUtf8(raw, encoding).split("\n"); } catch { /* Keep range decoding. */ }
+      }
+      return decoded.endsWith("\n") ? decoded.slice(0, -1) : decoded;
+    },
+  };
+}
+
+function isUtf16Or32Encoding(encoding: string): boolean {
+  try {
+    const norm = normalizeEncoding(encoding).toUpperCase();
+    return norm.startsWith("UTF-16") || norm.startsWith("UTF-32");
+  } catch { return false; }
+}
