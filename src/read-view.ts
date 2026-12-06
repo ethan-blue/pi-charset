@@ -170,30 +170,26 @@ interface LangInfo {
   readonly isMarkupScript: boolean;
 }
 
+const EXT_LANG: Record<string, LangFamily> = {
+  ".cmake": "cmake", ".h": "c", ".hpp": "c", ".hh": "c", ".hxx": "c", ".c": "c", ".cpp": "c", ".cc": "c", ".cxx": "c", ".ino": "c", ".s": "c", ".asm": "c",
+  ".vue": "js", ".svelte": "js", ".ts": "js", ".tsx": "js", ".js": "js", ".jsx": "js", ".mjs": "js", ".cjs": "js", ".mts": "js", ".cts": "js",
+  ".py": "py", ".pyi": "py", ".go": "go", ".rs": "rust", ".rb": "ruby", ".rake": "ruby", ".lua": "lua", ".ex": "elixir", ".exs": "elixir", ".sql": "sql",
+  ".java": "java", ".cs": "java", ".kt": "java", ".kts": "java", ".scala": "java", ".swift": "java", ".php": "java", ".dart": "java",
+  ".md": "md", ".mdx": "md", ".markdown": "md", ".rst": "md",
+  ".sh": "shell", ".bash": "shell", ".zsh": "shell", ".ps1": "shell", ".psm1": "shell", ".bat": "shell", ".cmd": "shell", ".mk": "shell",
+  ".proto": "schema", ".graphql": "schema", ".gql": "schema",
+  ".css": "css", ".scss": "css", ".sass": "css", ".less": "css",
+  ".json": "config", ".jsonc": "config", ".yaml": "config", ".yml": "config", ".toml": "config", ".ini": "config", ".cfg": "config", ".conf": "config", ".properties": "config",
+};
+const C_HEADERS = new Set([".h", ".hpp", ".hh", ".hxx"]);
+
 function detectLang(filePath: string): LangInfo {
   const base = path.basename(filePath).toLowerCase();
   if (base === "cmakelists.txt") return { family: "cmake", isHeader: false, isMarkupScript: false };
   if (base === "makefile" || base === "gnumakefile") return { family: "shell", isHeader: false, isMarkupScript: false };
   const ext = path.extname(base);
-  if (ext === ".cmake") return { family: "cmake", isHeader: false, isMarkupScript: false };
-  if ([".h", ".hpp", ".hh", ".hxx"].includes(ext)) return { family: "c", isHeader: true, isMarkupScript: false };
-  if ([".c", ".cpp", ".cc", ".cxx", ".ino", ".s", ".asm"].includes(ext)) return { family: "c", isHeader: false, isMarkupScript: false };
-  if ([".vue", ".svelte"].includes(ext)) return { family: "js", isHeader: false, isMarkupScript: true };
-  if ([".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"].includes(ext)) return { family: "js", isHeader: base.endsWith(".d.ts"), isMarkupScript: false };
-  if ([".py", ".pyi"].includes(ext)) return { family: "py", isHeader: false, isMarkupScript: false };
-  if ([".java", ".cs", ".kt", ".kts", ".scala", ".swift", ".php", ".dart"].includes(ext)) return { family: "java", isHeader: false, isMarkupScript: false };
-  if (ext === ".go") return { family: "go", isHeader: false, isMarkupScript: false };
-  if (ext === ".rs") return { family: "rust", isHeader: false, isMarkupScript: false };
-  if ([".md", ".mdx", ".markdown", ".rst"].includes(ext)) return { family: "md", isHeader: false, isMarkupScript: false };
-  if ([".sh", ".bash", ".zsh", ".ps1", ".psm1", ".bat", ".cmd", ".mk"].includes(ext)) return { family: "shell", isHeader: false, isMarkupScript: false };
-  if (ext === ".rb" || ext === ".rake") return { family: "ruby", isHeader: false, isMarkupScript: false };
-  if (ext === ".lua") return { family: "lua", isHeader: false, isMarkupScript: false };
-  if (ext === ".ex" || ext === ".exs") return { family: "elixir", isHeader: false, isMarkupScript: false };
-  if (ext === ".sql") return { family: "sql", isHeader: false, isMarkupScript: false };
-  if ([".proto", ".graphql", ".gql"].includes(ext)) return { family: "schema", isHeader: false, isMarkupScript: false };
-  if ([".css", ".scss", ".sass", ".less"].includes(ext)) return { family: "css", isHeader: false, isMarkupScript: false };
-  if ([".json", ".jsonc", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf", ".properties"].includes(ext)) return { family: "config", isHeader: false, isMarkupScript: false };
-  return { family: "generic", isHeader: false, isMarkupScript: false };
+  const family = EXT_LANG[ext] ?? "generic";
+  return { family, isHeader: C_HEADERS.has(ext) || base.endsWith(".d.ts"), isMarkupScript: ext === ".vue" || ext === ".svelte" };
 }
 
 const C_STYLE_COMMENT_LANGS = new Set<LangFamily>(["c", "js", "java", "go", "rust", "schema", "css"]);

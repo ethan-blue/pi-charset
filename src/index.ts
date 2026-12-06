@@ -28,7 +28,7 @@ import { makeTranscodingShellOperations, _resetOsEncodingCache } from "./shell";
 import { evaluateShellGuard } from "./shell-guard";
 import { systemNoteFor } from "./sysnote";
 import { clearEncodingNotes, drainEncodingNotes, drainShellNotes, pushEncodingNote, notesToSuffix } from "./notify";
-import { runCharsetInit, runCharsetScan, PRESET_TEMPLATES } from "./scaffold";
+import { runCharsetInit, runCharsetScan, tokenizeCommandArgs, PRESET_TEMPLATES } from "./scaffold";
 import {
   autoFixMixedLineEndings,
   convertFileEncoding,
@@ -59,11 +59,16 @@ function toReadStructuredContent(content: readonly AnyContentPart[]): { content:
   return images.length > 0 ? { content: texts.join("\n"), images } : { content: texts.join("\n") };
 }
 
-function normalizeReadArgs(raw: unknown): Record<string, unknown> | undefined {
+function aliasFilePath(raw: unknown): Record<string, unknown> | undefined {
   if (!raw || typeof raw !== "object") return raw as undefined;
   const copy = { ...(raw as Record<string, unknown>) };
   if ("file_path" in copy && copy.path === undefined) copy.path = copy.file_path;
-  if (typeof copy.ranges === "string") {
+  return copy;
+}
+
+function normalizeReadArgs(raw: unknown): Record<string, unknown> | undefined {
+  const copy = aliasFilePath(raw);
+  if (copy && typeof copy.ranges === "string") {
     try {
       const parsed = JSON.parse(copy.ranges);
       if (Array.isArray(parsed)) copy.ranges = parsed;
@@ -72,24 +77,10 @@ function normalizeReadArgs(raw: unknown): Record<string, unknown> | undefined {
   return copy;
 }
 
-function normalizeWriteArgs(raw: unknown): Record<string, unknown> | undefined {
-  if (!raw || typeof raw !== "object") return raw as undefined;
-  const copy = { ...(raw as Record<string, unknown>) };
-  if ("file_path" in copy && copy.path === undefined) copy.path = copy.file_path;
-  return copy;
-}
-
 function formatCharsetBadge(meta: ReadFileMeta | undefined): string | undefined {
-  if (!meta) return undefined;
-  const isPlainUtf8 = (meta.encoding === "UTF-8" && !meta.bom) && (meta.lineEnding === "LF" || meta.lineEnding === "NONE");
-  if (isPlainUtf8) return undefined;
-  const parts = [meta.encoding + (meta.bom ? " BOM" : "")];
-  if (meta.lineEnding !== "NONE") parts.push(meta.lineEnding);
-  return parts.join(" · ");
-}
-
-function tokenizeCommandArgs(raw: string): string[] {
-  return (raw.trim().match(/(?:"[^"]*"|'[^']*'|[^\s]+)+/g) ?? []).map((t) => t.replace(/^["']|["']$/g, ""));
+  if (!meta || (meta.encoding === "UTF-8" && !meta.bom && (meta.lineEnding === "LF" || meta.lineEnding === "NONE"))) return undefined;
+  const enc = meta.encoding + (meta.bom ? " BOM" : "");
+  return meta.lineEnding === "NONE" ? enc : `${enc} · ${meta.lineEnding}`;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -231,9 +222,9 @@ export default function (pi: ExtensionAPI) {
     promptSnippet: "Write a file (encoding-safe)",
     promptGuidelines: undefined,
     parameters: writeParams as unknown as typeof writeDef.parameters,
-    prepareArguments: normalizeWriteArgs as unknown as typeof writeDef.prepareArguments,
+    prepareArguments: aliasFilePath as unknown as typeof writeDef.prepareArguments,
     async execute(...args: Parameters<typeof writeDef.execute>) {
-      const normalized = normalizeWriteArgs(args[1]);
+      const normalized = aliasFilePath(args[1]);
       const baseCwd = args[4]?.cwd || cwd;
       const call = baseCwd === cwd ? writeDef : createWriteToolDefinition(baseCwd, { operations: writeOps });
       const callArgs = (normalized !== undefined ? [args[0], normalized, args[2], args[3], args[4]] : args) as Parameters<typeof writeDef.execute>;
@@ -309,39 +300,31 @@ export default function (pi: ExtensionAPI) {
     ctx.ui?.notify?.(lines.join("\n"), "info");
   };
 
+  const notifyResult = (ctx: any, res: { ok: boolean; text: string }) =>
+    ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
+
+  const runSafe = async (ctx: any, fn: () => Promise<{ ok: boolean; text: string }>) => {
+    try { notifyResult(ctx, await fn()); } catch (e) { ctx.ui?.notify?.(e instanceof Error ? e.message : String(e), "warning"); }
+  };
+
   pi.registerCommand("charset", {
     description: "零门槛一键体检与修复（无参数体检 | fix [路径] 一键修混合换行 | setup 生成配置）",
     handler: async (args: string, ctx: any) => {
       const baseCwd = ctx?.cwd || cwd;
       const toks = tokenizeCommandArgs(args);
       const sub = (toks[0] ?? "").toLowerCase();
-      if (!sub) {
-        const res = await runQuickCharsetCheck(baseCwd);
-        ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
-        return;
-      }
+      if (!sub) return notifyResult(ctx, await runQuickCharsetCheck(baseCwd));
       if (sub === "fix") {
         const dryRun = toks.includes("--dry-run");
         const targetArg = toks.slice(1).find((t) => !t.startsWith("-"));
-        const targetAbs = targetArg ? resolveEditPath(targetArg, baseCwd) : null;
-        try {
-          const res = await autoFixMixedLineEndings(baseCwd, targetAbs, scope, dryRun);
-          ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
-        } catch (e) {
-          ctx.ui?.notify?.(e instanceof Error ? e.message : String(e), "warning");
-        }
-        return;
+        return runSafe(ctx, () => autoFixMixedLineEndings(baseCwd, targetArg ? resolveEditPath(targetArg, baseCwd) : null, scope, dryRun));
       }
       if (sub === "setup" || sub === "init") {
         const res = await runCharsetInit(baseCwd, toks.slice(1).join(" "));
         if (res.wroteFile) resetAllCaches();
-        ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
-        return;
+        return notifyResult(ctx, res);
       }
-      if (sub === "status") {
-        await statusHandler("", ctx);
-        return;
-      }
+      if (sub === "status") return statusHandler("", ctx);
       ctx.ui?.notify?.("用法: /charset [fix [路径] [--dry-run] | setup | status]", "info");
     },
   });
@@ -356,7 +339,7 @@ export default function (pi: ExtensionAPI) {
     handler: async (args: string, ctx: any) => {
       const res = await runCharsetInit(ctx?.cwd || cwd, args);
       if (res.wroteFile) resetAllCaches();
-      ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
+      notifyResult(ctx, res);
     },
   });
 
@@ -425,10 +408,7 @@ export default function (pi: ExtensionAPI) {
 
   pi.registerCommand("charset-scan", {
     description: "扫描当前工程目录的编码与行尾分布（支持 --damaged 排查历史乱码）",
-    handler: async (args: string, ctx: any) => {
-      const res = await runCharsetScan(ctx?.cwd || cwd, args);
-      ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
-    },
+    handler: async (args: string, ctx: any) => notifyResult(ctx, await runCharsetScan(ctx?.cwd || cwd, args)),
   });
 
   pi.registerCommand("charset-explain", {
@@ -440,9 +420,7 @@ export default function (pi: ExtensionAPI) {
         ctx.ui?.notify?.("用法: /charset-explain <文件路径>", "info");
         return;
       }
-      const abs = resolveEditPath(toks[0], baseCwd);
-      const res = await explainFileEncoding(abs, baseCwd);
-      ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
+      notifyResult(ctx, await explainFileEncoding(resolveEditPath(toks[0], baseCwd), baseCwd));
     },
   });
 
@@ -451,9 +429,7 @@ export default function (pi: ExtensionAPI) {
     handler: async (args: string, ctx: any) => {
       const baseCwd = ctx?.cwd || cwd;
       const toks = tokenizeCommandArgs(args);
-      let filePath = "";
-      let to: "CRLF" | "LF" | null = null;
-      let dryRun = false;
+      let filePath = "", to: "CRLF" | "LF" | null = null, dryRun = false;
       for (let i = 0; i < toks.length; i++) {
         const t = toks[i];
         if (t === "--dry-run") dryRun = true;
@@ -462,16 +438,8 @@ export default function (pi: ExtensionAPI) {
           if (v === "CRLF" || v === "LF") to = v;
         } else if (!t.startsWith("-") && !filePath) filePath = t;
       }
-      if (!filePath || !to) {
-        ctx.ui?.notify?.("用法: /charset-normalize-eol <文件路径> --to crlf|lf [--dry-run]", "warning");
-        return;
-      }
-      try {
-        const res = await normalizeFileLineEndings(resolveEditPath(filePath, baseCwd), to, scope, dryRun);
-        ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
-      } catch (e) {
-        ctx.ui?.notify?.(e instanceof Error ? e.message : String(e), "warning");
-      }
+      if (!filePath || !to) return ctx.ui?.notify?.("用法: /charset-normalize-eol <文件路径> --to crlf|lf [--dry-run]", "warning");
+      await runSafe(ctx, () => normalizeFileLineEndings(resolveEditPath(filePath, baseCwd), to!, scope, dryRun));
     },
   });
 
@@ -480,10 +448,7 @@ export default function (pi: ExtensionAPI) {
     handler: async (args: string, ctx: any) => {
       const baseCwd = ctx?.cwd || cwd;
       const toks = tokenizeCommandArgs(args);
-      let filePath = "";
-      let to = "";
-      let bom: boolean | undefined;
-      let dryRun = false;
+      let filePath = "", to = "", bom: boolean | undefined, dryRun = false;
       for (let i = 0; i < toks.length; i++) {
         const t = toks[i];
         if (t === "--dry-run") dryRun = true;
@@ -493,15 +458,9 @@ export default function (pi: ExtensionAPI) {
         else if (!t.startsWith("-") && !filePath) filePath = t;
       }
       if (!filePath || !to) {
-        ctx.ui?.notify?.("用法: /charset-convert <文件路径> --to <UTF-8|GB18030|GBK|UTF-16LE|...> [--bom|--no-bom] [--dry-run]", "warning");
-        return;
+        return ctx.ui?.notify?.("用法: /charset-convert <文件路径> --to <UTF-8|GB18030|GBK|UTF-16LE|...> [--bom|--no-bom] [--dry-run]", "warning");
       }
-      try {
-        const res = await convertFileEncoding(resolveEditPath(filePath, baseCwd), to, scope, { bom, dryRun });
-        ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
-      } catch (e) {
-        ctx.ui?.notify?.(e instanceof Error ? e.message : String(e), "warning");
-      }
+      await runSafe(ctx, () => convertFileEncoding(resolveEditPath(filePath, baseCwd), to, scope, { bom, dryRun }));
     },
   });
 

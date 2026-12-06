@@ -8,16 +8,15 @@ import { assertNoMixedResult, assertUniformSource, assertValidText, normalizeRep
 const HEX2: readonly string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
 
 /**
- * Deterministic, zero-allocation 2-hex-char content tag for a single line (trailing \r\n or \n or \r ignored).
+ * Deterministic, zero-allocation 2-hex-char content tag for `text[start..end)` (trailing \r\n or \n or \r ignored).
  * Uses FNV-1a 32-bit folded to 8 bits for uniform distribution across 256 buckets.
  */
-export function lineHash(line: string): string {
-  let end = line.length;
-  if (end > 0 && line.charCodeAt(end - 1) === 10) end--;
-  if (end > 0 && line.charCodeAt(end - 1) === 13) end--;
+export function lineHashRange(text: string, start: number, end: number): string {
+  if (end > start && text.charCodeAt(end - 1) === 10) end--;
+  if (end > start && text.charCodeAt(end - 1) === 13) end--;
   let h = 0x811c9dc5;
-  for (let i = 0; i < end; i++) {
-    const c = line.charCodeAt(i);
+  for (let i = start; i < end; i++) {
+    const c = text.charCodeAt(i);
     h ^= c & 0xff;
     h = Math.imul(h, 0x01000193);
     if (c > 0xff) {
@@ -28,6 +27,11 @@ export function lineHash(line: string): string {
   h ^= h >>> 16;
   h ^= h >>> 8;
   return HEX2[h & 0xff];
+}
+
+/** Deterministic, zero-allocation 2-hex-char content tag for a single line (trailing \r\n or \n or \r ignored). */
+export function lineHash(line: string): string {
+  return lineHashRange(line, 0, line.length);
 }
 
 export interface LineSpan {
@@ -59,22 +63,24 @@ export function indexLines(text: string): LineSpan[] {
   return spans;
 }
 
-/** Annotate each line of `text` with `<line>:<hash>|` starting at `startLine` (1-based). */
+/** Annotate each line of `text` with `<line>:<hash>|` starting at `startLine` (1-based) in a single pass. */
 export function formatHashlines(text: string, startLine = 1): string {
   if (!text) return text;
   // Strip leading UTF-8 BOM on line 1 so line-1 hashes match edit's loadSnapshot() (which preserves BOM separately).
-  const src = startLine === 1 && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-  const lines = src.split("\n");
-  // Preserve trailing empty element only when text itself ends with \n so round-trip count stays exact.
-  const hasTrailingNl = src.endsWith("\n");
-  const count = hasTrailingNl ? lines.length - 1 : lines.length;
-  const out = new Array<string>(count);
-  for (let i = 0; i < count; i++) {
-    const raw = lines[i];
-    const body = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
-    out[i] = `${startLine + i}:${lineHash(body)}|${body}`;
+  const len = text.length;
+  let pos = startLine === 1 && text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  if (pos >= len) return "";
+  const out: string[] = [];
+  let line = startLine;
+  while (pos < len) {
+    const nl = text.indexOf("\n", pos);
+    const bodyEnd = nl === -1 ? len : nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    out.push(`${line}:${lineHashRange(text, pos, bodyEnd)}|${text.slice(pos, bodyEnd)}`);
+    line++;
+    if (nl === -1) return out.join("\n");
+    pos = nl + 1;
   }
-  return hasTrailingNl ? out.join("\n") + "\n" : out.join("\n");
+  return out.join("\n") + "\n";
 }
 
 export interface HashlineAnchor {
@@ -159,8 +165,7 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
       return null;
     }
     const span = lines[anchor.line - 1];
-    const body = bodyOf(before, span);
-    const actual = lineHash(body);
+    const actual = lineHashRange(before, span.start, span.bodyEnd);
     if (actual !== anchor.hash) {
       // OMP-style contextual recovery: include +-2 surrounding lines (deduplicated across adjacent mismatches)
       // and detect if the expected hash shifted within +-25 lines.
@@ -171,20 +176,21 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
         const isTarget = k === anchor.line - 1;
         if (!isTarget && shownContextLines.has(k)) continue;
         shownContextLines.add(k);
-        const b = bodyOf(before, lines[k]);
-        ctxLines.push(`${isTarget ? ">" : " "}${k + 1}:${lineHash(b)}|${b.slice(0, 120)}`);
+        const sp = lines[k];
+        ctxLines.push(`${isTarget ? ">" : " "}${k + 1}:${lineHashRange(before, sp.start, sp.bodyEnd)}|${before.slice(sp.start, Math.min(sp.bodyEnd, sp.start + 120))}`);
       }
       const movedHits: number[] = [];
       const searchLo = Math.max(0, anchor.line - 26);
       const searchHi = Math.min(lines.length - 1, anchor.line + 24);
       for (let k = searchLo; k <= searchHi; k++) {
         if (k === anchor.line - 1) continue;
-        if (lineHash(bodyOf(before, lines[k])) === anchor.hash) movedHits.push(k);
+        if (lineHashRange(before, lines[k].start, lines[k].bodyEnd) === anchor.hash) movedHits.push(k);
       }
       let hint = "";
       if (movedHits.length === 1) {
         const idx = movedHits[0];
-        hint = `\n  hint: hash ${anchor.hash} moved to ${idx + 1}:${anchor.hash}|${bodyOf(before, lines[idx]).slice(0, 120)}`;
+        const sp = lines[idx];
+        hint = `\n  hint: hash ${anchor.hash} moved to ${idx + 1}:${anchor.hash}|${before.slice(sp.start, Math.min(sp.bodyEnd, sp.start + 120))}`;
       }
       mismatches.push(
         `${label} expected ${anchor.line}:${anchor.hash} (actual ${anchor.line}:${actual}):\n${ctxLines.join("\n")}${hint}`,

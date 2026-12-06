@@ -19,7 +19,7 @@ const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 const SCANNER_SCRIPT = path.join(PACKAGE_ROOT, "tools", "scan-encoding.mjs");
 const EXAMPLES_DIR = path.join(PACKAGE_ROOT, "examples");
 
-function tokenizeArgs(raw: string): string[] {
+export function tokenizeCommandArgs(raw: string): string[] {
   return (raw.trim().match(/(?:"[^"]*"|'[^']*'|[^\s]+)+/g) ?? []).map((t) => t.replace(/^["']|["']$/g, ""));
 }
 
@@ -50,7 +50,7 @@ export function initUsageText(): string {
 }
 
 export async function runCharsetInit(cwd: string, rawArgs = ""): Promise<ScaffoldResult> {
-  const tokens = tokenizeArgs(rawArgs);
+  const tokens = tokenizeCommandArgs(rawArgs);
   let dryRun = false;
   let force = false;
   let template: PresetTemplate | null = null;
@@ -146,7 +146,7 @@ export async function runCharsetScan(cwd: string, rawArgs = ""): Promise<{ ok: b
   if (!existsSync(SCANNER_SCRIPT)) {
     return { ok: false, text: `未找到扫描脚本：${SCANNER_SCRIPT}` };
   }
-  const tokens = tokenizeArgs(rawArgs);
+  const tokens = tokenizeCommandArgs(rawArgs);
   const scriptArgs: string[] = [cwd];
 
   for (let i = 0; i < tokens.length; i++) {

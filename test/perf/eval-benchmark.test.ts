@@ -8,15 +8,18 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import iconv from "iconv-lite";
+import * as piHost from "@earendil-works/pi-coding-agent";
 import register from "../../src/index";
-import { clearConfigCache } from "../../src/config";
+import { clearConfigCache, detectProjectHints } from "../../src/config";
 import { clearClassifyCache } from "../../src/encoding/classify";
 import { fastCanEncodeAll, fastEncodeDbcs } from "../../src/encoding/fast-codec";
 import { detectLineEndingKind, restoreLineEndings } from "../../src/encoding/line-endings";
 import { clearDecodedReadCache, clearReadBaselines, createReadScope, makeReadOperations } from "../../src/operations";
-import { lineHash } from "../../src/edit/hashline";
+import { formatHashlines, lineHash } from "../../src/edit/hashline";
 import { executeApplyPatch } from "../../src/edit/apply-patch";
+import { buildFileOutline, formatLineRanges } from "../../src/read-view";
 import { detectShellEncodingHazard } from "../../src/shell-guard";
+import { ENCODING_NOTE } from "../../src/sysnote";
 
 const runBench = process.env.PI_CHARSET_BENCH === "1";
 
@@ -125,6 +128,52 @@ describe.skipIf(!runBench)("pi-charset v0.1.5 Performance & Multi-Encoding Eval 
       const preservedGbk = iconv.decode(readFileSync(cFile), "GBK").includes("#define VERSION 2 // 升级\r\n");
       const guardClean = detectShellEncodingHazard(`git commit -m "fix iconv"`) === null && detectShellEncodingHazard(`iconv -f gbk -t utf-8 firmware.c`) !== null;
 
+      // 6. Per-turn schema + ENCODING_NOTE budget vs Native Pi's 4 tools
+      const sizeOf = (list: readonly { name: string; description?: string; promptSnippet?: string; promptGuidelines?: string[]; parameters?: unknown }[]) =>
+        list.reduce(
+          (sum, t) =>
+            sum +
+            JSON.stringify({
+              name: t.name,
+              description: t.description,
+              promptSnippet: t.promptSnippet,
+              promptGuidelines: t.promptGuidelines,
+              parameters: t.parameters,
+            }).length,
+          0,
+        );
+      const nativeChars = sizeOf([
+        piHost.createReadToolDefinition(dir),
+        piHost.createWriteToolDefinition(dir),
+        piHost.createEditToolDefinition(dir),
+        piHost.createGrepToolDefinition(dir),
+      ]);
+      const charsetChars = sizeOf([...tools.values()] as never);
+      const charsetTotalChars = charsetChars + ENCODING_NOTE.length;
+
+      // 7. Single-pass formatHashlines, O(maxEnd) formatLineRanges, outline & cached project hints
+      const big100k = Array.from({ length: 100_000 }, (_, i) => `int fn_${i}(int x) { return x + ${i}; } // 注释`).join("\n") + "\n";
+      const tHash0 = performance.now();
+      for (let i = 0; i < 5; i++) formatHashlines(big100k, 1);
+      const hash100kMs = (performance.now() - tHash0) / 5;
+
+      const tRange0 = performance.now();
+      for (let i = 0; i < 20; i++) formatLineRanges(big100k, [[100, 120], [500, 520]], true);
+      const ranges100kMs = (performance.now() - tRange0) / 20;
+
+      const tOut0 = performance.now();
+      for (let i = 0; i < 20; i++) buildFileOutline(cSrc, cFile);
+      const outline2kMs = (performance.now() - tOut0) / 20;
+
+      writeFileSync(join(dir, ".editorconfig"), "[*]\ncharset = gbk\nend_of_line = crlf\n");
+      clearConfigCache();
+      const tHint0 = performance.now();
+      detectProjectHints(dir);
+      const hintColdMs = performance.now() - tHint0;
+      const tHint1 = performance.now();
+      for (let i = 0; i < 500; i++) detectProjectHints(dir);
+      const hintWarmMs = (performance.now() - tHint1) / 500;
+
       console.log(
         [
           "\n=== pi-charset Benchmark & Eval Report ===",
@@ -133,7 +182,9 @@ describe.skipIf(!runBench)("pi-charset v0.1.5 Performance & Multi-Encoding Eval 
           `3. 1.4 MiB UTF-16LE EOL detect: iconv=${utf16NaiveMs.toFixed(2)}ms | raw scan=${utf16FastMs.toFixed(3)}ms (${utf16EolSpeedup.toFixed(1)}x faster)`,
           `4. 1.8 MiB CRLF no-op restore: regex=${eolNaiveMs.toFixed(2)}ms | fast check=${eolFastMs.toFixed(3)}ms (${eolNoopSpeedup.toFixed(1)}x faster)`,
           `5. 2,000-line GBK C nav+slice token reduction: ${tokenSavings.toFixed(1)}x smaller than full read`,
-          `6. Multi-encoding preservation & shellGuard accuracy: preservedGbk=${preservedGbk}, guardClean=${guardClean}`,
+          `6. Per-turn schema budget: Native Pi (4 tools)=${nativeChars} chars | pi-charset (5 tools + note)=${charsetTotalChars} chars (${charsetChars} + ${ENCODING_NOTE.length}, -${(((nativeChars - charsetTotalChars) / nativeChars) * 100).toFixed(1)}%)`,
+          `7. View & hint microbench: formatHashlines(100k)=${hash100kMs.toFixed(2)}ms | formatLineRanges(100k)=${ranges100kMs.toFixed(2)}ms | outline(2k)=${outline2kMs.toFixed(2)}ms | projectHints cold=${hintColdMs.toFixed(3)}ms warm=${hintWarmMs.toFixed(4)}ms`,
+          `8. Multi-encoding preservation & shellGuard accuracy: preservedGbk=${preservedGbk}, guardClean=${guardClean}`,
         ].join("\n"),
       );
 

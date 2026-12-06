@@ -10,30 +10,23 @@ import {
   isGBEncoding,
   isSingleByteEncoding,
   isStatefulEncoding,
+  isSupportedEncoding,
   normalizeEncoding,
 } from "./encoding/converter";
 import { classifyBuffer, decideFamilyFromBuffers, DEFAULT_AUTO_CANDIDATES, exactRoundTrip, familyOf, preferFamily, quickKind, type Verdict } from "./encoding/classify";
 import { fileStampKey, sameFileStamp, stampFromStat, type FileStamp } from "./encoding/file-stamp";
-import { detectLineEndingKind } from "./encoding/line-endings";
+import { detectLineEndingKind, type LineEndingStyle } from "./encoding/line-endings";
 
 export const CONFIG_FILENAME = ".pi-charset.json";
 
 function resolveConfigPathSync(dir: string): { path: string; stamp: FileStamp } | null {
   const p = path.join(dir, CONFIG_FILENAME);
-  try {
-    return { path: p, stamp: stampFromStat(statSync(p)) };
-  } catch {
-    return null;
-  }
+  try { return { path: p, stamp: stampFromStat(statSync(p)) }; } catch { return null; }
 }
 
 async function resolveConfigPath(dir: string): Promise<{ path: string; stamp: FileStamp } | null> {
   const p = path.join(dir, CONFIG_FILENAME);
-  try {
-    return { path: p, stamp: stampFromStat(await stat(p)) };
-  } catch {
-    return null;
-  }
+  try { return { path: p, stamp: stampFromStat(await stat(p)) }; } catch { return null; }
 }
 
 export type ReadStrategy = "auto" | "config";
@@ -196,6 +189,7 @@ export function configGeneration(): number {
 export function clearConfigCache(): void {
   dirCache.clear();
   siblingInference.clear();
+  projectHintsCache.clear();
   _configGen++;
 }
 
@@ -314,65 +308,113 @@ function hasGitRoot(dir: string): boolean {
   try { return existsSync(path.join(dir, ".git")); } catch { return false; }
 }
 
+export interface ProjectHint {
+  readonly source: string;
+  readonly encoding?: string;
+  readonly lineEnding?: LineEndingStyle;
+  readonly detail: string;
+}
+
+const HINT_FILES = [".editorconfig", ".gitattributes", "pom.xml", "CMakeLists.txt"] as const;
+const projectHintsCache = new Map<string, { sig: string; hints: ProjectHint[] }>();
+
 /**
- * Zero-config fallback: inspect existing project declaration files (.editorconfig, .gitattributes, pom.xml, CMakeLists.txt)
- * in `dir` and up to 3 parent directories so users never need to duplicate existing team encoding/EOL settings into .pi-charset.json.
+ * Inspect .editorconfig, .gitattributes, pom.xml, and CMakeLists.txt in `dir` for declared encoding/EOL conventions.
+ * Stamp-validated cache avoids re-reading or re-parsing unchanged hint files across repeated zero-config lookups.
+ */
+export function detectProjectHints(dir: string): ProjectHint[] {
+  const absDir = path.resolve(dir);
+  const key = normalizePathKey(absDir);
+  const stamps: (FileStamp | null)[] = HINT_FILES.map((name) => {
+    try {
+      const st = statSync(path.join(absDir, name));
+      return st.isFile() && st.size <= 256 * 1024 ? stampFromStat(st) : null;
+    } catch {
+      return null;
+    }
+  });
+  const sig = stamps.map((s) => (s ? fileStampKey(s) : "-")).join("|");
+  const cached = projectHintsCache.get(key);
+  if (cached && cached.sig === sig) return cached.hints;
+
+  const readHint = (idx: number): string | null => {
+    if (!stamps[idx]) return null;
+    try { return readFileSync(path.join(absDir, HINT_FILES[idx]), "utf8"); } catch { return null; }
+  };
+  const normSupported = (raw: string | undefined): string | undefined => {
+    if (!raw) return undefined;
+    const clean = raw.toLowerCase() === "utf-8-bom" ? "UTF-8" : raw;
+    return isSupportedEncoding(clean) ? normalizeEncoding(clean) : undefined;
+  };
+
+  const hints: ProjectHint[] = [];
+  const ec = readHint(0);
+  if (ec) {
+    const cm = /^\s*charset\s*=\s*([^\s#;]+)/im.exec(ec);
+    const em = /^\s*end_of_line\s*=\s*(crlf|lf)\b/im.exec(ec);
+    if (cm || em) {
+      const rawCharset = cm?.[1]?.trim();
+      const encoding = normSupported(rawCharset);
+      const lineEnding = em ? (em[1].toUpperCase() as LineEndingStyle) : undefined;
+      hints.push({
+        source: ".editorconfig",
+        ...(encoding ? { encoding } : {}),
+        ...(lineEnding ? { lineEnding } : {}),
+        detail: [rawCharset ? `charset=${rawCharset}` : "", lineEnding ? `end_of_line=${lineEnding.toLowerCase()}` : ""].filter(Boolean).join(", "),
+      });
+    }
+  }
+
+  const ga = readHint(1);
+  if (ga) {
+    const wm = /working-tree-encoding=([^\s#]+)/i.exec(ga);
+    const em = /\beol=(crlf|lf)\b/i.exec(ga);
+    if (wm || em) {
+      const encoding = normSupported(wm?.[1]);
+      const lineEnding = em ? (em[1].toUpperCase() as LineEndingStyle) : undefined;
+      hints.push({
+        source: ".gitattributes",
+        ...(encoding ? { encoding } : {}),
+        ...(lineEnding ? { lineEnding } : {}),
+        detail: [wm ? `working-tree-encoding=${wm[1]}` : "", em ? `eol=${em[1].toLowerCase()}` : ""].filter(Boolean).join(", "),
+      });
+    }
+  }
+
+  const pom = readHint(2);
+  const pm = pom && /<project\.build\.sourceEncoding>\s*([^<\s]+)\s*<\/project\.build\.sourceEncoding>/i.exec(pom);
+  if (pm) {
+    const encoding = normSupported(pm[1]);
+    if (encoding) hints.push({ source: "pom.xml", encoding, detail: `project.build.sourceEncoding=${pm[1]}` });
+  }
+
+  const cmk = readHint(3);
+  const cm = cmk && /(?:\/source-charset:|-finput-charset=)([A-Za-z0-9._-]+)/i.exec(cmk);
+  if (cm) {
+    const encoding = normSupported(cm[1]);
+    if (encoding) hints.push({ source: "CMakeLists.txt", encoding, detail: cm[0] });
+  }
+
+  if (projectHintsCache.size > MAX_DIR_CACHE) projectHintsCache.clear();
+  projectHintsCache.set(key, { sig, hints });
+  return hints;
+}
+
+/**
+ * Zero-config fallback: inspect existing project declaration files in `dir` and up to 3 parent directories
+ * so users never need to duplicate existing team encoding/EOL settings into .pi-charset.json.
  */
 function inferFromProjectFiles(dir: string): { encoding: string; eol: NewFileLineEnding | null } | null {
   let cur = path.resolve(dir);
   for (let depth = 0; depth <= MAX_PARENT_SIBLING_DEPTH; depth++) {
     if (depth > 0 && isBoundaryDir(cur)) break;
-    const readSmall = (name: string): string | null => {
-      const p = path.join(cur, name);
-      if (!existsSync(p)) return null;
-      try {
-        const b = readFileSync(p);
-        return b.length <= 256 * 1024 ? b.toString("utf8") : null;
-      } catch {
-        return null;
-      }
-    };
     let enc: string | null = null;
     let eol: NewFileLineEnding | null = null;
-
-    const ec = readSmall(".editorconfig");
-    if (ec) {
-      const cm = /^\s*charset\s*=\s*([^\s#;]+)/im.exec(ec);
-      const em = /^\s*end_of_line\s*=\s*(crlf|lf)\b/im.exec(ec);
-      if (cm) {
-        const clean = cm[1].trim().toLowerCase() === "utf-8-bom" ? "UTF-8" : cm[1].trim();
-        enc = safeNormalize(clean);
-      }
-      if (em) eol = em[1].toUpperCase() as NewFileLineEnding;
+    for (const h of detectProjectHints(cur)) {
+      if (!enc && h.encoding && !isSingleByteEncoding(h.encoding) && !isStatefulEncoding(h.encoding)) enc = h.encoding;
+      if (!eol && h.lineEnding) eol = h.lineEnding;
     }
-    if (!enc || !eol) {
-      const ga = readSmall(".gitattributes");
-      if (ga) {
-        if (!enc) {
-          const wm = /working-tree-encoding=([^\s#]+)/i.exec(ga);
-          if (wm) enc = safeNormalize(wm[1]);
-        }
-        if (!eol) {
-          const em = /\beol=(crlf|lf)\b/i.exec(ga);
-          if (em) eol = em[1].toUpperCase() as NewFileLineEnding;
-        }
-      }
-    }
-    if (!enc) {
-      const pom = readSmall("pom.xml");
-      const pm = pom && /<project\.build\.sourceEncoding>\s*([^<\s]+)\s*<\/project\.build\.sourceEncoding>/i.exec(pom);
-      if (pm) enc = safeNormalize(pm[1]);
-    }
-    if (!enc) {
-      const cmk = readSmall("CMakeLists.txt");
-      const cm = cmk && /(?:\/source-charset:|-finput-charset=)([A-Za-z0-9._-]+)/i.exec(cmk);
-      if (cm) enc = safeNormalize(cm[1]);
-    }
-
-    // Only adopt non-single-byte encodings automatically (single-byte encodings need explicit force:true).
-    if (enc && (isSingleByteEncoding(enc) || isStatefulEncoding(enc))) enc = null;
     if (enc || eol) return { encoding: enc ?? "UTF-8", eol };
-
     if (hasGitRoot(cur)) break;
     const parent = path.dirname(cur);
     if (parent === cur) break;
@@ -381,91 +423,96 @@ function inferFromProjectFiles(dir: string): { encoding: string; eol: NewFileLin
   return null;
 }
 
+function finalizeSiblingBuffers(
+  cacheKey: string,
+  signature: string,
+  buffers: readonly Buffer[],
+  origDir: string,
+): { encoding: string; eol: NewFileLineEnding | null } {
+  const result = scoreSiblingBuffers(buffers);
+  const resolved = result.hasSignal
+    ? { encoding: result.encoding, eol: result.eol }
+    : (inferFromProjectFiles(origDir) ?? { encoding: "UTF-8", eol: null });
+  storeSiblingInference(cacheKey, signature, resolved);
+  return resolved;
+}
+
+function siblingCacheLookup(cur: string, targetExt: string, excludeBase: string, selected: readonly SiblingCandidate[]) {
+  const signature = siblingSignature(selected);
+  const cacheKey = `${normalizePathKey(cur)}\u0000${targetExt}\u0000${excludeBase}`;
+  const cached = siblingInference.get(cacheKey);
+  return {
+    cacheKey,
+    signature,
+    hit: cached && cached.signature === signature ? { encoding: cached.encoding, eol: cached.eol } : null,
+  };
+}
+
+function nextParentDir(cur: string): string | null {
+  if (hasGitRoot(cur)) return null;
+  const parent = path.dirname(cur);
+  return parent === cur ? null : parent;
+}
+
 /**
  * Scan up to 16 sibling text files in `dir` (falling back up to 3 parent dirs for newly created/empty subdirectories)
  * to infer the dominant encoding and line-ending style when creating a new file or adding non-ASCII text to a pure-ASCII file.
  */
 function inferFromSiblings(dir: string, targetExt: string, excludeBase: string): { encoding: string; eol: NewFileLineEnding | null } {
-  let cur = path.resolve(dir);
-  for (let depth = 0; depth <= MAX_PARENT_SIBLING_DEPTH; depth++) {
+  let cur: string | null = path.resolve(dir);
+  for (let depth = 0; cur && depth <= MAX_PARENT_SIBLING_DEPTH; depth++) {
     if (depth > 0 && isBoundaryDir(cur)) break;
     let entries: import("node:fs").Dirent[] | null = null;
     try { entries = readdirSync(cur, { withFileTypes: true }); } catch { entries = null; }
     if (entries) {
-      const files = selectSiblingEntries(entries, targetExt, depth === 0 ? excludeBase : "");
+      const excl = depth === 0 ? excludeBase : "";
       const selected: SiblingCandidate[] = [];
-      for (const f of files) {
+      for (const f of selectSiblingEntries(entries, targetExt, excl)) {
         const abs = path.join(cur, f.name);
         try {
           const st = statSync(abs);
-          if (st.size === 0 || st.size > 256 * 1024) continue;
-          selected.push({ name: f.name, abs, stamp: stampFromStat(st) });
-        } catch {
-          /* unreadable sibling: ignore */
-        }
+          if (st.size > 0 && st.size <= 256 * 1024) selected.push({ name: f.name, abs, stamp: stampFromStat(st) });
+        } catch { /* unreadable sibling */ }
       }
       if (selected.length > 0) {
-        const signature = siblingSignature(selected);
-        const cacheKey = `${normalizePathKey(cur)}\u0000${targetExt}\u0000${depth === 0 ? excludeBase : ""}`;
-        const cached = siblingInference.get(cacheKey);
-        if (cached && cached.signature === signature) return { encoding: cached.encoding, eol: cached.eol };
+        const { cacheKey, signature, hit } = siblingCacheLookup(cur, targetExt, excl, selected);
+        if (hit) return hit;
         const buffers: Buffer[] = [];
         for (const s of selected) {
-          try { buffers.push(readFileSync(s.abs)); } catch { /* unreadable sibling: ignore */ }
+          try { buffers.push(readFileSync(s.abs)); } catch { /* unreadable sibling */ }
         }
-        const result = scoreSiblingBuffers(buffers);
-        const resolved = result.hasSignal ? { encoding: result.encoding, eol: result.eol } : (inferFromProjectFiles(dir) ?? { encoding: "UTF-8", eol: null });
-        storeSiblingInference(cacheKey, signature, resolved);
-        return resolved;
+        return finalizeSiblingBuffers(cacheKey, signature, buffers, dir);
       }
     }
-    if (hasGitRoot(cur)) break;
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
+    cur = nextParentDir(cur);
   }
   return inferFromProjectFiles(dir) ?? { encoding: "UTF-8", eol: null };
 }
 
 /** Non-blocking sibling inference (with parent & project-file fallback for empty/new subdirectories) used on async hot paths. */
 async function inferFromSiblingsAsync(dir: string, targetExt: string, excludeBase: string): Promise<{ encoding: string; eol: NewFileLineEnding | null }> {
-  let cur = path.resolve(dir);
-  for (let depth = 0; depth <= MAX_PARENT_SIBLING_DEPTH; depth++) {
+  let cur: string | null = path.resolve(dir);
+  for (let depth = 0; cur && depth <= MAX_PARENT_SIBLING_DEPTH; depth++) {
     if (depth > 0 && isBoundaryDir(cur)) break;
-    let entries: import("node:fs").Dirent[] | null = null;
-    try { entries = await readdir(cur, { withFileTypes: true }); } catch { entries = null; }
+    const entries = await readdir(cur, { withFileTypes: true }).catch(() => null);
     if (entries) {
-      const files = selectSiblingEntries(entries, targetExt, depth === 0 ? excludeBase : "");
+      const excl = depth === 0 ? excludeBase : "";
       const statResults = await Promise.all(
-        files.map(async (f): Promise<SiblingCandidate | null> => {
-          const abs = path.join(cur, f.name);
-          try {
-            const st = await stat(abs);
-            if (st.size === 0 || st.size > 256 * 1024) return null;
-            return { name: f.name, abs, stamp: stampFromStat(st) };
-          } catch {
-            return null;
-          }
+        selectSiblingEntries(entries, targetExt, excl).map(async (f): Promise<SiblingCandidate | null> => {
+          const abs = path.join(cur!, f.name);
+          const st = await stat(abs).catch(() => null);
+          return st && st.size > 0 && st.size <= 256 * 1024 ? { name: f.name, abs, stamp: stampFromStat(st) } : null;
         }),
       );
       const selected = statResults.filter((s): s is SiblingCandidate => s !== null);
       if (selected.length > 0) {
-        const signature = siblingSignature(selected);
-        const cacheKey = `${normalizePathKey(cur)}\u0000${targetExt}\u0000${depth === 0 ? excludeBase : ""}`;
-        const cached = siblingInference.get(cacheKey);
-        if (cached && cached.signature === signature) return { encoding: cached.encoding, eol: cached.eol };
-        const readResults = await Promise.all(selected.map((s) => readFile(s.abs).catch(() => null)));
-        const buffers = readResults.filter((b) => b !== null);
-        const result = scoreSiblingBuffers(buffers);
-        const resolved = result.hasSignal ? { encoding: result.encoding, eol: result.eol } : (inferFromProjectFiles(dir) ?? { encoding: "UTF-8", eol: null });
-        storeSiblingInference(cacheKey, signature, resolved);
-        return resolved;
+        const { cacheKey, signature, hit } = siblingCacheLookup(cur, targetExt, excl, selected);
+        if (hit) return hit;
+        const buffers = (await Promise.all(selected.map((s) => readFile(s.abs).catch(() => null)))).filter((b) => b !== null);
+        return finalizeSiblingBuffers(cacheKey, signature, buffers, dir);
       }
     }
-    if (hasGitRoot(cur)) break;
-    const parent = path.dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
+    cur = nextParentDir(cur);
   }
   return inferFromProjectFiles(dir) ?? { encoding: "UTF-8", eol: null };
 }
@@ -712,35 +759,25 @@ function validateConfig(parsed: Record<string, unknown>, where: string): { confi
       merged.autoCandidates = [...DEFAULT_AUTO_CANDIDATES];
     } else merged.autoCandidates = kept;
   }
+  const checkBool = (field: string, val: unknown, def: boolean): boolean => {
+    if (val === undefined) return def;
+    if (typeof val === "boolean") return val;
+    warnings.push(`${where}: ${field} 只接受 true/false，收到 ${JSON.stringify(val)}，按 ${def} 处理`);
+    return def;
+  };
+  const checkEnum = <T extends string>(field: string, val: unknown, allowed: readonly T[], def: T): T => {
+    if (val === undefined) return def;
+    if (typeof val === "string" && (allowed as readonly string[]).includes(val)) return val as T;
+    warnings.push(`${where}: ${field} 只接受 ${allowed.map((x) => `"${x}"`).join("/")}，收到 ${JSON.stringify(val)}，已回退为 "${def}"`);
+    return def;
+  };
   merged.transcodeBash = normalizeBashMode(parsed.transcodeBash, where, warnings);
-  if (parsed.autoCommit !== undefined && typeof parsed.autoCommit !== "boolean") {
-    warnings.push(`${where}: autoCommit 只接受 true/false，收到 ${JSON.stringify(parsed.autoCommit)}，按 false 处理`);
-  }
-  merged.autoCommit = parsed.autoCommit === true;
-  if (parsed.hashlines !== undefined && typeof parsed.hashlines !== "boolean") {
-    warnings.push(`${where}: hashlines 只接受 true/false，收到 ${JSON.stringify(parsed.hashlines)}，按 false 处理`);
-  }
-  merged.hashlines = parsed.hashlines === true;
-  if (parsed.shellGuard === undefined) {
-    merged.shellGuard = DEFAULTS.shellGuard;
-  } else if (parsed.shellGuard === "block" || parsed.shellGuard === "warn" || parsed.shellGuard === "off") {
-    merged.shellGuard = parsed.shellGuard;
-  } else {
-    warnings.push(`${where}: shellGuard 只接受 "block"/"warn"/"off"，收到 ${JSON.stringify(parsed.shellGuard)}，已回退为 "block"`);
-    merged.shellGuard = "block";
-  }
-  if (parsed.locale === undefined || parsed.locale === "auto" || parsed.locale === "en" || parsed.locale === "zh-CN") {
-    merged.locale = parsed.locale;
-  } else {
-    warnings.push(`${where}: locale 只接受 "auto"/"en"/"zh-CN"，收到 ${JSON.stringify(parsed.locale)}，已回退为 "auto"`);
-    merged.locale = "auto";
-  }
+  merged.autoCommit = checkBool("autoCommit", parsed.autoCommit, false);
+  merged.hashlines = checkBool("hashlines", parsed.hashlines, false);
+  merged.shellGuard = checkEnum("shellGuard", parsed.shellGuard, ["block", "warn", "off"] as const, DEFAULTS.shellGuard);
+  merged.locale = parsed.locale === undefined ? undefined : checkEnum("locale", parsed.locale, ["auto", "en", "zh-CN"] as const, "auto");
   merged.newFileLineEnding = normalizeNewFileLineEnding(parsed.newFileLineEnding, where, warnings);
-  if (parsed.bashFileDump === undefined) merged.bashFileDump = DEFAULTS.bashFileDump;
-  else if (typeof parsed.bashFileDump !== "boolean") {
-    warnings.push(`${where}: bashFileDump 必须是布尔值，已回退为 true`);
-    merged.bashFileDump = true;
-  } else merged.bashFileDump = parsed.bashFileDump;
+  merged.bashFileDump = checkBool("bashFileDump", parsed.bashFileDump, DEFAULTS.bashFileDump);
   if (merged.overrides) {
     merged.overrides = merged.overrides.map((r) => {
       const rule: OverrideRule = { ...r };

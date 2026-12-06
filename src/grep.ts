@@ -49,90 +49,53 @@ function tryRg(cmd: string): boolean {
   try {
     const r = spawnSync(cmd, ["--version"], { stdio: "ignore", windowsHide: true, timeout: 5000 });
     return !r.error && r.status === 0;
-  } catch {
-    return false;
-  }
+  } catch { return false; }
 }
 
-function tryRgAsync(cmd: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    execFile(cmd, ["--version"], { windowsHide: true, timeout: 5000 }, (err) => resolve(!err));
-  });
-}
-
-function piAgentRgCandidates(): string[] {
-  const exe = process.platform === "win32" ? "rg.exe" : "rg";
-  const homes = [os.homedir(), process.env.USERPROFILE, process.env.HOME].filter(Boolean) as string[];
-  return homes.map((h) => path.join(h, ".pi", "agent", "bin", exe));
-}
-
-function piAgentRg(): string | null {
-  for (const bin of piAgentRgCandidates()) {
-    if (!existsSync(bin)) continue;
-    try {
-      accessSync(bin, constants.X_OK);
-      return bin;
-    } catch {
-      /* continue */
-    }
-  }
-  return null;
-}
-
-async function piAgentRgAsync(): Promise<string | null> {
-  for (const bin of piAgentRgCandidates()) {
-    try {
-      await access(bin, constants.X_OK);
-      return bin;
-    } catch {
-      /* continue */
-    }
-  }
-  return null;
-}
+const tryRgAsync = (cmd: string): Promise<boolean> =>
+  new Promise((resolve) => execFile(cmd, ["--version"], { windowsHide: true, timeout: 5000 }, (err) => resolve(!err)));
 
 const esmRequire = createRequire(import.meta.url);
 
-function vscodeRgDirs(): string[] {
+function piAgentRgCandidates(): string[] {
+  const exe = process.platform === "win32" ? "rg.exe" : "rg";
+  return [os.homedir(), process.env.USERPROFILE, process.env.HOME]
+    .filter((h): h is string => Boolean(h))
+    .map((h) => path.join(h, ".pi", "agent", "bin", exe));
+}
+
+function vscodeRgCandidates(): string[] {
   const dirs = ["@vscode/ripgrep"];
   if (process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, "npm", "node_modules", "@vscode", "ripgrep"));
   dirs.push(path.join(path.dirname(process.execPath), "node_modules", "@vscode", "ripgrep"));
-  return dirs;
-}
-
-function findRgFromVscode(): string | null {
-  for (const dir of vscodeRgDirs()) {
+  const bins: string[] = [];
+  for (const dir of dirs) {
     try {
       const { rgPath } = esmRequire(dir);
-      if (rgPath) {
-        accessSync(rgPath, constants.X_OK);
-        return rgPath;
-      }
-    } catch {
-      /* next */
-    }
+      if (rgPath) bins.push(rgPath);
+    } catch { /* next */ }
+  }
+  return bins;
+}
+
+function firstExecutableSync(paths: readonly string[]): string | null {
+  for (const bin of paths) {
+    if (!existsSync(bin)) continue;
+    try { accessSync(bin, constants.X_OK); return bin; } catch { /* next */ }
   }
   return null;
 }
 
-async function findRgFromVscodeAsync(): Promise<string | null> {
-  for (const dir of vscodeRgDirs()) {
-    try {
-      const { rgPath } = esmRequire(dir);
-      if (rgPath) {
-        await access(rgPath, constants.X_OK);
-        return rgPath;
-      }
-    } catch {
-      /* next */
-    }
+async function firstExecutableAsync(paths: readonly string[]): Promise<string | null> {
+  for (const bin of paths) {
+    try { await access(bin, constants.X_OK); return bin; } catch { /* next */ }
   }
   return null;
 }
 
 export function findRg(): string | null {
   if (_rgCache !== undefined) return _rgCache;
-  _rgCache = piAgentRg() ?? (tryRg("rg") ? "rg" : findRgFromVscode());
+  _rgCache = firstExecutableSync(piAgentRgCandidates()) ?? (tryRg("rg") ? "rg" : firstExecutableSync(vscodeRgCandidates()));
   return _rgCache;
 }
 
@@ -141,7 +104,9 @@ export async function findRgAsync(): Promise<string | null> {
   if (_rgCache !== undefined) return _rgCache;
   if (!_rgPromise) {
     _rgPromise = (async () => {
-      const found = (await piAgentRgAsync()) ?? ((await tryRgAsync("rg")) ? "rg" : await findRgFromVscodeAsync());
+      const found =
+        (await firstExecutableAsync(piAgentRgCandidates())) ??
+        ((await tryRgAsync("rg")) ? "rg" : await firstExecutableAsync(vscodeRgCandidates()));
       _rgCache = found;
       _rgPromise = null;
       return found;

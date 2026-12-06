@@ -10,6 +10,7 @@
 
 ### 变更
 
+- 对 `src/` 与 `tools/` 实施架构收敛与代码瘦身（净减 125 行生产代码，零接口或行为回退）：将项目线索探测统一至 `src/config.ts` 中带 `FileStamp` 校验缓存的 `detectProjectHints`（热命中提速 **42×**）；在 `src/operations.ts` 与 `src/maintenance.ts` 之间复用 BOM、路径锁与工作区扫描内核；精简 `src/grep.ts` 同步/异步 `rg` 探测与 `src/index.ts`/`src/scaffold.ts` 命令参数解析；为 `tools/pi-charset-cli.mjs` 增加目录级配置缓存；修复 `decodedReadCache` 单条阈值按原文件字节判断，使 2.2 MiB GBK 文件稳定命中热缓存（**0.04–0.06 ms**，较朴素读解码快 **166×–254×**）；将 `formatHashlines` 与锚点校验（`src/edit/hashline.ts`）升级为单趟零切片 `lineHashRange` 扫描（10 万行 **19.7 ms**）。
 - 将 `tools/scan-encoding.mjs` 与 `tools/pi-charset-cli.mjs` 收敛到共享内核 `tools/charset-core.mjs`（消除三套分类器漂移并使 CI 门禁具备完整的 UTF-16 孤立代理项与 CJK 跨家族消歧）；将解码读缓存升级为 `read` + `edit` 统一文件快照缓存（`loadSnapshot` 直接复用新鲜读缓冲）；将 `formatLineRanges` 升级为零 `LineSpan[]` 分配的流式早停切片；完善 `locale: "en"` 对闸门 3、`/charset-status` 与 `/charset-undo` 的全链路覆盖；为 `edit(patch)` / `apply_patch` 补齐外层 Markdown 代码围栏剥离、为 `read` 补充混合换行主动提示、为全部 `examples/*.jsonc` 预设补齐 `$schema`，并使 `shellGuard` 在混合仓库中对纯 UTF-8 区域的普通重定向零打扰放行。
 - grep 仅将通过编码校验并去重的命中计入结果上限。
 - 所有编码共用同一精确编辑计划完成预览与执行。重复命中或相交范围会被拒绝，不再静默模糊归一化。原样替换不覆盖文件。

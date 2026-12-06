@@ -45,11 +45,21 @@ import {
   detectSupportedImageMimeTypeFromFile,
 } from "./encoding/mime";
 
-const BOM_BYTES = {
+export const BOM_BYTES = {
   utf8: Buffer.from([0xef, 0xbb, 0xbf]),
   utf16le: Buffer.from([0xff, 0xfe]),
   utf16be: Buffer.from([0xfe, 0xff]),
 } as const;
+
+export function bomBytesFor(encoding: string): Buffer | null {
+  const up = encoding.toUpperCase();
+  return up === "UTF-8" ? BOM_BYTES.utf8 : up === "UTF-16LE" ? BOM_BYTES.utf16le : up === "UTF-16BE" ? BOM_BYTES.utf16be : null;
+}
+
+export function leadingBomLength(raw: Buffer, encoding: string): number {
+  const bom = bomBytesFor(encoding);
+  return bom && raw.subarray(0, bom.length).equals(bom) ? bom.length : 0;
+}
 
 /**
  * SHA-1 fingerprint recorded when a file is read, checked before writes to detect external edits.
@@ -148,8 +158,9 @@ function invalidateDecodedReadCache(absPath: string): void {
 }
 
 function stashDecodedRead(cacheKey: string, entry: DecodedReadEntry): void {
+  if (entry.raw.length > MAX_SINGLE_READ_CACHE_BYTES) return;
   const size = entry.memBytes;
-  if (size > MAX_SINGLE_READ_CACHE_BYTES) return;
+  if (size > MAX_READ_CACHE_BYTES) return;
   const prev = decodedReadCache.get(cacheKey);
   if (prev) {
     decodedReadCacheBytes -= prev.memBytes;
@@ -755,21 +766,19 @@ export async function atomicReplace(
 
 const pathLocks = new Map<string, Promise<void>>();
 
-/** Serialize async operations targeting the same file path (case-folded on Windows, case-sensitive on POSIX). */
-export async function withPathLock<T>(absPath: string, fn: () => Promise<T>): Promise<T> {
-  const k = await baselineKey(absPath);
+function runWithLockKey<T>(k: string, fn: () => Promise<T>): Promise<T> {
   const tail = pathLocks.get(k) ?? Promise.resolve();
   const run = tail.then(fn, fn);
-  const guard = run.then(
-    () => undefined,
-    () => undefined,
-  );
+  const guard = run.then(() => undefined, () => undefined);
   pathLocks.set(k, guard);
-  try {
-    return await run;
-  } finally {
+  return run.finally(() => {
     if (pathLocks.get(k) === guard) pathLocks.delete(k);
-  }
+  });
+}
+
+/** Serialize async operations targeting the same file path (case-folded on Windows, case-sensitive on POSIX). */
+export async function withPathLock<T>(absPath: string, fn: () => Promise<T>): Promise<T> {
+  return runWithLockKey(await baselineKey(absPath), fn);
 }
 
 type FileIdentity = { readonly dev: number; readonly ino: number };
@@ -888,11 +897,7 @@ export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<F
   // ASCII is compatible with several encodings; choose the scope's write policy only when the existing bytes agree.
   const encoding = plan.verdict.kind === "ascii"
     ? normalizeEncoding(plan.rule.writeEncoding || plan.rule.sourceEncoding) : plan.verdict.encoding;
-  const candidateBom =
-    encoding === "UTF-8" ? BOM_BYTES.utf8 :
-    encoding === "UTF-16LE" ? BOM_BYTES.utf16le :
-    encoding === "UTF-16BE" ? BOM_BYTES.utf16be : undefined;
-  const bomLength = candidateBom && raw.subarray(0, candidateBom.length).equals(candidateBom) ? candidateBom.length : 0;
+  const bomLength = leadingBomLength(raw, encoding);
   const body = bomLength ? raw.subarray(bomLength) : raw;
   const text = cachedHit && cachedHit.meta.encoding === encoding && cachedHit.rule.readStrategy !== "config"
     ? (bomLength > 0 && cachedHit.utf8Buf.length >= 3 && cachedHit.utf8Buf[0] === 0xef && cachedHit.utf8Buf[1] === 0xbb && cachedHit.utf8Buf[2] === 0xbf
@@ -918,23 +923,10 @@ export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<F
 
 /** Acquire path locks in deterministic lexicographical canonical-key order to prevent deadlocks. */
 export async function withPathLocks<T>(absPaths: readonly string[], fn: () => Promise<T>): Promise<T> {
-  const keyed = await Promise.all(absPaths.map(async (p) => ({ p, k: await baselineKey(p) })));
-  keyed.sort((a, b) => a.k.localeCompare(b.k));
-  const unique: string[] = [];
-  for (const item of keyed) {
-    if (unique.length === 0 || unique[unique.length - 1] !== item.k) unique.push(item.k);
-  }
-  const acquire = (idx: number): Promise<T> => {
-    if (idx >= unique.length) return fn();
-    const k = unique[idx];
-    const tail = pathLocks.get(k) ?? Promise.resolve();
-    const run = tail.then(() => acquire(idx + 1), () => acquire(idx + 1));
-    const guard = run.then(() => undefined, () => undefined);
-    pathLocks.set(k, guard);
-    return run.finally(() => {
-      if (pathLocks.get(k) === guard) pathLocks.delete(k);
-    });
-  };
+  if (absPaths.length === 1) return withPathLock(absPaths[0], fn);
+  const keys = [...new Set(await Promise.all(absPaths.map(baselineKey)))].sort((a, b) => a.localeCompare(b));
+  const acquire = (idx: number): Promise<T> =>
+    idx >= keys.length ? fn() : runWithLockKey(keys[idx], () => acquire(idx + 1));
   return acquire(0);
 }
 

@@ -22,19 +22,33 @@ const SCANNER = path.join(HERE, "scan-encoding.mjs");
 const CONFIG_NAME = ".pi-charset.json";
 const SKIP_DIRS = new Set([".git", ".svn", ".hg", "node_modules", "dist", "build", "target", ".next", "out"]);
 
+const configCache = new Map();
 function findConfig(startDir) {
   let cur = path.resolve(startDir);
+  const visited = [];
   while (true) {
+    if (configCache.has(cur)) {
+      const hit = configCache.get(cur);
+      for (const d of visited) configCache.set(d, hit);
+      return hit;
+    }
+    visited.push(cur);
     const p = path.join(cur, CONFIG_NAME);
     if (fs.existsSync(p)) {
+      let entry;
       try {
-        return { configDir: cur, configPath: p, config: JSON.parse(stripJsonComments(fs.readFileSync(p, "utf8"))) };
+        entry = { configDir: cur, configPath: p, config: JSON.parse(stripJsonComments(fs.readFileSync(p, "utf8"))) };
       } catch (e) {
-        return { configDir: cur, configPath: p, config: null, parseError: e.message };
+        entry = { configDir: cur, configPath: p, config: null, parseError: e.message };
       }
+      for (const d of visited) configCache.set(d, entry);
+      return entry;
     }
     const parent = path.dirname(cur);
-    if (parent === cur) return null;
+    if (parent === cur) {
+      for (const d of visited) configCache.set(d, null);
+      return null;
+    }
     cur = parent;
   }
 }
