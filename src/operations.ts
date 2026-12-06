@@ -140,6 +140,7 @@ interface DecodedReadEntry {
 // Eliminates redundant disk reads, classification, DBCS decoding, and SHA-1 hashing across read -> read and read -> edit.
 const MAX_READ_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_SINGLE_READ_CACHE_BYTES = 4 * 1024 * 1024;
+const MAX_READ_CACHE_ENTRIES = 1024;
 const decodedReadCache = new Map<string, DecodedReadEntry>();
 let decodedReadCacheBytes = 0;
 
@@ -175,7 +176,7 @@ function stashDecodedRead(cacheKey: string, entry: DecodedReadEntry): void {
     decodedReadCacheBytes -= prev.memBytes;
     decodedReadCache.delete(cacheKey);
   }
-  while (decodedReadCacheBytes + size > MAX_READ_CACHE_BYTES && decodedReadCache.size > 0) {
+  while (decodedReadCache.size >= MAX_READ_CACHE_ENTRIES || decodedReadCacheBytes + size > MAX_READ_CACHE_BYTES) {
     const oldestKey = decodedReadCache.keys().next().value!;
     decodedReadCacheBytes -= decodedReadCache.get(oldestKey)!.memBytes;
     decodedReadCache.delete(oldestKey);

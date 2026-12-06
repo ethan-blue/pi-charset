@@ -9,6 +9,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-06
+
+### Changed & Optimized
+
+- **186× Faster Repeated-Context Patch Planning & 1/3,300 Sparse Line-Index Memory (`src/edit/patch.ts`, `src/edit/hashline.ts`, `src/edit/plan.ts`, `src/read-view.ts`)**: Replaced quadratic overlapping context re-matching with linear line-comparison counting (24,001-line repeated patch planning: **266.8 ms → 1.42 ms**; ordinary short patches: **1.97 ms → 1.44 ms**). Replaced dense per-line span tables with a sparse 256-line checkpoint `SourceLines` index (1,000,000-line retained JS heap: **71 MiB → ~22 KiB**). Added native `git apply` byte-for-byte parity tests (`test/git-patch-parity.test.ts`), exhaustive planner property tests (`test/planner-properties.test.ts`), and reproducible workload benchmarks (`test/perf/patch-workloads.mjs`).
+- **Unified Runtime Core, Smaller Tarball & Zero-Vulnerability Dev Baseline (`tools/runtime.mjs`, `tools/charset-core.mjs`, `tsconfig.build.json`, `package.json`)**: Deduplicated CLI/MCP/scanner runtime loading and classifier logic (net −153 lines across `src/` & `tools/`), omitted comments from compiled `dist/` files (tarball **581.7 kB → 566.7 kB**), and upgraded devDependencies Pi host to `1.8.0` (**0 npm audit vulnerabilities** across both production and development dependency trees while retaining Pi `0.84` / `1.4` / `1.7` compatibility CI).
+
+### Fixed
+
+- **Strict `restoreLineEndings(..., "LF")` Idempotence on `\r\r\n` (`src/encoding/line-endings.ts`)**: Collapsed `\r+\n` to `\n` in one pass so repeated LF normalization is strictly idempotent and leaves zero residual CRLF pairs.
+- **Same-Extension Sibling Isolation in Mixed Repositories (`src/config.ts`)**: When same-extension-group siblings exist (e.g. legacy GBK `.c`/`.h`), zero-config sibling voting now uses that extension group exclusively instead of letting unrelated UTF-8 docs/configs (`README.md`, `package.json`, `.ts`) outvote legacy source files.
+- **Full-File Classifier Consistency & Bounded Read Cache (`src/encoding/classify.ts`, `src/operations.ts`)**: Keyed file classification cache by candidate order, discarded sampled families that fail full-file lossless round-trip, and bounded the entry count of `decodedReadCache` for tiny/empty files.
+- **Hardened Fragmented MCP Stdio Framing (`src/mcp/framing.ts`, `src/mcp/server.ts`, `test/mcp-framing.test.ts`)**: Extracted a dedicated streaming frame decoder supporting fragmented NDJSON and `Content-Length` messages with a 32 MiB message cap, 8 KiB header cap, and deterministic error shutdown on invalid lengths or truncated frames.
+
+### Added
+
+- **Deterministic Invariant Property Test Suite (`test/invariants-properties.test.ts`)**: Encoded all major historical bug classes and implicit invariants as deterministic reproducible property tests (8-encoding lossless round-trip, EOL detection & idempotence, non-destructive/zero-orphan-dir failure, exact bit-for-bit undo inverse, adversarial shell-guard termination, and mixed-repo sibling isolation).
+
 ## [0.1.9] - 2026-12-06
 
 ### Added

@@ -14,7 +14,7 @@ import {
   inferAdaptiveRule,
   inferAdaptiveRuleAsync,
 } from "../src/config";
-import { clearClassifyCache, classifyFileWithRaw } from "../src/encoding/classify";
+import { clearClassifyCache, classifyBuffer, classifyFileWithRaw, FULL_SCAN_LIMIT } from "../src/encoding/classify";
 import { fileStampKey, sameFileStamp, stampFromStat } from "../src/encoding/file-stamp";
 import { findRg, findRgAsync, resetRgCache, searchFiles } from "../src/grep";
 import { clearJournal, undoWrite } from "../src/journal";
@@ -39,6 +39,22 @@ afterEach(() => {
 });
 
 describe("Unified FileStamp evidence & cross-cache invalidation", () => {
+  it("keeps on-disk candidate order and full scanner evidence independent of earlier callers", () => {
+    const file = join(dir, "shared.c");
+    for (const padding of [0, FULL_SCAN_LIMIT]) {
+      const bytes = Buffer.concat([iconv.encode("温度", "GBK"), Buffer.alloc(padding, 32)]);
+      writeFileSync(file, bytes);
+      for (const candidateOrder of [["GBK", "GB18030"], ["GB18030", "GBK"], ["Big5", "EUC-KR"]]) {
+        for (const exhaustive of [true, "all", true] as const) {
+          const options = { candidateOrder, exhaustive };
+          const fromDisk = classifyFileWithRaw(file, null, options).verdict;
+          const fresh = classifyBuffer(Buffer.from(bytes), null, options);
+          expect(fromDisk).toEqual(fresh);
+          if (exhaustive === "all") expect(fromDisk.exhaustive).toBe(true);
+        }
+      }
+    }
+  });
   it("distinguishes changes across dev, ino, size, mtimeMs, and ctimeMs", () => {
     const base = stampFromStat({ dev: 1, ino: 100, size: 50, mtimeMs: 1000, ctimeMs: 1000 });
     expect(sameFileStamp(base, stampFromStat({ dev: 1, ino: 100, size: 50, mtimeMs: 1000, ctimeMs: 1000 }))).toBe(true);

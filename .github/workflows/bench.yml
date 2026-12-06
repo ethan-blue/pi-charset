@@ -27,7 +27,7 @@ permissions:
   contents: read
 
 env:
-  PI_HOST_VERSION: "1.4.0"
+  PI_HOST_VERSION: "1.8.0"
   CHARSET_BENCH_RUNS: ${{ inputs.runs || '32' }}
   CHARSET_BENCH_FILTER: ${{ inputs.filter || '' }}
   BENCH_OUT: ${{ github.workspace }}/bench-out

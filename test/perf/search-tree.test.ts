@@ -86,7 +86,8 @@ async function profileContent(root: string, timings: Record<string, number[]>) {
       });
       try {
         const start = performance.now();
-        const result = await grep.execute("paired", {pattern: "NEEDLE", literal: mode === "literal", limit: mode === "limited" ? 1 : 100}, undefined, undefined, undefined as never);
+        const pattern = mode === "literal" ? "NEEDLE" : "^NEEDL[E]";
+        const result = await grep.execute("paired", {pattern, literal: mode === "literal", limit: mode === "limited" ? 1 : 100}, undefined, undefined, undefined as never);
         record(mode + ".total", performance.now() - start);
         record(mode + ".callbacks", callbackMs);
         const line = "src/group3/mod31/needle-file.c:2: NEEDLE";

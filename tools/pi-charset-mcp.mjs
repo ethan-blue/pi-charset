@@ -4,12 +4,12 @@
 // with no runtime TypeScript stripping or external MCP SDK dependency).
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+
+import { loadRuntime } from "./runtime.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
-const DIST_ROOT = path.join(ROOT, "dist");
-const SRC_ROOT = path.join(ROOT, "src");
 
 const envBool = (name) => {
   const v = (process.env[name] ?? "").trim().toLowerCase();
@@ -105,38 +105,7 @@ for (let i = 0; i < argv.length; i++) {
   else failArg(`Unknown option: ${a}`);
 }
 
-const distServer = path.join(DIST_ROOT, "mcp", "server.js");
-const distConfig = path.join(DIST_ROOT, "config.js");
-
-let setRuntimeDefaults;
-let startMcpStdioServer;
-
-if (fs.existsSync(distServer) && fs.existsSync(distConfig)) {
-  ({ setRuntimeDefaults } = await import(pathToFileURL(distConfig).href));
-  ({ startMcpStdioServer } = await import(pathToFileURL(distServer).href));
-} else if (!ROOT.split(path.sep).includes("node_modules") && fs.existsSync(path.join(SRC_ROOT, "mcp", "server.ts"))) {
-  // Unbuilt local source checkout fallback (never used when installed under node_modules/).
-  const { registerHooks } = await import("node:module");
-  registerHooks({
-    resolve(specifier, context, nextResolve) {
-      if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
-        const parentDir = path.dirname(fileURLToPath(context.parentURL));
-        const base = path.resolve(parentDir, specifier);
-        if (base.startsWith(SRC_ROOT) && !path.extname(base)) {
-          if (fs.existsSync(`${base}.ts`)) return { url: pathToFileURL(`${base}.ts`).href, shortCircuit: true };
-          const idx = path.join(base, "index.ts");
-          if (fs.existsSync(idx)) return { url: pathToFileURL(idx).href, shortCircuit: true };
-        }
-      }
-      return nextResolve(specifier, context);
-    },
-  });
-  ({ setRuntimeDefaults } = await import(pathToFileURL(path.join(SRC_ROOT, "config.ts")).href));
-  ({ startMcpStdioServer } = await import(pathToFileURL(path.join(SRC_ROOT, "mcp", "server.ts")).href));
-} else {
-  process.stderr.write(`[pi-charset-mcp] Compiled runtime missing at ${distServer}. Run "npm run build" or reinstall pi-charset.\n`);
-  process.exit(1);
-}
-
+const { setRuntimeDefaults } = await loadRuntime("config");
+const { startMcpStdioServer } = await loadRuntime("mcp/server");
 setRuntimeDefaults(defaults);
 startMcpStdioServer(cwd, clientName ? { client: clientName } : undefined);

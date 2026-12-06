@@ -6,6 +6,7 @@ import {
   clearClassifyCache,
   containsNul,
   exactRoundTrip,
+  familyOf,
   isAllAscii,
   isValidUtf8Strict,
   DEFAULT_AUTO_CANDIDATES,
@@ -232,4 +233,23 @@ describe("判定缓存与耗时", () => {
     writeFileSync(f, iconv.encode(JAVA_SRC, "UTF-8"));
     expect(classifyFileCached(f, null).kind).toBe("utf8");
   });
+});
+
+it("reports a confident family only when it matches the chosen lossless encoding", () => {
+  let seed = 17;
+  const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0);
+  const samples = [Buffer.from("ae4a9a9ef588", "hex")];
+  for (let i = 0; i < 512; i++) {
+    samples.push(Buffer.from(Array.from({ length: 2 * (1 + next() % 9) }, () => next() >>> 24)));
+  }
+  for (const bytes of samples) {
+    for (const exhaustive of [false, true]) {
+      const verdict = classifyBuffer(bytes, null, { exhaustive });
+      if (verdict.kind !== "cjk") continue;
+      expect(exactRoundTrip(bytes, verdict.encoding)).toBe(true);
+      if (verdict.family && !verdict.crossFamilyAmbiguous) {
+        expect(verdict.family, bytes.toString("hex")).toBe(familyOf(verdict.encoding));
+      }
+    }
+  }
 });

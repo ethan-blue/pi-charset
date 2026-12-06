@@ -4,12 +4,12 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+
+import { loadRuntime, runtimeMode } from "./runtime.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
-const DIST_ROOT = path.join(ROOT, "dist");
-const SRC_ROOT = path.join(ROOT, "src");
 const SCANNER = path.join(HERE, "scan-encoding.mjs");
 const CONFIG_NAME = ".pi-charset.json";
 const SKIP_DIRS = new Set([".git", ".svn", ".hg", "node_modules", "dist", "build", "target", ".next", "out"]);
@@ -28,52 +28,10 @@ function readPackageVersion() {
 }
 
 async function loadCore() {
-  const distClassify = path.join(DIST_ROOT, "encoding", "classify.js");
-  if (fs.existsSync(distClassify)) {
-    const [configMod, classifyMod, convMod, eolMod, maintMod, grepMod, verMod, diagMod, setupMod] = await Promise.all([
-      import(pathToFileURL(path.join(DIST_ROOT, "config.js")).href),
-      import(pathToFileURL(distClassify).href),
-      import(pathToFileURL(path.join(DIST_ROOT, "encoding", "converter.js")).href),
-      import(pathToFileURL(path.join(DIST_ROOT, "encoding", "line-endings.js")).href),
-      import(pathToFileURL(path.join(DIST_ROOT, "maintenance.js")).href),
-      import(pathToFileURL(path.join(DIST_ROOT, "grep-core.js")).href),
-      import(pathToFileURL(path.join(DIST_ROOT, "version.js")).href),
-      import(pathToFileURL(path.join(DIST_ROOT, "diagnostics", "incidents.js")).href),
-      import(pathToFileURL(path.join(DIST_ROOT, "setup", "adapters.js")).href),
-    ]);
-    return { runtimeMode: "dist", ...configMod, ...classifyMod, ...convMod, ...eolMod, ...maintMod, ...grepMod, ...verMod, ...diagMod, ...setupMod };
-  }
-  if (!ROOT.split(path.sep).includes("node_modules") && fs.existsSync(path.join(SRC_ROOT, "config.ts"))) {
-    const { registerHooks } = await import("node:module");
-    registerHooks({
-      resolve(specifier, context, nextResolve) {
-        if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
-          const parentDir = path.dirname(fileURLToPath(context.parentURL));
-          const base = path.resolve(parentDir, specifier);
-          if (base.startsWith(SRC_ROOT) && !path.extname(base)) {
-            if (fs.existsSync(`${base}.ts`)) return { url: pathToFileURL(`${base}.ts`).href, shortCircuit: true };
-            const idx = path.join(base, "index.ts");
-            if (fs.existsSync(idx)) return { url: pathToFileURL(idx).href, shortCircuit: true };
-          }
-        }
-        return nextResolve(specifier, context);
-      },
-    });
-    const [configMod, classifyMod, convMod, eolMod, maintMod, grepMod, verMod, diagMod, setupMod] = await Promise.all([
-      import(pathToFileURL(path.join(SRC_ROOT, "config.ts")).href),
-      import(pathToFileURL(path.join(SRC_ROOT, "encoding", "classify.ts")).href),
-      import(pathToFileURL(path.join(SRC_ROOT, "encoding", "converter.ts")).href),
-      import(pathToFileURL(path.join(SRC_ROOT, "encoding", "line-endings.ts")).href),
-      import(pathToFileURL(path.join(SRC_ROOT, "maintenance.ts")).href),
-      import(pathToFileURL(path.join(SRC_ROOT, "grep-core.ts")).href),
-      import(pathToFileURL(path.join(SRC_ROOT, "version.ts")).href),
-      import(pathToFileURL(path.join(SRC_ROOT, "diagnostics", "incidents.ts")).href),
-      import(pathToFileURL(path.join(SRC_ROOT, "setup", "adapters.ts")).href),
-    ]);
-    return { runtimeMode: "src-dev", ...configMod, ...classifyMod, ...convMod, ...eolMod, ...maintMod, ...grepMod, ...verMod, ...diagMod, ...setupMod };
-  }
-  console.error(`[pi-charset] Compiled runtime missing at ${distClassify}. Run "npm run build" or reinstall pi-charset.`);
-  process.exit(1);
+  const names = ["config", "encoding/classify", "encoding/converter", "encoding/line-endings",
+    "maintenance", "grep-core", "version", "diagnostics/incidents", "setup/adapters"];
+  const modules = await Promise.all(names.map(loadRuntime));
+  return Object.assign({ runtimeMode: runtimeMode() }, ...modules);
 }
 
 function encodingCompatible(actual, expected, normalizeEncoding) {

@@ -60,6 +60,18 @@ afterEach(() => {
 });
 
 describe("Performance engine: nanosecond-stamped decoded-read cache", () => {
+  it("bounds metadata even when cached files contain zero payload bytes", async () => {
+    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "UTF-8" }));
+    const ops = makeReadOperations();
+    for (let n = 0; n < 1040; n += 16) {
+      await Promise.all(Array.from({ length: 16 }, async (_, k) => {
+        const path = join(dir, `empty-${n + k}.ts`);
+        writeFileSync(path, "");
+        await ops.readFile(path);
+      }));
+    }
+    expect(decodedReadCacheStats()).toEqual({ entries: 1024, bytes: 0 });
+  });
   it("reuses decoded buffer on unchanged >=64KB GBK reads and invalidates cleanly on write", async () => {
     writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
     const scope = createReadScope();

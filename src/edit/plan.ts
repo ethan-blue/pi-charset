@@ -71,8 +71,7 @@ export function planEdits(before: string, edits: readonly EditReplacement[]): Pl
       (before[end] === "\n" && before[end - 1] === "\r")) {
       throw new EditError("INVALID_INPUT", `edits[${index}] splits a CRLF sequence.`);
     }
-    const newLF = toLF(edit.newText);
-    const text = kind === "CRLF" ? newLF.replace(/\n/g, "\r\n") : kind === "LF" ? newLF : edit.newText;
+    const text = normalizeReplacementEol(edit.newText, kind);
     return { index, start, end, text };
   }).sort((a, b) => a.start - b.start || a.index - b.index);
   const parts: string[] = [];

@@ -7,6 +7,7 @@ export type LineEndingKind = "CRLF" | "LF" | "MIXED" | "NONE";
 
 /** Detect line-ending kind from decoded text string directly using SIMD-accelerated indexOf with early MIXED exit. */
 export function detectLineEndingKindFromText(text: string): LineEndingKind {
+  if (!text.includes("\r")) return text.includes("\n") ? "LF" : "NONE";
   let hasCrlf = false;
   let hasLf = false;
   for (let p = text.indexOf("\n"); p !== -1; p = text.indexOf("\n", p + 1)) {
@@ -56,6 +57,7 @@ export function detectLineEndingKind(input: Buffer | string, encoding?: string):
       return detectUtf16LineEndingKind(input, false);
     }
   }
+  if (!input.includes(0x0d)) return input.includes(0x0a) ? "LF" : "NONE";
   let hasCrlf = false;
   let hasLf = false;
   for (let p = input.indexOf(0x0a); p !== -1; p = input.indexOf(0x0a, p + 1)) {
@@ -80,7 +82,7 @@ export function dominantLineEndingStyle(input: Buffer | string, encoding?: strin
     const isUtf16Le = upper === "UTF-16LE" || (input.length >= 2 && input[0] === 0xff && input[1] === 0xfe && !(input.length >= 4 && input[2] === 0 && input[3] === 0));
     const isUtf16Be = upper === "UTF-16BE" || (input.length >= 2 && input[0] === 0xfe && input[1] === 0xff);
     if (isUtf16Le || isUtf16Be) {
-      const text = isUtf16Le ? input.toString("utf16le") : Buffer.from(input).swap16().toString("utf16le");
+      const text = isUtf16Le ? input.toString("utf16le") : Buffer.from(input.subarray(0, input.length - (input.length % 2))).swap16().toString("utf16le");
       return dominantLineEndingStyle(text);
     }
     for (let p = input.indexOf(0x0a); p !== -1; p = input.indexOf(0x0a, p + 1)) {
@@ -94,7 +96,7 @@ export function dominantLineEndingStyle(input: Buffer | string, encoding?: strin
 
 export function restoreLineEndings(text: string, style: LineEndingStyle): string {
   if (style === "LF") {
-    return text.indexOf("\r\n") === -1 ? text : text.replace(/\r\n/g, "\n");
+    return text.indexOf("\r\n") === -1 ? text : text.replace(/\r+\n/g, "\n");
   }
   // Fast no-op check for CRLF: skip both regex passes when every \n is already preceded by \r.
   let needsRewrite = false;

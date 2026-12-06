@@ -42,25 +42,60 @@ export interface LineSpan {
   readonly hasEol: boolean;
 }
 
-/** Index every line of `text` in a single SIMD `indexOf("\n")` pass. */
-export function indexLines(text: string): LineSpan[] {
-  const spans: LineSpan[] = [];
-  const len = text.length;
-  if (len === 0) return spans;
-  let pos = 0;
-  let line = 1;
-  while (pos < len) {
-    const nl = text.indexOf("\n", pos);
-    if (nl === -1) {
-      spans.push({ line, start: pos, bodyEnd: len, fullEnd: len, hasEol: false });
-      break;
+/** One checkpoint per 256 lines; sequential lookups continue from the last boundary. */
+export class SourceLines {
+  readonly length: number;
+  private readonly checkpoints: number[] = [];
+  private cursorLine = 0;
+  private cursorOffset = 0;
+  private readonly source: string;
+
+  constructor(source: string) {
+    this.source = source;
+    let count = 0;
+    for (let pos = 0; pos < source.length;) {
+      if (count % 256 === 0) this.checkpoints.push(pos);
+      count++;
+      const nl = source.indexOf("\n", pos);
+      if (nl === -1) break;
+      pos = nl + 1;
     }
-    const bodyEnd = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
-    spans.push({ line, start: pos, bodyEnd, fullEnd: nl + 1, hasEol: true });
-    pos = nl + 1;
-    line++;
+    this.length = count;
   }
-  return spans;
+
+  private start(index: number): number {
+    if (index === this.length) return this.source.length;
+    const block = Math.floor(index / 256);
+    if (this.cursorLine > index || this.cursorLine < block * 256) {
+      this.cursorLine = block * 256;
+      this.cursorOffset = this.checkpoints[block];
+    }
+    while (this.cursorLine < index) {
+      this.cursorOffset = this.source.indexOf("\n", this.cursorOffset) + 1;
+      this.cursorLine++;
+    }
+    return this.cursorOffset;
+  }
+
+  at(index: number): LineSpan {
+    if (!Number.isInteger(index) || index < 0 || index >= this.length) throw new RangeError("Line index out of bounds.");
+    const start = this.start(index);
+    const fullEnd = this.start(index + 1);
+    const hasEol = this.source.charCodeAt(fullEnd - 1) === 10;
+    let bodyEnd = hasEol ? fullEnd - 1 : fullEnd;
+    if (hasEol && bodyEnd > start && this.source.charCodeAt(bodyEnd - 1) === 13) bodyEnd--;
+    return { line: index + 1, start, bodyEnd, fullEnd, hasEol };
+  }
+
+  body(index: number): string {
+    const span = this.at(index);
+    return this.source.slice(span.start, span.bodyEnd);
+  }
+}
+
+export function indexLines(text: string): LineSpan[] {
+  const lines = new SourceLines(text);
+  return Array.from({ length: lines.length }, (_, i) => lines.at(i));
 }
 
 /** Annotate each line of `text` with `<line>:<hash>|` starting at `startLine` (1-based) in a single pass. */
@@ -95,7 +130,7 @@ const ECHOED_PREFIX_RE = /^L?\d+[:#][0-9a-fA-F]{2}\|/;
  * Absorb accidentally echoed `<line>:<2-hex>|` read prefixes (OMP Context Echo Absorption),
  * ONLY when every non-empty line of `content` carries the prefix and none of the replaced source lines did.
  */
-function stripEchoedHashPrefixes(content: string, replacedLines: readonly string[]): string {
+function stripEchoedHashPrefixes(content: string, replacedText = ""): string {
   if (!content) return content;
   const parts = content.split("\n");
   let sawNonEmpty = false;
@@ -105,7 +140,7 @@ function stripEchoedHashPrefixes(content: string, replacedLines: readonly string
     if (!ECHOED_PREFIX_RE.test(line)) return content;
   }
   if (!sawNonEmpty) return content;
-  if (replacedLines.some((l) => ECHOED_PREFIX_RE.test(l))) return content;
+  if (/(?:^|\n)L?\d+[:#][0-9a-fA-F]{2}\|/.test(replacedText)) return content;
   return parts.map((line) => (line === "" || line === "\r" ? line : line.replace(ECHOED_PREFIX_RE, ""))).join("\n");
 }
 
@@ -139,10 +174,6 @@ interface ResolvedHashOp {
   readonly text: string;
 }
 
-function bodyOf(source: string, span: LineSpan): string {
-  return source.slice(span.start, span.bodyEnd);
-}
-
 /**
  * Plan content-addressed Hashline edits against one immutable source snapshot.
  * Every anchor is validated before applying any change; any mismatch reports all stale anchors with their
@@ -154,7 +185,7 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
     throw new EditError("INVALID_INPUT", "hashlines must contain at least one operation.");
   }
 
-  const lines = indexLines(before);
+  const lines = new SourceLines(before);
   const eol = kind === "CRLF" ? "\r\n" : "\n";
   const mismatches: string[] = [];
   const shownContextLines = new Set<number>();
@@ -164,7 +195,7 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
       mismatches.push(`${label} ${anchor.line}:${anchor.hash} -> out of range (${lines.length} lines)`);
       return null;
     }
-    const span = lines[anchor.line - 1];
+    const span = lines.at(anchor.line - 1);
     const actual = lineHashRange(before, span.start, span.bodyEnd);
     if (actual !== anchor.hash) {
       // OMP-style contextual recovery: include +-2 surrounding lines (deduplicated across adjacent mismatches)
@@ -176,7 +207,7 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
         const isTarget = k === anchor.line - 1;
         if (!isTarget && shownContextLines.has(k)) continue;
         shownContextLines.add(k);
-        const sp = lines[k];
+        const sp = lines.at(k);
         ctxLines.push(`${isTarget ? ">" : " "}${k + 1}:${lineHashRange(before, sp.start, sp.bodyEnd)}|${before.slice(sp.start, Math.min(sp.bodyEnd, sp.start + 120))}`);
       }
       const movedHits: number[] = [];
@@ -184,12 +215,13 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
       const searchHi = Math.min(lines.length - 1, anchor.line + 24);
       for (let k = searchLo; k <= searchHi; k++) {
         if (k === anchor.line - 1) continue;
-        if (lineHashRange(before, lines[k].start, lines[k].bodyEnd) === anchor.hash) movedHits.push(k);
+        const sp = lines.at(k);
+        if (lineHashRange(before, sp.start, sp.bodyEnd) === anchor.hash) movedHits.push(k);
       }
       let hint = "";
       if (movedHits.length === 1) {
         const idx = movedHits[0];
-        const sp = lines[idx];
+        const sp = lines.at(idx);
         hint = `\n  hint: hash ${anchor.hash} moved to ${idx + 1}:${anchor.hash}|${before.slice(sp.start, Math.min(sp.bodyEnd, sp.start + 120))}`;
       }
       mismatches.push(
@@ -244,9 +276,7 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
     if (!startSpan || !endSpan) continue;
 
     if (item.op === "replace") {
-      const origSlice: string[] = [];
-      for (let ln = startSpan.line - 1; ln <= endSpan.line - 1; ln++) origSlice.push(bodyOf(before, lines[ln]));
-      const cleanContent = stripEchoedHashPrefixes(item.content!, origSlice);
+      const cleanContent = stripEchoedHashPrefixes(item.content!, before.slice(startSpan.start, endSpan.bodyEnd));
       const text = normalizeReplacementEol(cleanContent, kind);
       resolved.push({
         index: item.index,
@@ -259,7 +289,7 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
     } else if (item.op === "delete") {
       // Deleting the final line of a file without trailing EOL also removes the preceding line's EOL so no
       // stray trailing newline is synthesized.
-      const deleteFrom = !endSpan.hasEol && startSpan.line > 1 ? lines[startSpan.line - 2].bodyEnd : startSpan.start;
+      const deleteFrom = !endSpan.hasEol && startSpan.line > 1 ? lines.at(startSpan.line - 2).bodyEnd : startSpan.start;
       const deleteTo = endSpan.fullEnd;
       resolved.push({
         index: item.index,
@@ -270,7 +300,7 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
         text: "",
       });
     } else if (item.op === "insert_after") {
-      const cleanContent = stripEchoedHashPrefixes(item.content!, []);
+      const cleanContent = stripEchoedHashPrefixes(item.content!);
       const body = normalizeReplacementEol(cleanContent, kind);
       const opEol = kind === "NONE" && detectLineEndingKindFromText(body) === "CRLF" ? "\r\n" : eol;
       const pos = startSpan.hasEol ? startSpan.fullEnd : startSpan.bodyEnd;
@@ -284,7 +314,7 @@ export function planHashlineEdits(before: string, ops: readonly HashlineOp[]): P
         text,
       });
     } else {
-      const cleanContent = stripEchoedHashPrefixes(item.content!, []);
+      const cleanContent = stripEchoedHashPrefixes(item.content!);
       const body = normalizeReplacementEol(cleanContent, kind);
       const opEol = kind === "NONE" && detectLineEndingKindFromText(body) === "CRLF" ? "\r\n" : eol;
       resolved.push({

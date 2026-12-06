@@ -5,7 +5,7 @@
 //  3. Aider `<<<<<<< SEARCH` / `=======` / `>>>>>>> REPLACE` fenced blocks
 // Strict non-corrupting matching: exact anchored match first, then unique context match, never fuzzy guessing.
 import { EditError, suggestLines } from "./diagnostics";
-import { indexLines, planHashlineEdits, type HashlineOp, type LineSpan } from "./hashline";
+import { SourceLines, planHashlineEdits, type HashlineOp } from "./hashline";
 import { assertNoMixedResult, assertUniformSource, assertValidText, planEdits, type EditRange, type EditReplacement, type PlannedText } from "./plan";
 
 export interface PatchHunk {
@@ -438,13 +438,28 @@ export function parseMultiFilePatch(patchText: string): MultiFilePatchOp[] {
   return ops;
 }
 
-function linesMatchAt(source: string, spans: readonly LineSpan[], at: number, expected: readonly string[]): boolean {
-  if (at < 0 || at + expected.length > spans.length) return false;
-  for (let k = 0; k < expected.length; k++) {
-    const s = spans[at + k];
-    if (source.slice(s.start, s.bodyEnd) !== expected[k]) return false;
+function linesMatchAt(spans: SourceLines, at: number, expected: readonly string[]): boolean {
+  return at >= 0 && at + expected.length <= spans.length &&
+    expected.every((line, k) => spans.body(at + k) === line);
+}
+
+/** KMP on complete line bodies, including overlapping matches. */
+function* matchingLines(spans: SourceLines, pattern: readonly string[]): Generator<number> {
+  const prefix = new Uint32Array(pattern.length);
+  for (let i = 1, k = 0; i < pattern.length; i++) {
+    while (k && pattern[i] !== pattern[k]) k = prefix[k - 1];
+    if (pattern[i] === pattern[k]) k++;
+    prefix[i] = k;
   }
-  return true;
+  for (let i = 0, k = 0; i < spans.length; i++) {
+    const line = spans.body(i);
+    while (k && line !== pattern[k]) k = prefix[k - 1];
+    if (line === pattern[k]) k++;
+    if (k === pattern.length) {
+      yield i + 1 - k;
+      k = prefix[k - 1];
+    }
+  }
 }
 
 /** Plan a parsed list of hunks against one immutable source snapshot `before`. */
@@ -452,7 +467,7 @@ export function planHunks(before: string, hunks: readonly PatchHunk[]): PlannedT
   const kind = assertUniformSource(before);
   if (hunks.length === 0) return { before, after: before, ranges: [], changed: false };
 
-  const spans = indexLines(before);
+  const spans = new SourceLines(before);
   const eol = kind === "CRLF" ? "\r\n" : "\n";
 
   interface MatchedHunk {
@@ -486,7 +501,7 @@ export function planHunks(before: string, hunks: readonly PatchHunk[]): PlannedT
     // 1. Anchored EOF match (`*** End of File`).
     if (h.atEndOfFile) {
       const at = spans.length - h.oldLines.length;
-      if (!linesMatchAt(before, spans, at, h.oldLines)) {
+      if (!linesMatchAt(spans, at, h.oldLines)) {
         throw new EditError(
           "NOT_FOUND",
           `Patch hunk #${hi + 1} marked End of File did not match the end of the file.` +
@@ -500,51 +515,47 @@ export function planHunks(before: string, hunks: readonly PatchHunk[]): PlannedT
     // 2. Exact unified-diff anchored line number match (`@@ -oldStart,... @@`).
     if (h.oldStart !== undefined && h.oldStart >= 1) {
       const anchored = h.oldStart - 1;
-      if (linesMatchAt(before, spans, anchored, h.oldLines)) {
+      if (linesMatchAt(spans, anchored, h.oldLines)) {
         matched.push({ index: hi, lineStart: anchored, lineEnd: anchored + h.oldLines.length, hunk: h });
         continue;
       }
     }
 
     // 3. Scope-narrowed or whole-file exact unique search (handles Codex `@@` and shifted unified hunks).
-    const allHits: number[] = [];
-    for (let pos = 0; pos <= spans.length - h.oldLines.length; pos++) {
-      if (linesMatchAt(before, spans, pos, h.oldLines)) allHits.push(pos);
-    }
-
-    let chosen = allHits;
-    if (chosen.length > 1 && h.header) {
-      const headerLines: number[] = [];
+    let headerLine = -1;
+    if (h.header) {
       for (let pos = 0; pos < spans.length; pos++) {
-        if (before.slice(spans[pos].start, spans[pos].bodyEnd).includes(h.header)) headerLines.push(pos);
-      }
-      if (headerLines.length === 1) {
-        const hPos = headerLines[0];
-        // Prefer an immediate match right after the unique @@ header line (Codex V4A convention),
-        // or a unique match anywhere after the header.
-        if (chosen.includes(hPos + 1)) {
-          chosen = [hPos + 1];
-        } else {
-          const afterHeader = chosen.filter((pos) => pos >= hPos);
-          if (afterHeader.length === 1) chosen = afterHeader;
-        }
+        if (!spans.body(pos).includes(h.header)) continue;
+        if (headerLine !== -1) { headerLine = -1; break; }
+        headerLine = pos;
       }
     }
-
-    if (chosen.length === 0) {
+    let count = 0;
+    const firstHits: number[] = [];
+    let afterCount = 0;
+    let after = -1;
+    let immediate = -1;
+    for (const pos of matchingLines(spans, h.oldLines)) {
+      count++;
+      if (firstHits.length < 6) firstHits.push(pos);
+      if (headerLine >= 0 && pos >= headerLine) {
+        afterCount++;
+        after = pos;
+        if (pos === headerLine + 1) immediate = pos;
+      }
+    }
+    if (count === 0) {
       throw new EditError(
         "NOT_FOUND",
         `Patch hunk #${hi + 1} could not be located in the file.` + suggestLines(before, h.oldLines.join("\n")),
       );
     }
-    if (chosen.length > 1) {
-      const lineNums = chosen.slice(0, 6).map((p) => p + 1).join(", ");
-      throw new EditError(
-        "AMBIGUOUS_MATCH",
-        `Patch hunk #${hi + 1} matched ${chosen.length} locations (lines ${lineNums}). Add more context lines.`,
-      );
+    const at = count === 1 ? firstHits[0] : immediate >= 0 ? immediate : afterCount === 1 ? after : -1;
+    if (at === -1) {
+      const lineNums = firstHits.map((p) => p + 1).join(", ");
+      throw new EditError("AMBIGUOUS_MATCH",
+        `Patch hunk #${hi + 1} matched ${count} locations (lines ${lineNums}). Add more context lines.`);
     }
-    const at = chosen[0];
     matched.push({ index: hi, lineStart: at, lineEnd: at + h.oldLines.length, hunk: h });
   }
 
@@ -572,19 +583,19 @@ export function planHunks(before: string, hunks: readonly PatchHunk[]): PlannedT
 
     if (lineStart === lineEnd) {
       // Pure insertion at lineStart (empty file or explicit `@@ -L,0 +... @@`).
-      start = lineStart < spans.length ? spans[lineStart].start : before.length;
+      start = lineStart < spans.length ? spans.at(lineStart).start : before.length;
       end = start;
-      const needsLeadEol = lineStart === spans.length && spans.length > 0 && !spans[spans.length - 1].hasEol;
+      const needsLeadEol = lineStart === spans.length && spans.length > 0 && !spans.at(spans.length - 1).hasEol;
       const trail = hunk.newNoNewlineAtEof && lineStart === spans.length ? "" : needsLeadEol ? "" : eol;
       text = hunk.newLines.length ? (needsLeadEol ? eol : "") + hunk.newLines.join(eol) + trail : "";
     } else {
-      const firstSpan = spans[lineStart];
-      const lastSpan = spans[lineEnd - 1];
+      const firstSpan = spans.at(lineStart);
+      const lastSpan = spans.at(lineEnd - 1);
       const touchesEof = lineEnd === spans.length;
 
       if (hunk.newLines.length === 0) {
         // Pure deletion of lines [lineStart..lineEnd).
-        start = !lastSpan.hasEol && lineStart > 0 ? spans[lineStart - 1].bodyEnd : firstSpan.start;
+        start = !lastSpan.hasEol && lineStart > 0 ? spans.at(lineStart - 1).bodyEnd : firstSpan.start;
         end = lastSpan.fullEnd;
         text = "";
       } else {

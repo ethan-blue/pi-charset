@@ -1,0 +1,185 @@
+{
+  "platform": "win32",
+  "node": "v24.18.0",
+  "files": 200,
+  "lines": 600,
+  "rows": [
+    {
+      "tree": "utf8",
+      "query": "ASCII identifier, literal, limit 20",
+      "tool": "native",
+      "medianMs": 18.1,
+      "lines": 22,
+      "hits": 20,
+      "mojibake": 0,
+      "chineseShown": true,
+      "head": "module_000.c:101:     if (status == NEEDLE_TOKEN) return -10"
+    },
+    {
+      "tree": "utf8",
+      "query": "ASCII identifier, literal, limit 20",
+      "tool": "charset",
+      "medianMs": 17.3,
+      "lines": 22,
+      "hits": 20,
+      "mojibake": 0,
+      "chineseShown": true,
+      "head": "module_000.c:101:     if (status == NEEDLE_TOKEN) return -10"
+    },
+    {
+      "tree": "utf8",
+      "query": "Chinese literal 初始化外设时钟, limit 20",
+      "tool": "native",
+      "medianMs": 16,
+      "lines": 22,
+      "hits": 20,
+      "mojibake": 0,
+      "chineseShown": true,
+      "head": "module_001.c:4:     value_3 = compute_11(input, 979); // 初始化"
+    },
+    {
+      "tree": "utf8",
+      "query": "Chinese literal 初始化外设时钟, limit 20",
+      "tool": "charset",
+      "medianMs": 17.7,
+      "lines": 22,
+      "hits": 20,
+      "mojibake": 0,
+      "chineseShown": true,
+      "head": "module_001.c:4:     value_3 = compute_11(input, 979); // 初始化"
+    },
+    {
+      "tree": "utf8",
+      "query": "Han-class regex \\p{Han}+ status, limit 20",
+      "tool": "native",
+      "medianMs": 57.9,
+      "lines": 1,
+      "hits": 0,
+      "mojibake": 0,
+      "chineseShown": false,
+      "head": "No matches found"
+    },
+    {
+      "tree": "utf8",
+      "query": "Han-class regex \\p{Han}+ status, limit 20",
+      "tool": "charset",
+      "medianMs": 191,
+      "lines": 1,
+      "hits": 0,
+      "mojibake": 0,
+      "chineseShown": false,
+      "head": "No matches found"
+    },
+    {
+      "tree": "utf8",
+      "query": "Chinese literal with context=1, limit 5",
+      "tool": "native",
+      "medianMs": 16,
+      "lines": 17,
+      "hits": 5,
+      "mojibake": 0,
+      "chineseShown": true,
+      "head": "module_003.c-1-     value_0 = compute_93(input, 482); // 读取编"
+    },
+    {
+      "tree": "utf8",
+      "query": "Chinese literal with context=1, limit 5",
+      "tool": "charset",
+      "medianMs": 19.2,
+      "lines": 17,
+      "hits": 5,
+      "mojibake": 0,
+      "chineseShown": true,
+      "head": "module_001.c-3-     value_2 = compute_53(input, 434); // 读取编"
+    },
+    {
+      "tree": "gbk",
+      "query": "ASCII identifier, literal, limit 20",
+      "tool": "native",
+      "medianMs": 18.8,
+      "lines": 22,
+      "hits": 20,
+      "mojibake": 120,
+      "chineseShown": false,
+      "head": "module_000.c:101:     if (status == NEEDLE_TOKEN) return -10"
+    },
+    {
+      "tree": "gbk",
+      "query": "ASCII identifier, literal, limit 20",
+      "tool": "charset",
+      "medianMs": 35.3,
+      "lines": 22,
+      "hits": 20,
+      "mojibake": 0,
+      "chineseShown": true,
+      "head": "module_000.c:101:     if (status == NEEDLE_TOKEN) return -10"
+    },
+    {
+      "tree": "gbk",
+      "query": "Chinese literal 初始化外设时钟, limit 20",
+      "tool": "native",
+      "medianMs": 60,
+      "lines": 1,
+      "hits": 0,
+      "mojibake": 0,
+      "chineseShown": false,
+      "head": "No matches found"
+    },
+    {
+      "tree": "gbk",
+      "query": "Chinese literal 初始化外设时钟, limit 20",
+      "tool": "charset",
+      "medianMs": 19.3,
+      "lines": 22,
+      "hits": 20,
+      "mojibake": 0,
+      "chineseShown": true,
+      "head": "module_000.c:2:     value_1 = compute_41(input, 747); // 初始化"
+    },
+    {
+      "tree": "gbk",
+      "query": "Han-class regex \\p{Han}+ status, limit 20",
+      "tool": "native",
+      "medianMs": 63.3,
+      "lines": 1,
+      "hits": 0,
+      "mojibake": 0,
+      "chineseShown": false,
+      "head": "No matches found"
+    },
+    {
+      "tree": "gbk",
+      "query": "Han-class regex \\p{Han}+ status, limit 20",
+      "tool": "charset",
+      "medianMs": 186.6,
+      "lines": 1,
+      "hits": 0,
+      "mojibake": 0,
+      "chineseShown": false,
+      "head": "No matches found"
+    },
+    {
+      "tree": "gbk",
+      "query": "Chinese literal with context=1, limit 5",
+      "tool": "native",
+      "medianMs": 59.1,
+      "lines": 1,
+      "hits": 0,
+      "mojibake": 0,
+      "chineseShown": false,
+      "head": "No matches found"
+    },
+    {
+      "tree": "gbk",
+      "query": "Chinese literal with context=1, limit 5",
+      "tool": "charset",
+      "medianMs": 20.7,
+      "lines": 17,
+      "hits": 5,
+      "mojibake": 0,
+      "chineseShown": true,
+      "head": "module_003.c-1-     value_0 = compute_93(input, 482); // 读取编"
+    }
+  ],
+  "pi": "1.8.0"
+}

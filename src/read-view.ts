@@ -3,7 +3,7 @@
 // - Structural outline extraction (`outline: true`) emitting `<line>:<2-hex>| <declaration>` so agents
 //   can navigate large GBK/UTF-8 files in ~1-2% of full-file tokens and jump directly to ranges or Hashline edits.
 import * as path from "node:path";
-import { indexLines, lineHash, type LineSpan } from "./edit/hashline";
+import { SourceLines, lineHash } from "./edit/hashline";
 
 export type LineRange = readonly [number, number];
 
@@ -600,15 +600,15 @@ const MAX_LOOKAHEAD = 8;
  * Returns the trimmed tail after `)` (plus the first non-empty token of the next line for Allman `{`).
  * Returns null if no balanced `)` is reached within MAX_LOOKAHEAD lines.
  */
-function tailAfterBalancedParen(clean: string, spans: readonly LineSpan[], lineIdx: number): string | null {
-  const first = clean.slice(spans[lineIdx].start, spans[lineIdx].bodyEnd);
+function tailAfterBalancedParen(clean: string, spans: SourceLines, lineIdx: number): string | null {
+  const first = spans.body(lineIdx);
   const openPos = first.indexOf("(");
   if (openPos === -1) return null;
 
   let depth = 0;
   const maxLine = Math.min(spans.length - 1, lineIdx + MAX_LOOKAHEAD);
   for (let li = lineIdx; li <= maxLine; li++) {
-    const line = li === lineIdx ? first : clean.slice(spans[li].start, spans[li].bodyEnd);
+    const line = li === lineIdx ? first : spans.body(li);
     const startCol = li === lineIdx ? openPos : 0;
     for (let j = startCol; j < line.length; j++) {
       const c = line.charCodeAt(j);
@@ -631,7 +631,7 @@ function tailAfterBalancedParen(clean: string, spans: readonly LineSpan[], lineI
           let tail = line.slice(j + 1).replace(/\/\/.*$/, "").trim();
           // Support Allman-style opening brace or trailing `=>` / `throws ... {` on the next line.
           if (li + 1 < spans.length && (!tail || /^(?:const|noexcept|override|final|throws\b|where\b|:\s*\S|->\s*\S)/.test(tail)) && !tail.includes("{") && !tail.includes(";") && !tail.includes("=>")) {
-            const next = clean.slice(spans[li + 1].start, spans[li + 1].bodyEnd).replace(/\/\/.*$/, "").trim();
+            const next = spans.body(li + 1).replace(/\/\/.*$/, "").trim();
             if (next) tail = tail ? `${tail} ${next}` : next;
           }
           return tail;
@@ -675,7 +675,7 @@ const CONFIG_DECL_RE = /^(?:\[[^\]\n]{1,120}\]|"[^"\n]{1,100}"\s*:|  "[^"\n]{1,1
 
 function matchCLine(
   clean: string,
-  spans: readonly LineSpan[],
+  spans: SourceLines,
   idx: number,
   body: string,
   trimmed: string,
@@ -695,7 +695,7 @@ function matchCLine(
     }
     // Two-line return type + function name: previous non-empty line is a return type, current starts `name(`.
     if (idx > 0 && C_CTOR_DTOR_START_RE.test(trimmed)) {
-      const prev = clean.slice(spans[idx - 1].start, spans[idx - 1].bodyEnd).replace(/\/\/.*$/, "").trim();
+      const prev = spans.body(idx - 1).replace(/\/\/.*$/, "").trim();
       if (prev && !CONTROL_KW_RE.test(prev) && C_RETURN_TYPE_ONLY_RE.test(prev)) {
         const tail = tailAfterBalancedParen(clean, spans, idx);
         if (tail !== null && (tail.includes("{") || (isHeader && tail.startsWith(";")))) return true;
@@ -737,7 +737,7 @@ function isJsMethodTail(tail: string, isHeader: boolean): boolean {
 
 function matchJsLine(
   clean: string,
-  spans: readonly LineSpan[],
+  spans: SourceLines,
   idx: number,
   body: string,
   trimmed: string,
@@ -763,7 +763,7 @@ function matchJsLine(
 
 function matchJavaLine(
   clean: string,
-  spans: readonly LineSpan[],
+  spans: SourceLines,
   idx: number,
   body: string,
   trimmed: string,
@@ -806,7 +806,7 @@ export function buildFileOutline(
   opts?: OutlineOptions,
 ): { text: string; totalLines: number; symbols: number } {
   const clean = stripLeadingBom(text);
-  const spans = indexLines(clean);
+  const spans = new SourceLines(clean);
   const totalLines = spans.length;
   if (totalLines === 0) {
     return { text: "[outline: 0 lines (empty file)]", totalLines: 0, symbols: 0 };
@@ -839,7 +839,7 @@ export function buildFileOutline(
   let totalVisible = 0;
 
   for (let i = 0; i < totalLines; i++) {
-    const sp = spans[i];
+    const sp = spans.at(i);
     const body = clean.slice(sp.start, sp.bodyEnd);
     const trimmed = body.trimStart();
 
@@ -849,7 +849,7 @@ export function buildFileOutline(
       while (openPyBlocks.length > 0 && indent <= openPyBlocks[openPyBlocks.length - 1].indent) {
         const closed = openPyBlocks.pop()!;
         let endLn = sp.line - 1;
-        while (endLn > closed.hit.line && clean.slice(spans[endLn - 1].start, spans[endLn - 1].bodyEnd).trim() === "") {
+        while (endLn > closed.hit.line && spans.body(endLn - 1).trim() === "") {
           endLn--;
         }
         if (endLn > closed.hit.line) closed.hit.endLine = endLn;
@@ -987,7 +987,7 @@ export function buildFileOutline(
   // Close any Python blocks reaching EOF.
   if (lang === "py" && openPyBlocks.length > 0) {
     let lastNonEmpty = totalLines;
-    while (lastNonEmpty > 1 && clean.slice(spans[lastNonEmpty - 1].start, spans[lastNonEmpty - 1].bodyEnd).trim() === "") {
+    while (lastNonEmpty > 1 && spans.body(lastNonEmpty - 1).trim() === "") {
       lastNonEmpty--;
     }
     for (const ob of openPyBlocks) {
@@ -1008,7 +1008,7 @@ export function buildFileOutline(
     const headCount = Math.min(10, totalLines);
     const sample: string[] = [];
     for (let i = 0; i < headCount; i++) {
-      const sp = spans[i];
+      const sp = spans.at(i);
       const body = clean.slice(sp.start, sp.bodyEnd);
       const display = body.length > MAX_OUTLINE_LINE_LEN ? body.slice(0, MAX_OUTLINE_LINE_LEN - 1) + "…" : body;
       sample.push(`${sp.line}:${lineHash(body)}|${display}`);

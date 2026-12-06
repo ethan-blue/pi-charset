@@ -8,6 +8,24 @@
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-06
+
+### 变更与性能优化
+
+- **重复上下文补丁规划提速 186 倍、稀疏行索引内存降至 1/3,300（`src/edit/patch.ts`、`src/edit/hashline.ts`、`src/edit/plan.ts`、`src/read-view.ts`）**：将重叠上下文的二次重复比对升级为线性行比较计数（24,001 行重复内容 + 1,024 行重复上下文规划耗时 **266.8 ms → 1.42 ms**；普通短补丁 **1.97 ms → 1.44 ms**）；补丁、Hashline 与大纲共用每 256 行一个检查点的稀疏 `SourceLines` 索引（100 万行保留 JS 堆内存 **71 MiB → ~22 KiB**）。新增与原生 `git apply` 逐字节对照测试（`test/git-patch-parity.test.ts`）、规划器穷举属性测试（`test/planner-properties.test.ts`）及可复现工作负载基准（`test/perf/patch-workloads.mjs`）。
+- **统一运行时核心、缩减发布包体与零漏洞开发依赖基线（`tools/runtime.mjs`、`tools/charset-core.mjs`、`tsconfig.build.json`、`package.json`）**：合并 CLI/MCP/扫描器重复的分类器与启动逻辑（`src/` 与 `tools/` 净减 153 行），编译产物 `dist/` 移除注释（npm 压缩包 **581.7 kB → 566.7 kB**），开发基线升级至 Pi `1.8.0`（生产与开发依赖 `npm audit` 均为 **0 告警**，同时在兼容性 CI 保留 Pi `0.84` / `1.4` / `1.7` 覆盖）。
+
+### 修复
+
+- **修复 `restoreLineEndings(..., "LF")` 遇 `\r\r\n` 不幂等缺陷（`src/encoding/line-endings.ts`）**：将 `\r+\n` 一次性归一化为 `\n`，确保多次调用严格幂等且不残留 `\r\n`。
+- **修复混合仓库零配置同级推断被异类 UTF-8 文件反客为主（`src/config.ts`）**：目录内存在同扩展名组兄弟文件（如 GBK `.c`/`.h`）时，仅在同扩展名组内投票，避免 `README.md`/`package.json`/`.ts` 等无关 UTF-8 文件以数量优势覆盖旧编码源码的默认继承。
+- **全文件编码分类一致性与读取缓存条目上限（`src/encoding/classify.ts`、`src/operations.ts`）**：文件分类缓存纳入候选顺序键，样本推测的编码家族若未通过全文件无损往返校验则自动剔除；解码读取缓存补充小文件/空文件条目上限。
+- **分片 MCP Stdio 帧解码加固（`src/mcp/framing.ts`、`src/mcp/server.ts`、`test/mcp-framing.test.ts`）**：独立抽取流式帧解码器，完整支持分片 NDJSON 与 `Content-Length` 消息（32 MiB 消息上限、8 KiB 头部上限，非法长度或截断帧确定性报错并终止输入）。
+
+### 新增
+
+- **确定性历史缺陷与隐式不变量属性测试集（`test/invariants-properties.test.ts`）**：将 8 编码无损往返、行尾检测与幂等性、拒写零变更/零残留空目录、dry-run 与撤销逐字节精确可逆、对抗 Shell Guard 必停机及混合仓库同级隔离固化为可复现属性测试。
+
 ## [0.1.9] - 2026-12-06
 
 ### 新增

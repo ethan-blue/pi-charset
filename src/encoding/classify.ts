@@ -161,7 +161,7 @@ export interface ClassifyConfig {
 export interface ClassifyOptions {
   /** Stop after the first candidate that round-trips. `read`, `write` and `edit` keep the exhaustive
    * candidate list for `/charset-init`; read-only consumers such as `grep` only need the verdict. */
-  exhaustive?: boolean;
+  exhaustive?: boolean | "all"; // "all" also scans large buffers for directory reports.
   /** Try these candidates first, in the given order, before the remaining automatic ones. */
   candidateOrder?: readonly string[];
 }
@@ -231,7 +231,7 @@ function normalizeCandidates(list: string[] | undefined): string[] {
 }
 
 /** Check that a UTF-16 byte body is well-formed: even length and no unpaired surrogate code units. */
-function isValidUtf16Body(body: Buffer, littleEndian: boolean): boolean {
+export function isValidUtf16Body(body: Buffer, littleEndian: boolean): boolean {
   if (body.length % 2 !== 0) return false;
   const unitAt = (i: number) =>
     littleEndian ? body[i]! | (body[i + 1]! << 8) : (body[i]! << 8) | body[i + 1]!;
@@ -263,7 +263,7 @@ function configVerdict(b: Buffer, enc: string, reason: "force" | "undecidable"):
 const verdictMemo = new WeakMap<Buffer, Map<string, Verdict>>();
 
 export function classifyBuffer(B: Buffer, cfg: ClassifyConfig | null = null, opts: ClassifyOptions = {}): Verdict {
-  const memoKey = `${cfgKeyPart(cfg)}\u0000${opts.exhaustive === false ? 0 : 1}\u0000${opts.candidateOrder?.join(",") ?? ""}`;
+  const memoKey = `${cfgKeyPart(cfg)}\u0000${opts.exhaustive ?? true}\u0000${opts.candidateOrder?.join(",") ?? ""}`;
   let perBuffer = verdictMemo.get(B);
   const hit = perBuffer?.get(memoKey);
   if (hit) return hit;
@@ -361,7 +361,7 @@ function classifyUncached(B: Buffer, cfg: ClassifyConfig | null, opts: ClassifyO
       break;
     }
     // Large files and read-only callers stop at the first lossless candidate.
-    if (B.length > FULL_SCAN_LIMIT || !exhaustiveWanted) {
+    if ((B.length > FULL_SCAN_LIMIT && opts.exhaustive !== "all") || !exhaustiveWanted) {
       exhaustive = false;
       break;
     }
@@ -372,6 +372,11 @@ function classifyUncached(B: Buffer, cfg: ClassifyConfig | null, opts: ClassifyO
     return { kind: "unknown", encoding: "UNKNOWN", ambiguous: false, hasFffd: true, candidates: [], exhaustive: true, bom: false };
   }
   let finalPass = pass;
+  if (family && !pass.some(enc => familyOf(enc) === family)) {
+    // A plausible sample cannot identify a family that fails the full-buffer round trip.
+    family = null;
+    crossFamilyAmbiguous = true;
+  }
   if (exhaustive && crossFamilyAmbiguous) {
     const passFamilies = new Set(pass.map(familyOf));
     if (passFamilies.size <= 1) {
@@ -424,7 +429,7 @@ export interface ClassifiedFile {
 }
 
 export function classifyFileWithRaw(absPath: string, cfg: ClassifyConfig | null, opts: ClassifyOptions = {}): ClassifiedFile {
-  const key = cacheKey(absPath, cfg);
+  const key = cacheKey(absPath, cfg) + CFG_SEP + (opts.candidateOrder ?? []).join(",") + CFG_SEP + (opts.exhaustive === "all");
   const exhaustiveWanted = opts.exhaustive !== false;
   let stamp: FileStamp;
   try {

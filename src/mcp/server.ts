@@ -2,6 +2,7 @@
 // Runs directly on pi-charset's Pi-independent core (deterministic classifier, Gate 1/2/3, SHA-1 baselines, request-level
 // expectedVersion concurrency, atomic Windows retries, 4 edit modes, multi-file apply_patch, multi-encoding grep,
 // bounded outline/ranges/window views, controlled repair, and zero-side-effect dry-run undo).
+import { HeaderError, readFrames } from "./framing";
 import { once } from "node:events";
 import * as path from "node:path";
 import { findNearestConfig, getRuntimeDefaults } from "../config";
@@ -43,7 +44,6 @@ const DEFAULT_READ_LIMIT = 2000;
 const MAX_READ_BYTES = 50 * 1024;
 const MAX_PENDING_REQUESTS = 64;
 const MAX_CONCURRENT_READS = 8;
-const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 const READ_ONLY_TOOLS = new Set(["charset_read", "charset_grep", "charset_check"]);
 const MCP_INSTRUCTIONS =
   "pi-charset-mcp works out-of-the-box with zero configuration (no .pi-charset.json needed). " +
@@ -969,17 +969,15 @@ function isConcurrentReadOnlyMessage(parsed: unknown): boolean {
 /** Run the MCP server over stdin/stdout (supports newline-delimited JSON-RPC and Content-Length framing, concurrent read-only dispatch, backpressure drain, cancellation, and error isolation). */
 export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?: string }): void {
   const { handleRequest } = createMcpDispatcher(defaultCwd, createReadScope(), { client: opts?.client });
-  let buf: Buffer = Buffer.alloc(0);
   let useContentLength = false;
   let sendChain = Promise.resolve();
   let mutatingChain = Promise.resolve();
-  let initBarrier = Promise.resolve();
   let pendingCount = 0;
   let activeReads = 0;
   const readWaiters: Array<() => void> = [];
   const activeReadPromises = new Set<Promise<void>>();
   const activeTasks = new Set<Promise<void>>();
-  const inFlight = new Map<string, AbortController>();
+  const inFlight = new Map<string | number, AbortController>();
 
   let stdoutClosed = false;
   process.stdout.on("error", (err: NodeJS.ErrnoException) => {
@@ -1017,13 +1015,12 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
       return;
     }
     await new Promise<void>((resolve) => readWaiters.push(resolve));
-    activeReads++;
   };
 
   const releaseReadSlot = (): void => {
-    activeReads--;
     const next = readWaiters.shift();
     if (next) next();
+    else activeReads--;
   };
 
   const trackTask = (p: Promise<void>): Promise<void> => {
@@ -1038,7 +1035,7 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
     if (obj.method === "notifications/cancelled" && obj.params && typeof obj.params === "object") {
       const rid = (obj.params as Record<string, unknown>).requestId;
       if (typeof rid === "string" || typeof rid === "number") {
-        inFlight.get(String(rid))?.abort();
+        inFlight.get(rid)?.abort();
       }
       return true;
     }
@@ -1046,11 +1043,8 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
   };
 
   const runSingle = async (item: unknown): Promise<JsonRpcResponse | null> => {
-    const idKey =
-      item && typeof item === "object" && !Array.isArray(item) &&
-      (typeof (item as Record<string, unknown>).id === "string" || typeof (item as Record<string, unknown>).id === "number")
-        ? String((item as Record<string, unknown>).id)
-        : null;
+    const id = item && typeof item === "object" ? (item as Record<string, unknown>).id : null;
+    const idKey = typeof id === "string" || typeof id === "number" ? id : null;
     const controller = idKey !== null ? new AbortController() : undefined;
     if (idKey !== null && controller) inFlight.set(idKey, controller);
     try {
@@ -1058,7 +1052,7 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
     } catch (err) {
       return {
         jsonrpc: "2.0",
-        id: idKey !== null ? ((item as Record<string, unknown>).id as string | number) : null,
+        id: idKey,
         error: { code: -32603, message: `Internal error: ${err instanceof Error ? err.message : String(err)}` },
       };
     } finally {
@@ -1093,10 +1087,8 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
     // reads/greps do not head-of-line block each other and can be cancelled out-of-band immediately.
     if (isConcurrentReadOnlyMessage(parsed)) {
       const waitForMutations = mutatingChain;
-      const waitForInit = initBarrier;
       const readPromise = (async () => {
         try {
-          await waitForInit;
           await waitForMutations;
           await acquireReadSlot();
           try {
@@ -1117,12 +1109,9 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
       return;
     }
 
-    const isInit = !Array.isArray(parsed) && parsed !== null && typeof parsed === "object" && (parsed as Record<string, unknown>).method === "initialize";
-    const waitForInit = initBarrier;
     const waitForReads = [...activeReadPromises];
     const task = mutatingChain.then(async () => {
       try {
-        if (!isInit) await waitForInit;
         if (waitForReads.length > 0) await Promise.allSettled(waitForReads);
         if (Array.isArray(parsed)) {
           if (parsed.length === 0) {
@@ -1147,68 +1136,22 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
       }
     });
     mutatingChain = task;
-    if (isInit) initBarrier = task;
     void trackTask(task);
   };
 
-  const drain = () => {
-    while (buf.length > 0) {
-      let trim = 0;
-      while (trim < buf.length && (buf[trim] === 0x0d || buf[trim] === 0x0a)) trim++;
-      if (trim > 0) buf = buf.subarray(trim);
-      if (buf.length === 0) break;
-
-      const head = buf.subarray(0, Math.min(buf.length, 32)).toString("ascii");
-      if (/^(?:content-length|content-type):/i.test(head)) {
-        useContentLength = true;
-        const sep = buf.indexOf("\r\n\r\n");
-        const sepAlt = sep === -1 ? buf.indexOf("\n\n") : -1;
-        const headerEnd = sep !== -1 ? sep : sepAlt;
-        const sepLen = sep !== -1 ? 4 : 2;
-        if (headerEnd === -1) break;
-        const headerText = buf.subarray(0, headerEnd).toString("ascii");
-        const m = /content-length:\s*(\d+)/i.exec(headerText);
-        if (!m) {
-          buf = buf.subarray(headerEnd + sepLen);
-          void trackTask(send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: missing Content-Length header." } }));
-          continue;
-        }
-        const bodyLen = Number(m[1]);
-        if (!Number.isSafeInteger(bodyLen) || bodyLen < 0 || bodyLen > MAX_FRAME_BYTES) {
-          buf = Buffer.alloc(0);
-          void trackTask(send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: `Invalid Request: Content-Length (${m[1]}) out of allowed bounds.` } }));
-          break;
-        }
-        const bodyStart = headerEnd + sepLen;
-        if (buf.length < bodyStart + bodyLen) break;
-        const body = buf.subarray(bodyStart, bodyStart + bodyLen).toString("utf8");
-        buf = buf.subarray(bodyStart + bodyLen);
-        dispatchRaw(body);
-        continue;
+  void (async () => {
+    try {
+      for await (const frame of readFrames(process.stdin)) {
+        if (frame.framed) useContentLength = true;
+        dispatchRaw(frame.raw);
       }
-
-      const nl = buf.indexOf(0x0a);
-      if (nl === -1) break;
-      const line = buf.subarray(0, nl).toString("utf8").trim();
-      buf = buf.subarray(nl + 1);
-      if (line) dispatchRaw(line);
+    } catch (err) {
+      if (err instanceof HeaderError) useContentLength = true;
+      await send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: (err as Error).message } });
     }
-  };
-
-  process.stdin.on("data", (chunk: Buffer) => {
-    buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
-    drain();
-  });
-  process.stdin.on("end", () => {
-    const rest = buf.toString("utf8").trim();
-    if (rest) dispatchRaw(rest);
-    void (async () => {
-      while (activeTasks.size > 0) {
-        await Promise.allSettled([...activeTasks]);
-      }
-      await getIncidentRecorder(mapClientName(opts?.client)).flush(500).catch(() => undefined);
-      await flushStdout();
-      process.exitCode = 0;
-    })();
-  });
+    await Promise.allSettled([...activeTasks]);
+    await getIncidentRecorder(mapClientName(opts?.client)).flush(500).catch(() => undefined);
+    await flushStdout();
+    process.exitCode = 0;
+  })();
 }

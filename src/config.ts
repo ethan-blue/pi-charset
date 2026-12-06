@@ -164,7 +164,7 @@ const DEFAULTS: ConfigDefaults = {
   shellGuard: "block",
 };
 
-const NARROW_CJK_ORDER = ["GBK", "Big5", "Shift_JIS", "EUC-KR", "EUC-JP", "GB18030"] as const;
+export const NARROW_CJK_ORDER = ["GBK", "Big5", "Shift_JIS", "EUC-KR", "EUC-JP", "GB18030"] as const;
 const BINARY_SKIP_EXT = new Set([
   ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".pdf",
   ".zip", ".gz", ".7z", ".rar", ".jar", ".war", ".class", ".exe", ".dll", ".so", ".bin", ".o", ".obj", ".axf", ".elf",
@@ -297,14 +297,20 @@ function selectSiblingEntries(
   targetExt: string,
   excludeBase: string,
 ): import("node:fs").Dirent[] {
-  return entries
-    .filter((e) => e.isFile() && e.name !== excludeBase && !e.name.startsWith(".") && !BINARY_SKIP_EXT.has(path.extname(e.name).toLowerCase()))
-    .sort((a, b) => {
-      const aMatch = sameExtGroup(path.extname(a.name).toLowerCase(), targetExt) ? 0 : 1;
-      const bMatch = sameExtGroup(path.extname(b.name).toLowerCase(), targetExt) ? 0 : 1;
-      return aMatch - bMatch || a.name.localeCompare(b.name);
-    })
-    .slice(0, 16);
+  const eligible = entries.filter(
+    (e) => e.isFile() && e.name !== excludeBase && !e.name.startsWith(".") && !BINARY_SKIP_EXT.has(path.extname(e.name).toLowerCase()),
+  );
+  // Prefer same-extension-group siblings exclusively when present so unrelated UTF-8 docs/configs
+  // (e.g. README.md, package.json) never outvote legacy .c/.h siblings in a mixed repository root.
+  const sameGroup = targetExt
+    ? eligible.filter((e) => sameExtGroup(path.extname(e.name).toLowerCase(), targetExt))
+    : [];
+  const pool =
+    sameGroup.length > 0
+      ? sameGroup
+      : eligible.filter((e) => !UTF8_NATIVE_EXT.has(path.extname(e.name).toLowerCase()));
+  const finalPool = pool.length > 0 ? pool : eligible;
+  return finalPool.sort((a, b) => a.name.localeCompare(b.name)).slice(0, 16);
 }
 
 function scoreSiblingBuffers(buffers: readonly Buffer[]): { encoding: string; eol: NewFileLineEnding | null; hasSignal: boolean } {

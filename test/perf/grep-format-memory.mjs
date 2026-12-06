@@ -22,13 +22,13 @@ if (!variant) {
 } else {
   const { DEFAULT_MAX_BYTES, truncateLine, truncateHead } = await import("@earendil-works/pi-coding-agent");
   const version = JSON.parse(readFileSync("node_modules/@earendil-works/pi-coding-agent/package.json")).version;
-  assert.equal(version,"1.4.0");
-  const source = variant === "original" ? execFileSync("git",["show",baseline+":src/grep.ts"],{encoding:"utf8"}) : readFileSync("src/grep.ts","utf8");
+  const source = variant === "original" ? execFileSync("git",["show",baseline+":src/grep.ts"],{encoding:"utf8"}) : readFileSync("src/grep-core.ts","utf8");
   const start = source.indexOf("  const contextValue =");
   const end = source.indexOf("  let output = truncation.content;",start);
   assert.ok(start >= 0 && end > start);
   const code = stripTypeScriptTypes(source.slice(start,end));
-  const format = new Function("input","matches","formatPath","readLines","truncateLine","truncateHead","DEFAULT_MAX_BYTES",code+"\nreturn {truncation, linesTruncated};");
+  const format = new Function("input","matches","formatPath","readLines","truncateLine","truncateHead",
+    "DEFAULT_MAX_BYTES","DEFAULT_GREP_MAX_BYTES","lines","emitHashlines",code+"\nreturn {truncation, linesTruncated};");
   const names = ["a控制.c","b模块.c","c数据.c"];
   const chars = ["控制","模块","𠀀"];
   const count = size === "heavy" ? 384 : 96;
@@ -54,7 +54,9 @@ if (!variant) {
     return truncateHead(text,options);
   };
   const time = performance.now();
-  const result = format({context:size === "heavy" ? 128 : 64},matches,i=>names[i],i=>rows[i],truncateLine,host,DEFAULT_MAX_BYTES);
+  const lines = { count: i => rows[i].length, text: (i, line) => rows[i][line - 1] };
+  const result = format({context:size === "heavy" ? 128 : 64},matches,i=>names[i],i=>rows[i],truncateLine,host,
+    DEFAULT_MAX_BYTES,DEFAULT_MAX_BYTES,lines,false);
   const ms = performance.now()-time;
   const after = snapshot();
   if (variant === "bounded") assert.ok(joinedBytes <= DEFAULT_MAX_BYTES + 128);

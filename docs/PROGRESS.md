@@ -1,5 +1,32 @@
 # Implementation and benchmark record
 
+## Patch planning and native tool compatibility · 2026-12-06
+
+The comparison uses release commit `73bcc85` and the working tree on Windows with Node 24.18.0. Build both versions and run `node --expose-gc test/perf/patch-workloads.mjs` from the candidate. Set `CHARSET_DIST` to the other build's absolute dist directory for the baseline. Each timing includes planning and output assembly, with the resulting text checked against an independent expectation after the timer stops. Each of four fresh processes takes nine timed samples after warm-up, in baseline/candidate/candidate/baseline order. Raw samples are in `test/perf/results/windows-patch-workloads.json`.
+
+| Workload | Baseline, two medians | Candidate, two medians |
+| --- | ---: | ---: |
+| Ordinary unanchored patch, 24,001 lines | 1.97 / 2.10 ms | 1.44 / 1.49 ms |
+| Repeated prefix, 24,001 lines and 1,024 identical context lines before a unique final line | 266.76 / 261.37 ms | 1.42 / 1.42 ms |
+| One million two-byte lines, retained JS heap per line index after forced GC | 74,433,677 / 74,433,757 B | 22,477 / 22,477 B |
+
+The memory probe retains three indexes on the same source string. The figure excludes the source, transient allocations, file cache and host process. End-to-end writes also pay for file I/O, decoding, byte verification and host output.
+
+**Why these changes work.** After consuming a source line, the KMP state is the length of the longest pattern prefix that is a suffix of the consumed lines. A mismatch follows the prefix table to a shorter valid suffix. A full match resumes at its longest proper suffix, so overlapping positions are counted. Each forward advance funds at most one later fallback, giving linear line comparisons per hunk. String comparisons still depend on line length. A checkpoint stores the start of every 256th line. Moving forward one LF at a time from that offset reconstructs every intermediate start. The last span ends at the source length, including when there is no final LF. `test/planner-properties.test.ts` checks the matcher against enumeration and checks span offsets against an independent tokenizer.
+
+**Integration choice.** Use the existing Pi extension to keep native tool names and output shapes. Other hosts connect to one stdio server with seven tools. Use those tools for mixed-encoding content. Git, builds and filename lookup continue through their native commands. Native host writes made outside the server bypass its encoding checks. Prefer native search for known UTF-8 trees when a latency-sensitive regex needs to scan the entire tree. On a 200-file tree under Pi 1.8.0, a Chinese literal returned 20 UTF-8 hits from both tools. The GBK copy returned 20 correct hits through the extension and zero through native grep. A regex with zero UTF-8 hits took 191 ms through the extension and 57.9 ms natively in this sample.
+
+**Regression evidence.** Each row names the oracle and the extent of verification. The historical acceptance matrix records additional host and release cases. [Acceptance matrix](ACCEPTANCE.md)
+
+| Earlier repairs | Observable contract | Evidence |
+| --- | --- | --- |
+| Encoded writes, permissions, corrupt BOM, hard links (`83c38df`, `48bd4c1`, `439d38b`, `6c6f1a0`) | Rejection preserves the destination, its other link and the directory listing | Cross-product of names, EOLs and rejection states in `regressions.test.ts`, finite codec checks in `invariants.test.ts` |
+| Search and edit acceptance, encoding families, canonical paths (`8f9e98e`, `803d5c5`, `ab27a68`, `57849f8`) | Preserve untouched bytes, count verified matches, resolve aliases to one observed file | `invariants.test.ts`, `classify.test.ts`, `cache-consistency.test.ts`, OS-backed cases in `undo.test.ts` |
+| Stream boundaries, Pi parity, rollback (`c56e5a4`, `a22fedd`, `a9d611f`) | Chunk boundaries preserve decoded text, native schemas remain usable, stale versions fail before writing | Seeded stream and edit properties, `native-parity.test.ts`, `cross-process-and-faults.test.ts` |
+| Standalone package and Codex setup (`4f92d30`, `2880644`, `73bcc85`) | Installed MCP starts without Pi peers, setup preserves user choices, framed messages survive arbitrary fragmentation | Real tarball gate, `setup-adapters.test.ts`, `mcp-framing.test.ts` |
+
+**Counterexamples and limits.** A sample can favor Shift_JIS even when only the GB family round-trips the entire file. Candidate order is an input to cached classification. A byte-only cache budget can retain arbitrarily many empty entries. These cases now have regressions. An eight-bit line tag has only 256 values and cannot identify arbitrary file versions. Use the file version when coordinating writers. Multi-file preflight and per-file replacement do not provide crash-atomic transactions across files. Property tests, OS integration tests and dependency audits cover different failure classes. There is no measured satisfaction score or general proof of the absence of defects.
+
 ## First-principles performance, simplification, and formal invariants · 2026-12-05
 
 Driven by four checks — make hot paths dramatically faster, cut dead/duplicated code, turn every fixed bug into a property test, and prove or refute implicit invariants:

@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import { beforeEach, afterEach, describe, it, expect } from "vitest";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync, unlinkSync, existsSync, chmodSync, statSync, symlinkSync, linkSync, lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import iconv from "iconv-lite";
-import { makeWriteOperations, makeReadOperations, prepareEdit, createReadScope, clearReadBaselines, atomicReplace } from "../src/operations";
+import { makeWriteOperations, makeReadOperations, prepareEdit, createReadScope, clearReadBaselines, writeFileDetailed, atomicReplace } from "../src/operations";
 import { clearConfigCache } from "../src/config";
 import { clearClassifyCache } from "../src/encoding/classify";
 import { canEncodeAll, escapeUnmappable, unmappableChars } from "../src/encoding/converter";
@@ -158,4 +159,33 @@ describe("encoding safety regressions", () => {
       expect(result?.text).not.toContain("�");
     }
   });
+});
+
+it("preserves the preimage on rejection across EOL, literal filenames and filesystem states", async () => {
+  putConfig(root, { sourceEncoding: "GBK", writeEncoding: "GBK" });
+  for (const name of ["motor.c", "电机 [1].c", "..notes.c"]) {
+    const file = join(root, name);
+    for (const eol of ["\n", "\r\n"]) {
+      for (const state of ["stale", "mixed", "unmappable", "read-only", "linked"]) {
+        const raw = iconv.encode("// 中文" + eol + "int value;" +
+          (state === "mixed" ? (eol === "\n" ? "\r\n" : "\n") : eol), "GBK");
+        writeFileSync(file, raw);
+        const alias = join(root, "alias.c");
+        if (state === "linked") linkSync(file, alias);
+        if (state === "read-only") chmodSync(file, 0o444);
+        const version = createHash("sha1").update(state === "stale" ? Buffer.from("earlier") : raw).digest("hex");
+        const names = readdirSync(root).sort();
+        try {
+          const text = state === "unmappable" ? "// 中文🚀" : "// 修改";
+          await expect(writeFileDetailed(file, text, createReadScope(), version)).rejects.toThrow();
+          expect(readFileSync(file)).toEqual(raw);
+          expect(readdirSync(root).sort()).toEqual(names);
+          if (state === "linked") expect(readFileSync(alias)).toEqual(raw);
+        } finally {
+          if (state === "read-only") chmodSync(file, 0o644);
+          if (state === "linked") unlinkSync(alias);
+        }
+      }
+    }
+  }
 });
