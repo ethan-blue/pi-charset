@@ -3,7 +3,7 @@
 // - Write: single pre-write disk read -> write plan & Gate 3 -> Gate 1 (unmappable code points) -> line-ending & BOM restoration
 //          -> pre-write round-trip check -> SHA-1 baseline conflict check -> atomic replace -> Gate 2 (post-write read-back).
 import { readFile, mkdir, access, rename, unlink, open, stat, lstat, realpath } from "node:fs/promises";
-import { constants, type Stats } from "node:fs";
+import { constants, realpathSync, type Stats } from "node:fs";
 import * as path from "node:path";
 import { randomBytes, createHash } from "node:crypto";
 import type {
@@ -133,11 +133,16 @@ export function decodedReadCacheStats(): { entries: number; bytes: number } {
 }
 
 function invalidateDecodedReadCache(absPath: string): void {
-  const k = normalizePathKey(path.resolve(absPath));
-  const prev = decodedReadCache.get(k);
-  if (prev) {
-    decodedReadCacheBytes -= prev.memBytes;
-    decodedReadCache.delete(k);
+  const keys = new Set<string>([normalizePathKey(path.resolve(absPath))]);
+  try {
+    const dirReal = realpathSync.native(path.dirname(absPath));
+    keys.add(normalizePathKey(path.join(dirReal, path.basename(absPath))));
+  } catch { /* parent may not exist */ }
+  for (const [k, entry] of decodedReadCache) {
+    if (keys.has(k) || keys.has(entry.key)) {
+      decodedReadCacheBytes -= entry.memBytes;
+      decodedReadCache.delete(k);
+    }
   }
 }
 
@@ -815,9 +820,20 @@ export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<F
   if (observed !== undefined && observed !== version) {
     throw new EditError("STALE_READ", `File changed after the last read: ${absPath}. Re-read it before editing.`);
   }
-  const plan = cachedHit
-    ? { encoding: cachedHit.meta.encoding, verdict: cachedHit.verdict, rule: cachedHit.rule, note: cachedHit.note }
-    : await resolveReadPlan(resolved, raw, true);
+  let plan: { encoding: string; verdict: Verdict; rule: ResolvedConfig; note: string | null };
+  if (cachedHit) {
+    // Re-resolve rule against canonical `resolved` (in-memory cache hit) so Windows 8.3 short names
+    // never cause configDir mismatches during commitPlanLocked's sameResolvedRule check.
+    const canonicalRule = await effectiveRuleFor(resolved, raw, false);
+    if (canonicalRule.force === cachedHit.rule.force && canonicalRule.sourceEncoding === cachedHit.rule.sourceEncoding) {
+      plan = { encoding: cachedHit.meta.encoding, verdict: cachedHit.verdict, rule: canonicalRule, note: cachedHit.note };
+    } else {
+      cachedHit = undefined;
+      plan = await resolveReadPlan(resolved, raw, true);
+    }
+  } else {
+    plan = await resolveReadPlan(resolved, raw, true);
+  }
   // Capture the config generation corresponding to the resolved plan so commitPlanLocked
   // detects any subsequent config reload or external .pi-charset.json change.
   const generation = configGeneration();
