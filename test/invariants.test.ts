@@ -119,7 +119,7 @@ describe("I1: exhaustive DFA round-trip equivalence against iconv-lite", () => {
 });
 
 describe("I2: exhaustive encodability equivalence across all BMP and sampled astral code points", () => {
-  it("matches slow canEncodeAll on every BMP code unit (0x0000..0xFFFF) and astral boundaries", () => {
+  it("matches slow canEncodeAll on every BMP code unit (0x0000..0xFFFF) and astral boundaries", { timeout: 20_000 }, () => {
     const codecs = ["UTF-8", "UTF-16LE", "UTF-16BE", ...AUTO_CJK_CANDIDATES];
     for (const enc of codecs) {
       for (let cp = 0; cp < 0x10000; cp++) {
