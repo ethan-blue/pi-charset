@@ -51,6 +51,7 @@ jobs:
       - name: Install alternate Pi host for compatibility tests
         if: matrix.piHost != ''
         run: npm install --no-save --package-lock=false @earendil-works/pi-coding-agent@${{ matrix.piHost }} @earendil-works/pi-ai@${{ matrix.piHost }} @earendil-works/pi-tui@${{ matrix.piHost }}
+      - run: npm run build
       - run: npm run check:release
       - run: npm run typecheck
       - run: npm test

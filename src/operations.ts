@@ -6,6 +6,7 @@ import { readFile, mkdir, access, rename, unlink, open, stat, lstat, realpath } 
 import { constants, realpathSync, type Stats } from "node:fs";
 import * as path from "node:path";
 import { randomBytes, createHash } from "node:crypto";
+import { isUtf8 } from "node:buffer";
 import type {
   ReadOperations,
   WriteOperations,
@@ -26,7 +27,7 @@ import {
   unmappableChars,
   unmappableDetails,
 } from "./encoding/converter";
-import { classifyBuffer, containsNul, describeVerdict, invalidateClassifyCache, type Kind, type Verdict } from "./encoding/classify";
+import { containsNul, invalidateClassifyCache, type Kind, type Verdict } from "./encoding/classify";
 import { sameFileStamp, stampFromStat, type FileStamp } from "./encoding/file-stamp";
 import { fastCanEncodeAll, fastDecodeDbcs, hasCombiningSequences, spliceEditedBytes } from "./encoding/fast-codec";
 import {
@@ -110,6 +111,7 @@ export interface ReadFileMeta {
   readonly bom: boolean;
   readonly lineEnding: LineEndingKind;
   readonly transcoded: boolean;
+  readonly bytesOnDisk: number;
 }
 
 interface DecodedReadEntry {
@@ -250,6 +252,7 @@ async function readAsUtf8Buffer(
     bom: plan.verdict.bom,
     lineEnding: detectLineEndingKind(raw, plan.verdict.encoding),
     transcoded: plan.transcoded,
+    bytesOnDisk: raw.length,
   };
   opts?.onMeta?.(meta);
   if (curStamp && curStamp.size === raw.length && (!plan.rule.adaptive || plan.verdict.kind !== "ascii")) {
@@ -421,13 +424,28 @@ function encodeForWrite(
   if (upper === "UTF-8") {
     const bom = plan.addBom === "utf8" ? BOM_BYTES.utf8 : Buffer.alloc(0);
     const bodyBytes = Buffer.from(restored, "utf-8");
-    return { bytes: bom.length ? Buffer.concat([bom, bodyBytes]) : bodyBytes, text: restored, bomLen: bom.length, provenLossless: true };
+    const out = bom.length ? Buffer.concat([bom, bodyBytes]) : bodyBytes;
+    if (bom.length === 0 && containsNul(out)) {
+      throw new Error(
+        resolveLocale(plan.rule?.locale) === "en"
+          ? `[UNENCODABLE; not_applied] Refused to write ${absPath}: content contains NUL bytes and would classify as binary.`
+          : `[UNENCODABLE; not_applied] 拒写 ${absPath}：内容包含 NUL 字节，落盘后将被判为二进制文件，已拒绝写入。`,
+      );
+    }
+    return { bytes: out, text: restored, bomLen: bom.length, provenLossless: true };
   }
 
   const bytes = encodeFromUtf8(restored, encoding);
   const bom =
     plan.addBom === "utf16le" ? BOM_BYTES.utf16le : plan.addBom === "utf16be" ? BOM_BYTES.utf16be : Buffer.alloc(0);
   const out = bom.length ? Buffer.concat([bom, bytes]) : bytes;
+  if ((bom.length === 0 && containsNul(out)) || (upper === "UTF-16LE" && bom.length > 0 && restored.startsWith("\u0000"))) {
+    throw new Error(
+      resolveLocale(plan.rule?.locale) === "en"
+        ? `[UNENCODABLE; not_applied] Refused to write ${absPath}: encoded output contains NUL bytes that would classify as binary.`
+        : `[UNENCODABLE; not_applied] 拒写 ${absPath}：编码输出包含 NUL 字节，落盘后将被判为二进制文件，已拒绝写入。`,
+    );
+  }
   // When fastCanEncodeAll already proved every scalar value round-trips cleanly without combining sequences,
   // decoding the full output buffer again is redundant.
   const fastOk = fastCanEncodeAll(restored, encoding) === true;
@@ -439,13 +457,17 @@ function encodeForWrite(
   return { bytes: out, text: restored, bomLen: bom.length, provenLossless: true };
 }
 
-/** Verify written bytes, encoding classification, and decoded text on disk; keep on-disk state if verification fails. */
+/**
+ * Verify written bytes, BOM integrity, and explicit target-encoding decoding on disk.
+ * Never re-guesses against UTF-8 when the target encoding is already known (avoids false positives on
+ * valid GBK byte sequences like `c2 a9` ("漏") that also satisfy UTF-8 grammar).
+ */
 export async function verifyWritten(
   absPath: string,
   expectedBytes: Buffer,
   expectedText: string,
   encoding: string,
-  rule: ResolvedConfig,
+  _rule: ResolvedConfig,
   bomLen = 0,
   provenLossless = false,
 ): Promise<string | null> {
@@ -458,33 +480,25 @@ export async function verifyWritten(
   if (Buffer.compare(written, expectedBytes) !== 0) {
     return `写后回读的字节与预期不一致（${written.length}B vs ${expectedBytes.length}B，可能被其它进程改写）`;
   }
-  const v = classifyBuffer(written, {
-    sourceEncoding: encoding,
-    autoCandidates: rule.autoCandidates,
-    force: false,
-    preferSourceOverUtf8: rule.preferSourceOverUtf8,
-  });
-  const encU = encoding.toUpperCase();
-  const okKind =
-    v.kind === "ascii" ||
-    (encU === "UTF-8" && (v.kind === "utf8" || v.kind === "utf8-bom")) ||
-    (encU !== "UTF-8" && (v.kind === "cjk" || v.kind === "config")) ||
-    (encU === "UTF-16LE" && v.kind === "utf16le") ||
-    (encU === "UTF-16BE" && v.kind === "utf16be");
-  if (!okKind) return `写后判定为 ${describeVerdict(v)}，与期望 ${encoding} 不符`;
-  if (encU !== "UTF-8" && v.kind === "cjk" && normalizeEncoding(v.encoding) !== normalizeEncoding(encoding)) {
-    return `写后判定为 ${v.encoding}，与期望 ${encoding} 不符`;
+  const encU = normalizeEncoding(encoding).toUpperCase();
+  if (bomLen > 0) {
+    const expectedBom = bomBytesFor(encU);
+    if (!expectedBom || written.length < expectedBom.length || !written.subarray(0, expectedBom.length).equals(expectedBom)) {
+      return `写后 BOM 与期望 ${encU} 不符`;
+    }
+  } else if (encU !== "UTF-16LE" && encU !== "UTF-16BE" && containsNul(written)) {
+    return `写后字节包含 NUL（将被判定为 BINARY），与期望文本编码 ${encU} 不符`;
   }
-  // written is already byte-identical to expectedBytes, which was proven lossless before writing.
-  // Only re-decode if the caller did not already prove lossless round-trip on expectedText.
-  if (!provenLossless && fastCanEncodeAll(expectedText, encoding) !== true) {
-    const text =
-      encU === "UTF-8"
-        ? written.subarray(bomLen).toString("utf-8")
-        : decodeToUtf8(written.subarray(bomLen), encoding);
+  const body = bomLen > 0 ? written.subarray(bomLen) : written;
+  if (encU === "UTF-8" && !isUtf8(body)) {
+    return `写后字节未通过严格 UTF-8 校验`;
+  }
+  // written is already byte-identical to expectedBytes; only re-decode if caller did not prove lossless round-trip.
+  if (!provenLossless && fastCanEncodeAll(expectedText, encU) !== true) {
+    const text = encU === "UTF-8" ? body.toString("utf-8") : decodeToUtf8(body, encU);
     if (text !== expectedText) {
       const i = firstDiffIndex(text, expectedText);
-      return `写后按 ${encoding} 解码与期望文本不一致（首个差异偏移 ${i}）`;
+      return `写后按 ${encU} 解码与期望文本不一致（首个差异偏移 ${i}）`;
     }
   }
   return null;
@@ -502,6 +516,32 @@ export interface WriteSeam {
 
 export const defaultWriteSeam: WriteSeam = { writeBytes: atomicReplace };
 
+export interface WriteOutcome {
+  readonly applied: boolean;
+  readonly changed?: boolean;
+  readonly verified: boolean;
+  readonly committed: boolean;
+  readonly commitSkippedReason?: string;
+  readonly commitError?: string;
+  readonly undoId?: number;
+  readonly version: string;
+  readonly encoding: string;
+  readonly bom: boolean;
+  readonly eol: LineEndingKind;
+  readonly bytesOnDisk: number;
+}
+
+export async function writeFileDetailed(
+  absPath: string,
+  utf8content: string,
+  scope = defaultReadScope,
+  expectedVersion?: string,
+  seam: WriteSeam = defaultWriteSeam,
+): Promise<WriteOutcome> {
+  const epoch = scope.epoch;
+  return withPathLock(absPath, () => writeEncodedLocked(absPath, utf8content, seam, scope, epoch, expectedVersion));
+}
+
 async function writeEncoded(absPath: string, utf8content: string, seam: WriteSeam = defaultWriteSeam, scope = defaultReadScope): Promise<void> {
   const epoch = scope.epoch;
   await withPathLock(absPath, () => writeEncodedLocked(absPath, utf8content, seam, scope, epoch));
@@ -513,9 +553,23 @@ async function writeEncodedLocked(
   seam: WriteSeam,
   scope: ReadScope,
   epoch: number,
-): Promise<void> {
+  expectedVersion?: string,
+): Promise<WriteOutcome> {
   // Single pre-write disk read shared across plan resolution, line-ending detection, and SHA-1 baseline check.
   const prevRaw = await readExistingOrNull(absPath);
+  const key = await baselineKey(absPath);
+  // Check explicit request-level expectedVersion BEFORE plan/Gate checks so stale multi-agent writers
+  // always receive a deterministic STALE_VERSION rejection.
+  if (expectedVersion !== undefined) {
+    const actualVersion = prevRaw === null ? "absent" : sha1(prevRaw);
+    if (actualVersion !== expectedVersion) {
+      throw new Error(
+        resolveLocale() === "en"
+          ? `[STALE_VERSION; not_applied] Refused to write ${absPath}: expectedVersion=${expectedVersion} does not match on-disk version (${actualVersion}). Re-read before writing.`
+          : `[STALE_VERSION; not_applied] 拒写 ${absPath}：请求版本 ${expectedVersion} 与磁盘当前版本（${actualVersion}）不一致。请重新读取后再写入。`,
+      );
+    }
+  }
   const plan = await resolveWritePlan(absPath, utf8content, prevRaw);
   const locale = plan.rule?.locale;
   if (plan.reject) throw new Error(`[GATE3_REJECTED; not_applied] ${plan.reject}`);
@@ -525,22 +579,23 @@ async function writeEncodedLocked(
   if (g1.note) pushEncodingNote(absPath, g1.note);
   const { bytes, text, bomLen, provenLossless } = encodeForWrite(plan, g1.encoding, g1.text, absPath, prevRaw);
 
-  const key = await baselineKey(absPath);
-  const remembered = scope.baselines.get(key);
-  if (remembered !== undefined) {
-    if (prevRaw === null) {
-      throw new Error(
-        resolveLocale(locale) === "en"
-          ? `[STALE_READ; not_applied] Refused to write ${absPath}: file was deleted externally after the last read.`
-          : `[STALE_READ; not_applied] 拒写 ${absPath}：文件自上次读取后已被外部删除。请重新确认后再操作。`,
-      );
-    }
-    if (sha1(prevRaw) !== remembered) {
-      throw new Error(
-        resolveLocale(locale) === "en"
-          ? `[STALE_READ; not_applied] Refused to write ${absPath}: file was modified externally since the last read. Re-read before writing.`
-          : `[STALE_READ; not_applied] 拒写 ${absPath}：文件自上次读取后已被外部修改（磁盘内容与读取基线不一致）。请重新读取该文件后再修改。`,
-      );
+  if (expectedVersion === undefined) {
+    const remembered = scope.baselines.get(key);
+    if (remembered !== undefined) {
+      if (prevRaw === null) {
+        throw new Error(
+          resolveLocale(locale) === "en"
+            ? `[STALE_READ; not_applied] Refused to write ${absPath}: file was deleted externally after the last read.`
+            : `[STALE_READ; not_applied] 拒写 ${absPath}：文件自上次读取后已被外部删除。请重新确认后再操作。`,
+        );
+      }
+      if (sha1(prevRaw) !== remembered) {
+        throw new Error(
+          resolveLocale(locale) === "en"
+            ? `[STALE_READ; not_applied] Refused to write ${absPath}: file was modified externally since the last read. Re-read before writing.`
+            : `[STALE_READ; not_applied] 拒写 ${absPath}：文件自上次读取后已被外部修改（磁盘内容与读取基线不一致）。请重新读取该文件后再修改。`,
+        );
+      }
     }
   }
 
@@ -556,23 +611,39 @@ async function writeEncodedLocked(
           `${g1.note ? `（${g1.note}）` : ""}`,
     );
   }
-  await recordWrite(absPath, prevRaw, bytes, "write");
-  await autoCommit(absPath, plan.rule, "write", (note) => pushEncodingNote(absPath, note));
+  const entry = await recordWrite(absPath, prevRaw, bytes, "write");
+  // Gate 2 MUST pass before autoCommit is allowed to touch Git history.
   if (verify && plan.rule) {
     const problem = await verifyWritten(absPath, bytes, text, g1.encoding, plan.rule, bomLen, provenLossless);
     if (problem) {
+      invalidatePathCaches(absPath);
       throw new Error(
         resolveLocale(locale) === "en"
-          ? `[GATE2_VERIFY_FAILED; unknown] Post-write verification failed for ${absPath}: ${problem}. On-disk state was preserved without rollback; re-read before retrying.`
+          ? `[GATE2_VERIFY_FAILED; unknown] Post-write verification failed for ${absPath}: ${problem}. On-disk state was preserved without rollback and nothing was auto-committed; re-read before retrying.`
           : `[GATE2_VERIFY_FAILED; unknown] 闸门 2（写后自校验）失败：${problem}。` +
             (existed
-              ? `磁盘内容与本次写入不一致（可能被其它进程改写，外部修改冲突），已保留磁盘现状（未回滚）；请重新读取后决定。`
-              : `文件写前不存在，已保留写出的内容供检查（未删除）；请读取核对后决定。`) +
+              ? `磁盘内容与本次写入不一致（可能被其它进程改写，外部修改冲突），已保留磁盘现状（未回滚、未自动提交）；请重新读取后决定。`
+              : `文件写前不存在，已保留写出的内容供检查（未删除、未自动提交）；请读取核对后决定。`) +
             `${g1.note ? `（${g1.note}）` : ""}`,
       );
     }
   }
+  const commitRes = await autoCommit(absPath, plan.rule, "write", (note) => pushEncodingNote(absPath, note));
   afterWrite(absPath, bytes, scope, key, epoch);
+  return {
+    applied: true,
+    changed: prevRaw === null || !prevRaw.equals(bytes),
+    verified: verify && !!plan.rule,
+    committed: commitRes.committed,
+    ...(commitRes.skippedReason ? { commitSkippedReason: commitRes.skippedReason } : {}),
+    ...(commitRes.error ? { commitError: commitRes.error } : {}),
+    undoId: entry.id,
+    version: sha1(bytes),
+    encoding: g1.encoding,
+    bom: bomLen > 0,
+    eol: detectLineEndingKind(bytes, g1.encoding),
+    bytesOnDisk: bytes.length,
+  };
 }
 
 export async function prepareNewFileWrite(absPath: string, utf8content: string) {
@@ -627,6 +698,7 @@ async function warmCacheAfterWrite(
         bom: bomLen > 0,
         lineEnding: detectLineEndingKind(raw, encoding),
         transcoded: encoding.toUpperCase() !== "UTF-8",
+        bytesOnDisk: raw.length,
       },
       verdict,
       rule,
@@ -797,6 +869,7 @@ export interface FileSnapshot {
   readonly rule: ResolvedConfig;
   readonly identity: FileIdentity;
   readonly verdict: Verdict;
+  readonly explicitVersion?: boolean;
 }
 
 function assertEditableFile(st: Stats, absPath: string): void {
@@ -816,7 +889,7 @@ function decodeExact(bytes: Buffer, encoding: string): string {
   return iconv.decode(bytes, encoding, { stripBOM: false });
 }
 
-export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<FileSnapshot> {
+export async function loadSnapshot(absPath: string, scope: ReadScope, expectedVersion?: string): Promise<FileSnapshot> {
   const resolved = await canonicalTarget(absPath);
   const key = normalizePathKey(resolved);
   let raw: Buffer;
@@ -871,9 +944,18 @@ export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<F
     throw new EditError(isNotFound(error) ? "NOT_FOUND" : "UNSUPPORTED_FILE", `Cannot open ${absPath}: ${String(error)}`);
   }
   const version = cachedHit ? cachedHit.rawSha1 : sha1(raw);
-  const observed = scope.baselines.get(key);
-  if (observed !== undefined && observed !== version) {
-    throw new EditError("STALE_READ", `File changed after the last read: ${absPath}. Re-read it before editing.`);
+  if (expectedVersion !== undefined) {
+    if (version !== expectedVersion) {
+      throw new EditError(
+        "STALE_READ",
+        `Expected version ${expectedVersion} does not match on-disk version ${version} for ${absPath}. Re-read before editing.`,
+      );
+    }
+  } else {
+    const observed = scope.baselines.get(key);
+    if (observed !== undefined && observed !== version) {
+      throw new EditError("STALE_READ", `File changed after the last read: ${absPath}. Re-read it before editing.`);
+    }
   }
   let plan: { encoding: string; verdict: Verdict; rule: ResolvedConfig; note: string | null };
   if (cachedHit) {
@@ -919,7 +1001,20 @@ export async function loadSnapshot(absPath: string, scope: ReadScope): Promise<F
   if (plan.encoding !== encoding && !(plan.verdict.kind === "ascii" && text === raw.toString("utf8"))) {
     throw new EditError("UNSUPPORTED_FILE", `Read encoding ${plan.encoding} conflicts with source encoding ${encoding}: ${absPath}`);
   }
-  return { absPath: resolved, key, raw, text, encoding, bomLength, version, generation, rule: plan.rule, verdict: plan.verdict, identity };
+  return {
+    absPath: resolved,
+    key,
+    raw,
+    text,
+    encoding,
+    bomLength,
+    version,
+    generation,
+    rule: plan.rule,
+    verdict: plan.verdict,
+    identity,
+    ...(expectedVersion !== undefined ? { explicitVersion: true } : {}),
+  };
 }
 
 /** Acquire path locks in deterministic lexicographical canonical-key order to prevent deadlocks. */
@@ -935,8 +1030,9 @@ export async function prepareEditWithPlan(
   absPath: string,
   planner: (before: string) => PlannedText,
   scope: ReadScope,
+  expectedVersion?: string,
 ) {
-  const snapshot = await loadSnapshot(absPath, scope);
+  const snapshot = await loadSnapshot(absPath, scope, expectedVersion);
   return prepareEditOutput(snapshot, planner(snapshot.text));
 }
 
@@ -1058,7 +1154,7 @@ export function checkEditAbort(signal?: AbortSignal): void {
 export async function commitPlanLocked(
   prepared: PreparedEdit, scope: ReadScope, epoch: number, signal?: AbortSignal,
   replace = atomicReplace, skipAutoCommit = false, batchId?: number,
-): Promise<void> {
+): Promise<WriteOutcome> {
   checkEditAbort(signal);
   if (scope.epoch !== epoch) throw new EditError("STALE_PLAN", "Session changed during edit.");
   const { snapshot: s, plan, bytes } = prepared;
@@ -1078,8 +1174,10 @@ export async function commitPlanLocked(
       throw new EditError("STALE_PLAN", "Encoding configuration changed during edit.");
     }
     checkEpochAndConfig();
-    const observed = scope.baselines.get(s.key);
-    if (observed !== undefined && observed !== s.version) throw new EditError("STALE_READ", "Observed source version changed.");
+    if (!s.explicitVersion) {
+      const observed = scope.baselines.get(s.key);
+      if (observed !== undefined && observed !== s.version) throw new EditError("STALE_READ", "Observed source version changed.");
+    }
     checkEditAbort(signal);
   };
   if (!plan.changed) {
@@ -1087,7 +1185,17 @@ export async function commitPlanLocked(
     const current = await readFile(abs).catch(() => null);
     if (!current?.equals(s.raw)) throw new EditError("STALE_PLAN", "File changed while checking the no-op.");
     checkEditAbort(signal);
-    return;
+    return {
+      applied: false,
+      changed: false,
+      verified: true,
+      committed: false,
+      version: s.version,
+      encoding: s.encoding,
+      bom: s.bomLength > 0,
+      eol: detectLineEndingKind(s.raw, s.encoding),
+      bytesOnDisk: s.raw.length,
+    };
   }
   try {
     await replace(abs, bytes, s.raw, guard, signal);
@@ -1097,14 +1205,29 @@ export async function commitPlanLocked(
   }
   const written = await readFile(abs).catch(() => null);
   if (!written?.equals(bytes)) {
+    invalidatePathCaches(abs);
     throw new EditError("VERIFY_FAILED", "Replacement already ran, but read-back differs or failed. Disk was not rolled back; re-read.", "unknown");
   }
-  await recordWrite(abs, s.raw, bytes, "edit", batchId);
-  if (!skipAutoCommit) {
-    await autoCommit(abs, s.rule, "edit", (note) => pushEncodingNote(abs, note));
-  }
+  const entry = await recordWrite(abs, s.raw, bytes, "edit", batchId);
+  const commitRes = skipAutoCommit
+    ? { committed: false }
+    : await autoCommit(abs, s.rule, "edit", (note) => pushEncodingNote(abs, note));
   afterWrite(abs, bytes, scope, s.key, epoch);
   if (bytes.length >= 64 * 1024 && s.verdict.kind !== "ascii") {
     await warmCacheAfterWrite(abs, s.key, bytes, plan.after, s.encoding, s.bomLength, s.rule, s.verdict);
   }
+  return {
+    applied: true,
+    changed: true,
+    verified: true,
+    committed: commitRes.committed,
+    ...(commitRes.skippedReason ? { commitSkippedReason: commitRes.skippedReason } : {}),
+    ...(commitRes.error ? { commitError: commitRes.error } : {}),
+    undoId: entry.id,
+    version: sha1(bytes),
+    encoding: s.encoding,
+    bom: s.bomLength > 0,
+    eol: detectLineEndingKind(bytes, s.encoding),
+    bytesOnDisk: bytes.length,
+  };
 }

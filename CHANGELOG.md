@@ -9,6 +9,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-06
+
+### Fixed
+
+- **P0 — Compiled ESM delivery (`dist/`) for installed `node_modules/` packages**: Compile all Pi-independent core + MCP + CLI modules into standard Node ESM under `dist/` (`tsconfig.build.json`, `tools/build.mjs`) and mark Pi peer dependencies as optional in `peerDependenciesMeta`, eliminating `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` after `npm install pi-charset` / `npx -p pi-charset pi-charset-mcp` and cutting standalone install footprint from ~131 packages to direct runtime dependencies only. Added an automated isolated `node_modules/pi-charset/` tarball install + stdio MCP handshake + GBK read/edit/write smoke gate to `tools/check-release.mjs`.
+- **P1 — Zero-side-effect `dryRun: true` undo & strict boolean validation**: `undoWrite(..., { dryRun: true })` and `charset_fix(action="undo", dryRun=true)` now perform read-only verification without modifying disk, consuming journal entries, or mutating baselines; non-boolean safety flags (e.g. `dryRun: "true"`) are rejected with `[INVALID_INPUT; not_applied]`.
+- **P1 — Pre-write NUL guard & Gate 2 before `autoCommit`**: `encodeForWrite` now rejects NUL-bearing content before touching disk (shared across `write` and `apply_patch add`), and `writeEncodedLocked` / `apply_patch add` now verify Gate 2 BEFORE calling `autoCommit` so unverified or tampered writes never enter Git history.
+- **P1 — Safe Git `autoCommit` pathspecs & index preservation**: All Git mutations in `src/journal.ts` now pass `--literal-pathspecs` (preventing bracket filenames like `motor[1].c` from glob-matching `motor1.c`), skip `autoCommit` safely when a target file already has user-staged changes (preserving partial staging), and snapshot/restore exact index stage entries on commit/hook failure without affecting other staged work.
+- **P1 — True Git staged-blob checking, Chinese/special paths & `core.hooksPath`**: Rebuilt `tools/pi-charset-cli.mjs` directly on the compiled shared core (`dist/`, eliminating CLI/core classifier drift). `pi-charset check --staged` now reads actual index stage-0 blobs via `git diff --cached --raw -z` + `git cat-file blob` (honoring `.gitattributes` `text`/`eol`/`working-tree-encoding` and non-ASCII/Chinese filenames without quoting or trimming bugs), and `pi-charset install-hook` now resolves active `core.hooksPath` before falling back to `--git-common-dir`.
+- **P1 — Shell guard infinite-loop fix**: Handled single `<` input redirections, here-strings (`<<<`), fd redirections (`0<`), and process substitutions (`<(...)` / `>(...)`, inspecting nested commands) with an unbreakable loop-progress invariant in `src/shell-guard.ts`, and short-circuited `shellGuard: "off"` before parsing.
+- **P1 — `apply_patch` Move source re-verification before unlink**: Re-checks source file `lstat` identity and exact bytes immediately prior to unlinking so external modifications landing during the move window are preserved rather than deleted.
+- **P2 — Gate 2 known-encoding verification, strict output budgets, Pi `read` `outputSchema`, `grep` error propagation & EUC-KR coverage, MCP JSON-RPC hardening**: Stopped `verifyWritten` from re-guessing UTF-8 against known GBK targets (eliminating false failures on GBK `"漏"` `c2 a9`); enforced strict byte budgets even on 1 MiB single-line files across MCP `charset_read` and Pi/MCP `ranges`; aligned Pi `read` `structuredContent` with Pi 1.4.0's `readOutputSchema`; propagated ripgrep syntax/execution failures explicitly (`status: "failed"` / `isError: true` / thrown error) and fixed zero-config ASCII/regex search across `EUC-KR`/`Big5`/`Shift_JIS`/`EUC-JP`; added JSON-RPC 2.0 envelope validation, per-request error isolation, `notifications/cancelled` aborts, bounded request queue, and clean stdout backpressure drain on EOF.
+
+### Added
+
+- Add request-level `expectedVersion` optimistic concurrency on `charset_write` / `charset_edit` (safe across multiple logical agents sharing one MCP instance) and machine-readable `structuredContent` (`applied`, `verified`, `committed`, `undoId`, `version`, `encoding`, `bom`, `eol`, `bytesOnDisk`) across MCP tools.
+- Add `pi-charset --version`, `pi-charset doctor`, `pi-charset explain <file>`, `mcp-config --help` / `--client cursor|windsurf` / `--local`, and strict CLI option validation.
+
 ## [0.1.6] - 2026-12-06
 
 ### Added

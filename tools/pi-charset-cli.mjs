@@ -1,92 +1,80 @@
 #!/usr/bin/env node
-// pi-charset team CI, pre-commit hook & MCP setup CLI:
-// - `pi-charset check [--staged | --diff <ref> | <paths...>] [--strict-eol] [--json]`
-// - `pi-charset install-hook [--strict-eol] [--force]`
-// - `pi-charset mcp-config [--client codex|antigravity|claude|generic]`
-// - `pi-charset scan [scan-encoding.mjs args...]`
-// - `pi-charset hints [dir]`
+// pi-charset team CI, pre-commit hook, doctor & MCP setup CLI — powered by the exact same compiled core (`dist/`)
+// as the Pi extension and `pi-charset-mcp` (zero classifier drift across Pi, MCP, and CLI).
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import micromatch from "micromatch";
-import {
-  CANDIDATES,
-  classifyBufferCore,
-  detectEolCore,
-  detectProjectHintsCore,
-  normEnc,
-  stripJsonComments,
-} from "./charset-core.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, "..");
+const DIST_ROOT = path.join(ROOT, "dist");
+const SRC_ROOT = path.join(ROOT, "src");
 const SCANNER = path.join(HERE, "scan-encoding.mjs");
 const CONFIG_NAME = ".pi-charset.json";
 const SKIP_DIRS = new Set([".git", ".svn", ".hg", "node_modules", "dist", "build", "target", ".next", "out"]);
 
-const configCache = new Map();
-function findConfig(startDir) {
-  let cur = path.resolve(startDir);
-  const visited = [];
-  while (true) {
-    if (configCache.has(cur)) {
-      const hit = configCache.get(cur);
-      for (const d of visited) configCache.set(d, hit);
-      return hit;
-    }
-    visited.push(cur);
-    const p = path.join(cur, CONFIG_NAME);
-    if (fs.existsSync(p)) {
-      let entry;
-      try {
-        entry = { configDir: cur, configPath: p, config: JSON.parse(stripJsonComments(fs.readFileSync(p, "utf8"))) };
-      } catch (e) {
-        entry = { configDir: cur, configPath: p, config: null, parseError: e.message };
-      }
-      for (const d of visited) configCache.set(d, entry);
-      return entry;
-    }
-    const parent = path.dirname(cur);
-    if (parent === cur) {
-      for (const d of visited) configCache.set(d, null);
-      return null;
-    }
-    cur = parent;
+function failArg(msg) {
+  console.error(`[pi-charset] ${msg}`);
+  process.exit(2);
+}
+
+function readPackageVersion() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version;
+  } catch {
+    return "0.0.0";
   }
 }
 
-function scoreSpecificity(pattern) {
-  return pattern.split("/").reduce((s, seg) => s + (seg === "**" ? 1 : seg === "*" ? 2 : /[*?]/.test(seg) ? 5 : 10), 0);
-}
-
-function ruleForFile(absPath, found) {
-  if (!found?.config) return { sourceEncoding: "UTF-8", writeEncoding: "UTF-8", protectUtf8: true, force: false, newFileLineEnding: null, autoCandidates: CANDIDATES };
-  const cfg = found.config;
-  const rel = path.relative(found.configDir, absPath).replace(/\\/g, "/");
-  let best = null;
-  if (Array.isArray(cfg.overrides)) {
-    const hits = cfg.overrides
-      .map((r, i) => ({ r, i, score: scoreSpecificity(r.pattern || "") }))
-      .filter(({ r }) => r.pattern && micromatch.isMatch(rel, r.pattern, r.pattern.includes("/") ? undefined : { matchBase: true }))
-      .sort((a, b) => b.score - a.score || a.i - b.i);
-    best = hits[0]?.r ?? null;
+async function loadCore() {
+  const distClassify = path.join(DIST_ROOT, "encoding", "classify.js");
+  if (fs.existsSync(distClassify)) {
+    const [configMod, classifyMod, convMod, eolMod, maintMod, grepMod, verMod] = await Promise.all([
+      import(pathToFileURL(path.join(DIST_ROOT, "config.js")).href),
+      import(pathToFileURL(distClassify).href),
+      import(pathToFileURL(path.join(DIST_ROOT, "encoding", "converter.js")).href),
+      import(pathToFileURL(path.join(DIST_ROOT, "encoding", "line-endings.js")).href),
+      import(pathToFileURL(path.join(DIST_ROOT, "maintenance.js")).href),
+      import(pathToFileURL(path.join(DIST_ROOT, "grep-core.js")).href),
+      import(pathToFileURL(path.join(DIST_ROOT, "version.js")).href),
+    ]);
+    return { runtimeMode: "dist", ...configMod, ...classifyMod, ...convMod, ...eolMod, ...maintMod, ...grepMod, ...verMod };
   }
-  const sourceEncoding = normEnc(best?.encoding ?? cfg.sourceEncoding ?? "UTF-8");
-  const writeEncoding = normEnc(best?.writeEncoding ?? (best?.encoding ? best.encoding : cfg.writeEncoding ?? sourceEncoding));
-  return {
-    sourceEncoding,
-    writeEncoding,
-    protectUtf8: best?.protectUtf8 ?? cfg.protectUtf8 ?? true,
-    preferSourceOverUtf8: best?.preferSourceOverUtf8 ?? cfg.preferSourceOverUtf8 ?? false,
-    force: best?.force === true,
-    newFileLineEnding: best?.newFileLineEnding ?? cfg.newFileLineEnding ?? null,
-    autoCandidates: best?.autoCandidates ?? cfg.autoCandidates ?? CANDIDATES,
-  };
+  if (!ROOT.split(path.sep).includes("node_modules") && fs.existsSync(path.join(SRC_ROOT, "config.ts"))) {
+    const { registerHooks } = await import("node:module");
+    registerHooks({
+      resolve(specifier, context, nextResolve) {
+        if ((specifier.startsWith("./") || specifier.startsWith("../")) && context.parentURL?.startsWith("file:")) {
+          const parentDir = path.dirname(fileURLToPath(context.parentURL));
+          const base = path.resolve(parentDir, specifier);
+          if (base.startsWith(SRC_ROOT) && !path.extname(base)) {
+            if (fs.existsSync(`${base}.ts`)) return { url: pathToFileURL(`${base}.ts`).href, shortCircuit: true };
+            const idx = path.join(base, "index.ts");
+            if (fs.existsSync(idx)) return { url: pathToFileURL(idx).href, shortCircuit: true };
+          }
+        }
+        return nextResolve(specifier, context);
+      },
+    });
+    const [configMod, classifyMod, convMod, eolMod, maintMod, grepMod, verMod] = await Promise.all([
+      import(pathToFileURL(path.join(SRC_ROOT, "config.ts")).href),
+      import(pathToFileURL(path.join(SRC_ROOT, "encoding", "classify.ts")).href),
+      import(pathToFileURL(path.join(SRC_ROOT, "encoding", "converter.ts")).href),
+      import(pathToFileURL(path.join(SRC_ROOT, "encoding", "line-endings.ts")).href),
+      import(pathToFileURL(path.join(SRC_ROOT, "maintenance.ts")).href),
+      import(pathToFileURL(path.join(SRC_ROOT, "grep-core.ts")).href),
+      import(pathToFileURL(path.join(SRC_ROOT, "version.ts")).href),
+    ]);
+    return { runtimeMode: "src-dev", ...configMod, ...classifyMod, ...convMod, ...eolMod, ...maintMod, ...grepMod, ...verMod };
+  }
+  console.error(`[pi-charset] Compiled runtime missing at ${distClassify}. Run "npm run build" or reinstall pi-charset.`);
+  process.exit(1);
 }
 
-function encodingCompatible(actual, expected) {
-  const a = normEnc(actual).toUpperCase();
-  const e = normEnc(expected).toUpperCase();
+function encodingCompatible(actual, expected, normalizeEncoding) {
+  const a = normalizeEncoding(actual).toUpperCase();
+  const e = normalizeEncoding(expected).toUpperCase();
   if (a === e) return true;
   if (e === "GB18030" && (a === "GBK" || a === "GB2312")) return true;
   if (e === "GBK" && a === "GB2312") return true;
@@ -105,12 +93,134 @@ function collectFiles(targetPath, acc) {
   }
 }
 
-function gitChangedFiles(cwd, args) {
-  const out = execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
-  return out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).map((rel) => path.resolve(cwd, rel)).filter((p) => fs.existsSync(p));
+function gitText(cwd, args) {
+  return execFileSync("git", args, { cwd, encoding: "utf8", windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
 }
 
-function runCheck(args) {
+function gitBuffer(cwd, args) {
+  return execFileSync("git", args, { cwd, encoding: null, windowsHide: true, maxBuffer: 50 * 1024 * 1024 });
+}
+
+function gitTopLevel(cwd) {
+  return gitText(cwd, ["rev-parse", "--show-toplevel"]).trim();
+}
+
+/**
+ * Resolve the exact staged index blob (stage-0) and raw unquoted path for every staged A/C/M/R file.
+ * Uses `-z` so non-ASCII (e.g. Chinese) filenames, spaces, and brackets are never mangled or trimmed.
+ */
+function gitStagedBlobs(cwd) {
+  const topLevel = gitTopLevel(cwd);
+  const raw = gitBuffer(topLevel, ["diff", "--cached", "--raw", "-z", "--diff-filter=ACMR"]);
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === 0) {
+      parts.push(raw.subarray(start, i).toString("utf8"));
+      start = i + 1;
+    }
+  }
+  const items = [];
+  for (let i = 0; i < parts.length; ) {
+    const header = parts[i++];
+    if (!header || !header.startsWith(":")) continue;
+    const fields = header.slice(1).split(" ");
+    const newOid = fields[3];
+    const status = fields[4] || "";
+    const firstPath = parts[i++];
+    const relPath = (status.startsWith("R") || status.startsWith("C")) ? parts[i++] : firstPath;
+    if (!relPath || !newOid || /^0+$/.test(newOid)) continue;
+    items.push({
+      relPath,
+      absPath: path.resolve(topLevel, relPath),
+      oid: newOid,
+      topLevel,
+    });
+  }
+  return { topLevel, items };
+}
+
+function gitDiffFiles(cwd, ref) {
+  const topLevel = gitTopLevel(cwd);
+  const raw = gitBuffer(topLevel, ["diff", "--name-only", "-z", "--diff-filter=ACMR", ref]);
+  const items = [];
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] === 0) {
+      const relPath = raw.subarray(start, i).toString("utf8");
+      start = i + 1;
+      if (relPath) items.push({ relPath, absPath: path.resolve(topLevel, relPath), topLevel });
+    }
+  }
+  return { topLevel, items };
+}
+
+function gitAttributesFor(topLevel, relPaths) {
+  const attrs = new Map();
+  if (relPaths.length === 0) return attrs;
+  let autocrlf = false;
+  try {
+    autocrlf = gitText(topLevel, ["config", "--bool", "--get", "core.autocrlf"]).trim() === "true";
+  } catch { /* unset */ }
+
+  try {
+    const raw = execFileSync(
+      "git",
+      ["--literal-pathspecs", "check-attr", "-z", "--stdin", "text", "eol", "working-tree-encoding"],
+      { cwd: topLevel, input: Buffer.from(relPaths.join("\0") + "\0", "utf8"), encoding: null, windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+    );
+    const toks = [];
+    let s = 0;
+    for (let i = 0; i < raw.length; i++) {
+      if (raw[i] === 0) {
+        toks.push(raw.subarray(s, i).toString("utf8"));
+        s = i + 1;
+      }
+    }
+    for (let i = 0; i + 2 < toks.length; i += 3) {
+      const p = toks[i];
+      const attr = toks[i + 1];
+      const val = toks[i + 2];
+      let rec = attrs.get(p);
+      if (!rec) {
+        rec = { autocrlf, text: "unspecified", eol: "unspecified", workingTreeEncoding: "unspecified" };
+        attrs.set(p, rec);
+      }
+      if (attr === "text") rec.text = val;
+      else if (attr === "eol") rec.eol = val;
+      else if (attr === "working-tree-encoding") rec.workingTreeEncoding = val;
+    }
+  } catch {
+    for (const p of relPaths) {
+      attrs.set(p, { autocrlf, text: "unspecified", eol: "unspecified", workingTreeEncoding: "unspecified" });
+    }
+  }
+  return attrs;
+}
+
+function resolveEffectiveHooksDir(cwd) {
+  const topLevel = gitTopLevel(cwd);
+  let customHooksPath = null;
+  try {
+    const raw = gitText(topLevel, ["config", "--get", "core.hooksPath"]).trim();
+    if (raw) customHooksPath = raw;
+  } catch { /* unset */ }
+  if (customHooksPath) {
+    const resolved = path.isAbsolute(customHooksPath) ? customHooksPath : path.resolve(topLevel, customHooksPath);
+    return { hooksDir: resolved, topLevel, customHooksPath };
+  }
+  const commonDir = gitText(cwd, ["rev-parse", "--git-common-dir"]).trim();
+  return { hooksDir: path.resolve(cwd, commonDir, "hooks"), topLevel, customHooksPath: null };
+}
+
+function requireVal(args, flag, i) {
+  if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
+    failArg(`Missing value for ${flag}.`);
+  }
+  return args[i + 1];
+}
+
+async function runCheck(args, core) {
   const cwd = process.cwd();
   let staged = false;
   let diffRef = null;
@@ -124,89 +234,166 @@ function runCheck(args) {
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--staged") staged = true;
-    else if (a === "--diff" && i + 1 < args.length) diffRef = args[++i];
+    else if (a === "--diff") { diffRef = requireVal(args, a, i); i++; }
     else if (a === "--strict-eol") strictEol = true;
     else if (a === "--json") jsonOut = true;
-    else if (a === "--encoding" && i + 1 < args.length) cliEncoding = normEnc(args[++i]);
-    else if (a === "--eol" && i + 1 < args.length) {
-      const v = args[++i].toUpperCase();
-      if (v === "CRLF" || v === "LF") cliEol = v;
+    else if (a === "--encoding") {
+      const encRaw = requireVal(args, a, i);
+      i++;
+      try { cliEncoding = core.normalizeEncoding(encRaw); } catch (e) { failArg(e.message); }
+    } else if (a === "--eol") {
+      const v = requireVal(args, a, i).toUpperCase();
+      i++;
+      if (v !== "CRLF" && v !== "LF") failArg(`Invalid --eol "${v}". Expected CRLF or LF.`);
+      cliEol = v;
     } else if (a === "--prefer-legacy") cliPreferLegacy = true;
     else if (a === "--help" || a === "-h") {
-      console.log("Usage: pi-charset check [--staged | --diff <ref> | <paths...>] [--encoding <enc>] [--eol CRLF|LF] [--prefer-legacy] [--strict-eol] [--json]");
+      console.log(
+        [
+          "Usage: pi-charset check [--staged | --diff <ref> | <paths...>] [options]",
+          "Options:",
+          "  --staged             Inspect actual Git index stage-0 blobs (respects .gitattributes and Chinese/special paths)",
+          "  --diff <ref>         Inspect files changed relative to <ref>",
+          "  --encoding <enc>     Default policy encoding when no .pi-charset.json exists",
+          "  --eol <CRLF|LF>      Expected line ending style for --strict-eol when no .pi-charset.json exists",
+          "  --prefer-legacy      Prefer --encoding over BOM-less UTF-8 when bytes satisfy both",
+          "  --strict-eol         Fail when a file's EOL disagrees with configured/CLI EOL",
+          "  --json               Emit machine-readable JSON output",
+        ].join("\n"),
+      );
       process.exit(0);
     } else if (!a.startsWith("-")) targets.push(path.resolve(cwd, a));
-    else { console.error(`Unknown option: ${a}`); process.exit(2); }
+    else failArg(`Unknown option for check: ${a}`);
   }
 
-  let files = [];
-  if (staged) files = gitChangedFiles(cwd, ["diff", "--cached", "--name-only", "--diff-filter=ACMR"]);
-  else if (diffRef) files = gitChangedFiles(cwd, ["diff", "--name-only", "--diff-filter=ACMR", diffRef]);
-  else {
+  let items = [];
+  let baseDir = cwd;
+  let stagedAttrs = new Map();
+  if (staged) {
+    try {
+      const res = gitStagedBlobs(cwd);
+      baseDir = res.topLevel;
+      items = res.items;
+      stagedAttrs = gitAttributesFor(res.topLevel, items.map((it) => it.relPath));
+    } catch (e) {
+      console.error(`[pi-charset check] Failed to read staged files from Git: ${e.message}`);
+      process.exit(2);
+    }
+  } else if (diffRef) {
+    try {
+      const res = gitDiffFiles(cwd, diffRef);
+      baseDir = res.topLevel;
+      items = res.items.filter((it) => fs.existsSync(it.absPath));
+    } catch (e) {
+      console.error(`[pi-charset check] Failed to read git diff "${diffRef}": ${e.message}`);
+      process.exit(2);
+    }
+  } else {
     const roots = targets.length ? targets : [cwd];
+    const files = [];
     for (const r of roots) collectFiles(r, files);
+    baseDir = targets.length === 1 && fs.existsSync(targets[0]) && fs.statSync(targets[0]).isDirectory() ? targets[0] : cwd;
+    items = files.map((absPath) => ({ absPath, relPath: path.relative(baseDir, absPath).replace(/\\/g, "/") }));
   }
-
-  const baseDir =
-    !staged && !diffRef && targets.length === 1 && fs.existsSync(targets[0]) && fs.statSync(targets[0]).isDirectory()
-      ? targets[0]
-      : cwd;
 
   const violations = [];
   let checked = 0;
-  for (const abs of files) {
+  for (const item of items) {
+    const abs = item.absPath;
     if (path.basename(abs) === CONFIG_NAME) continue;
-    const found = findConfig(path.dirname(abs));
-    if (found?.parseError) {
-      violations.push({ file: path.relative(baseDir, found.configPath).replace(/\\/g, "/"), code: "INVALID_CONFIG", detail: found.parseError });
-      continue;
-    }
-    const baseRule = ruleForFile(abs, found);
-    const rule = found
-      ? baseRule
+
+    // Inspect raw .pi-charset.json syntax errors explicitly as INVALID_CONFIG violations.
+    const found = await core.findNearestConfig(path.dirname(abs));
+    const baseRule = found
+      ? core.resolveFileRule(abs, found)
       : {
-          ...baseRule,
-          ...(cliEncoding ? { sourceEncoding: cliEncoding, writeEncoding: cliEncoding } : {}),
-          ...(cliEol ? { newFileLineEnding: cliEol } : {}),
-          ...(cliPreferLegacy ? { preferSourceOverUtf8: true } : {}),
+          configDir: path.dirname(abs),
+          sourceEncoding: cliEncoding ?? "UTF-8",
+          writeEncoding: cliEncoding ?? "UTF-8",
+          writeIntent: null,
+          readStrategy: "auto",
+          unmappable: "error",
+          verifyWrite: true,
+          protectUtf8: true,
+          preferSourceOverUtf8: cliPreferLegacy,
+          autoCandidates: [...core.DEFAULT_AUTO_CANDIDATES],
+          force: false,
+          matchedPattern: null,
+          newFileLineEnding: cliEol,
+          autoCommit: false,
+          hashlines: false,
+          warnings: [],
         };
     const enforcePolicy = Boolean(found || cliEncoding);
+
     let buf;
-    try { buf = fs.readFileSync(abs); } catch { continue; }
-    const orderedCandidates = [rule.sourceEncoding, ...rule.autoCandidates].filter((e, idx, arr) => e && arr.indexOf(e) === idx);
-    const v = classifyBufferCore(buf, orderedCandidates, {
-      sourceEncoding: rule.sourceEncoding,
-      preferSourceOverUtf8: rule.preferSourceOverUtf8,
-    });
+    try {
+      buf = staged && item.oid
+        ? gitBuffer(item.topLevel, ["cat-file", "blob", item.oid])
+        : fs.readFileSync(abs);
+    } catch {
+      continue;
+    }
+
+    const attr = staged ? stagedAttrs.get(item.relPath) : null;
+    const hasGitWorkingTreeEnc = attr && attr.workingTreeEncoding !== "unspecified" && attr.workingTreeEncoding !== "unset";
+    const gitNormalizesIndexToLf =
+      attr &&
+      (attr.eol === "lf" ||
+        attr.eol === "crlf" ||
+        attr.text === "set" ||
+        attr.text === "auto" ||
+        (attr.text === "unspecified" && attr.autocrlf));
+
+    // When Git's working-tree-encoding is active on a staged blob, Git stores UTF-8 in the index intentionally.
+    const classifyCtx = hasGitWorkingTreeEnc
+      ? { sourceEncoding: "UTF-8", autoCandidates: baseRule.autoCandidates, force: false, preferSourceOverUtf8: false }
+      : {
+          sourceEncoding: baseRule.sourceEncoding,
+          autoCandidates: baseRule.autoCandidates,
+          force: baseRule.force,
+          preferSourceOverUtf8: baseRule.preferSourceOverUtf8,
+        };
+    const v = core.classifyBuffer(buf, classifyCtx);
     if (v.kind === "binary") continue;
     checked++;
-    const rel = path.relative(baseDir, abs).replace(/\\/g, "/");
-    const eol = detectEolCore(buf, v.kind);
+    const rel = item.relPath || path.relative(baseDir, abs).replace(/\\/g, "/");
+    const eol = core.detectLineEndingKind(buf, v.encoding);
 
     if (v.kind === "unknown") {
-      // force:true only applies to BOM-less undecodable files (never overrides damaged BOMs).
-      const hasBom = (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) || (buf.length >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe) || (buf[0] === 0xfe && buf[1] === 0xff)));
-      if (!rule.force || hasBom) {
+      const hasBom = v.bom === true;
+      if (!baseRule.force || hasBom) {
         violations.push({ file: rel, code: "UNKNOWN_ENCODING", detail: "Damaged or undecodable non-ASCII bytes" });
         continue;
       }
     }
     if (eol === "MIXED") {
-      violations.push({ file: rel, code: "MIXED_EOL", detail: `Mixed CRLF and LF line endings (${v.enc})` });
+      violations.push({ file: rel, code: "MIXED_EOL", detail: `Mixed CRLF and LF line endings (${v.encoding})` });
     }
-    if (strictEol && rule.newFileLineEnding && eol !== "NONE" && eol !== "MIXED" && eol !== rule.newFileLineEnding) {
-      violations.push({ file: rel, code: "EOL_MISMATCH", detail: `Expected ${rule.newFileLineEnding}, found ${eol}` });
+    if (strictEol && baseRule.newFileLineEnding && eol !== "NONE" && eol !== "MIXED") {
+      // If Git normalizes staged index blobs to LF (text/eol/autocrlf), LF in the staged blob is Git's canonical form.
+      const expectedIndexEol = staged && gitNormalizesIndexToLf ? "LF" : baseRule.newFileLineEnding;
+      if (eol !== expectedIndexEol) {
+        violations.push({
+          file: rel,
+          code: "EOL_MISMATCH",
+          detail: `Expected ${expectedIndexEol}${staged && gitNormalizesIndexToLf ? " (Git index-normalized)" : ""}, found ${eol}`,
+        });
+      }
     }
-    if (enforcePolicy && v.kind !== "ascii" && v.kind !== "empty" && !rule.force) {
-      const utf8Protected = rule.protectUtf8 && (v.kind === "utf8" || v.kind === "utf8-bom") && rule.writeEncoding.toUpperCase() === rule.sourceEncoding.toUpperCase();
-      if (!utf8Protected && !encodingCompatible(v.enc, rule.writeEncoding)) {
-        violations.push({ file: rel, code: "ENCODING_MISMATCH", detail: `Found ${v.enc}, expected ${rule.writeEncoding}` });
+    if (enforcePolicy && !hasGitWorkingTreeEnc && buf.length > 0 && v.kind !== "ascii" && !baseRule.force) {
+      const utf8Protected =
+        baseRule.protectUtf8 &&
+        (v.kind === "utf8" || v.kind === "utf8-bom") &&
+        baseRule.writeEncoding.toUpperCase() === baseRule.sourceEncoding.toUpperCase();
+      if (!utf8Protected && !encodingCompatible(v.encoding, baseRule.writeEncoding, core.normalizeEncoding)) {
+        violations.push({ file: rel, code: "ENCODING_MISMATCH", detail: `Found ${v.encoding}, expected ${baseRule.writeEncoding}` });
       }
     }
   }
 
   if (jsonOut) {
-    console.log(JSON.stringify({ ok: violations.length === 0, checked, violations }, null, 2));
+    console.log(JSON.stringify({ ok: violations.length === 0, checked, staged, violations }, null, 2));
   } else if (violations.length === 0) {
     console.log(`[pi-charset check] OK: ${checked} file(s) verified, 0 violations.`);
   } else {
@@ -220,30 +407,41 @@ function runCheck(args) {
 
 function runInstallHook(args) {
   const cwd = process.cwd();
-  const strictEol = args.includes("--strict-eol");
-  const force = args.includes("--force");
-  const preferLegacy = args.includes("--prefer-legacy");
+  let strictEol = false;
+  let force = false;
+  let preferLegacy = false;
   let encoding = "";
   let eol = "";
+
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === "--encoding" && i + 1 < args.length) encoding = args[++i].replace(/[^A-Za-z0-9._-]/g, "");
-    else if (args[i] === "--eol" && i + 1 < args.length) {
-      const v = args[++i].toUpperCase();
-      if (v === "CRLF" || v === "LF") eol = v;
+    const a = args[i];
+    if (a === "--help" || a === "-h") {
+      console.log("Usage: pi-charset install-hook [--encoding <enc>] [--eol CRLF|LF] [--prefer-legacy] [--strict-eol] [--force]");
+      process.exit(0);
+    } else if (a === "--strict-eol") strictEol = true;
+    else if (a === "--force") force = true;
+    else if (a === "--prefer-legacy") preferLegacy = true;
+    else if (a === "--encoding") {
+      encoding = requireVal(args, a, i).replace(/[^A-Za-z0-9._-]/g, "");
+      i++;
+    } else if (a === "--eol") {
+      const v = requireVal(args, a, i).toUpperCase();
+      i++;
+      if (v !== "CRLF" && v !== "LF") failArg(`Invalid --eol "${v}". Expected CRLF or LF.`);
+      eol = v;
+    } else {
+      failArg(`Unknown option for install-hook: ${a}`);
     }
   }
-  if (args.includes("--help") || args.includes("-h")) {
-    console.log("Usage: pi-charset install-hook [--encoding <enc>] [--eol CRLF|LF] [--prefer-legacy] [--strict-eol] [--force]");
-    process.exit(0);
-  }
-  let gitCommonDir;
+
+  let resolvedHooks;
   try {
-    gitCommonDir = execFileSync("git", ["rev-parse", "--git-common-dir"], { cwd, encoding: "utf8", windowsHide: true }).trim();
+    resolvedHooks = resolveEffectiveHooksDir(cwd);
   } catch {
     console.error("[pi-charset install-hook] Not inside a Git repository.");
     process.exit(1);
   }
-  const hooksDir = path.resolve(cwd, gitCommonDir, "hooks");
+  const { hooksDir, customHooksPath } = resolvedHooks;
   fs.mkdirSync(hooksDir, { recursive: true });
   const hookPath = path.join(hooksDir, "pre-commit");
   const MARKER = "# pi-charset-managed-hook";
@@ -252,6 +450,7 @@ function runInstallHook(args) {
     if (!existing.includes(MARKER)) {
       console.error(
         `[pi-charset install-hook] Refused to overwrite existing custom hook: ${hookPath}\n` +
+          `${customHooksPath ? `(Active core.hooksPath=${customHooksPath})\n` : ""}` +
           `Append 'npx --no-install pi-charset check --staged${strictEol ? " --strict-eol" : ""}' manually or re-run with --force.`,
       );
       process.exit(1);
@@ -278,45 +477,77 @@ function runInstallHook(args) {
   ].join("\n");
   fs.writeFileSync(hookPath, script, { encoding: "utf8", mode: 0o755 });
   try { fs.chmodSync(hookPath, 0o755); } catch { /* Windows NTFS ignores POSIX mode bits */ }
-  console.log(`[pi-charset install-hook] Installed pre-commit encoding gate at ${hookPath}${extraFlags ? ` (${extraFlags.trim()})` : ""}.`);
+  const viaNote = customHooksPath ? ` (active via core.hooksPath=${customHooksPath})` : "";
+  console.log(`[pi-charset install-hook] Installed pre-commit encoding gate at ${hookPath}${viaNote}${extraFlags ? ` [${extraFlags.trim()}]` : ""}.`);
   process.exit(0);
 }
 
 function runMcpConfig(args) {
   let client = "generic";
-  const mcpArgs = ["-y", "-p", "pi-charset", "pi-charset-mcp"];
+  let useLocal = false;
+  let versionPin = `pi-charset@${readPackageVersion()}`;
+  const serverFlags = [];
+
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === "--client" && i + 1 < args.length) client = args[++i].toLowerCase();
-    else if (a === "--encoding" && i + 1 < args.length) mcpArgs.push("--encoding", args[++i]);
-    else if (a === "--eol" && i + 1 < args.length) mcpArgs.push("--eol", args[++i]);
-    else if (a === "--prefer-legacy" || a === "--hashlines" || a === "--auto-commit") mcpArgs.push(a);
+    if (a === "--help" || a === "-h") {
+      console.log(
+        [
+          "Usage: pi-charset mcp-config [--client codex|antigravity|claude|cursor|windsurf|generic] [options]",
+          "Options:",
+          "  --client <name>      Target MCP client (codex, antigravity, claude, cursor, windsurf, generic)",
+          "  --local              Emit direct `node <path>/pi-charset-mcp.mjs` config (zero npx latency, Windows-safe)",
+          "  --cwd <dir>          Pin workspace root passed to pi-charset-mcp",
+          "  --encoding <enc>     Pass default --encoding to pi-charset-mcp",
+          "  --eol <CRLF|LF>      Pass default --eol to pi-charset-mcp",
+          "  --prefer-legacy      Pass --prefer-legacy (use only for legacy-first repos; check mixed UTF-8 files)",
+          "  --hashlines          Pass --hashlines",
+          "  --auto-commit        Pass --auto-commit",
+        ].join("\n"),
+      );
+      process.exit(0);
+    } else if (a === "--client") { client = requireVal(args, a, i).toLowerCase(); i++; }
+    else if (a === "--local") useLocal = true;
+    else if (a === "--cwd") { serverFlags.push("--cwd", path.resolve(requireVal(args, a, i))); i++; }
+    else if (a === "--encoding") { serverFlags.push("--encoding", requireVal(args, a, i)); i++; }
+    else if (a === "--eol") {
+      const v = requireVal(args, a, i).toUpperCase();
+      i++;
+      if (v !== "CRLF" && v !== "LF") failArg(`Invalid --eol "${v}". Expected CRLF or LF.`);
+      serverFlags.push("--eol", v);
+    } else if (a === "--prefer-legacy" || a === "--hashlines" || a === "--auto-commit") serverFlags.push(a);
     else if (!a.startsWith("-")) client = a.toLowerCase();
+    else failArg(`Unknown option for mcp-config: ${a}`);
   }
+
+  const normalizedClient = client === "cursor" || client === "windsurf" ? "antigravity" : client;
   const mcpBinPosix = path.join(HERE, "pi-charset-mcp.mjs").replace(/\\/g, "/");
-  const cliArgsStr = mcpArgs.join(" ");
+  const command = useLocal ? "node" : "npx";
+  const fullArgs = useLocal ? [mcpBinPosix, ...serverFlags] : ["-y", "-p", versionPin, "pi-charset-mcp", ...serverFlags];
+  const cliLine = `${command} ${fullArgs.join(" ")}`;
+
   const blocks = [];
-  if (client === "codex" || client === "generic") {
+  if (normalizedClient === "codex" || normalizedClient === "generic") {
     blocks.push([
       "# Codex — one-command CLI install (no .pi-charset.json needed):",
-      `codex mcp add pi-charset -- npx ${cliArgsStr}`,
+      `codex mcp add pi-charset -- ${cliLine}`,
       "",
       "# Or ~/.codex/config.toml:",
       "[mcp_servers.pi-charset]",
-      'command = "npx"',
-      `args = ${JSON.stringify(mcpArgs)}`,
-      `# Local checkout alternative: command = "node", args = ${JSON.stringify([mcpBinPosix, ...mcpArgs.slice(4)])}`,
+      `command = ${JSON.stringify(command)}`,
+      `args = ${JSON.stringify(fullArgs)}`,
+      ...(useLocal ? [] : [`# Direct local node alternative: command = "node", args = ${JSON.stringify([mcpBinPosix, ...serverFlags])}`]),
     ].join("\n"));
   }
-  if (client === "antigravity" || client === "generic") {
+  if (normalizedClient === "antigravity" || normalizedClient === "generic") {
     blocks.push([
       "// Antigravity / Cursor / Windsurf (no .pi-charset.json needed in repo):",
       JSON.stringify(
         {
           mcpServers: {
             "pi-charset": {
-              command: "npx",
-              args: mcpArgs,
+              command,
+              args: fullArgs,
             },
           },
         },
@@ -325,34 +556,73 @@ function runMcpConfig(args) {
       ),
     ].join("\n"));
   }
-  if (client === "claude" || client === "generic") {
+  if (normalizedClient === "claude" || normalizedClient === "generic") {
     blocks.push([
       "# Claude Code CLI (no .pi-charset.json needed):",
-      `claude mcp add pi-charset -- npx ${cliArgsStr}`,
+      `claude mcp add pi-charset -- ${cliLine}`,
     ].join("\n"));
   }
   if (blocks.length === 0) {
-    console.error(`Unknown client "${client}". Use codex | antigravity | claude | generic.`);
-    process.exit(2);
+    failArg(`Unknown client "${client}". Use codex | antigravity | cursor | windsurf | claude | generic.`);
   }
   console.log(blocks.join("\n\n"));
+  process.exit(0);
+}
+
+async function runDoctor(args, core) {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log("Usage: pi-charset doctor [dir]");
+    process.exit(0);
+  }
+  const targetDir = path.resolve(process.cwd(), args.find((a) => !a.startsWith("-")) || ".");
+  const found = await core.findNearestConfig(targetDir);
+  const rg = await core.findRgAsync();
+  const hints = core.detectProjectHints(found?.configDir ?? targetDir);
+  let gitInfo = "not a git repository";
+  try {
+    const { hooksDir, customHooksPath } = resolveEffectiveHooksDir(targetDir);
+    const hookFile = path.join(hooksDir, "pre-commit");
+    const hookState = fs.existsSync(hookFile)
+      ? (fs.readFileSync(hookFile, "utf8").includes("# pi-charset-managed-hook") ? "installed (pi-charset managed)" : "present (custom hook)")
+      : "not installed";
+    gitInfo = `hooksDir=${hooksDir}${customHooksPath ? ` (core.hooksPath=${customHooksPath})` : ""} | pre-commit: ${hookState}`;
+  } catch { /* not a git repo */ }
+
+  console.log(
+    [
+      `pi-charset v${core.PLUGIN_VERSION} (Node ${process.version}, runtime=${core.runtimeMode})`,
+      `Workspace: ${targetDir}`,
+      `Config: ${found ? (found.configPath ?? path.join(found.configDir, CONFIG_NAME)) : "zero-config adaptive mode"}`,
+      `ripgrep (rg): ${rg ?? "NOT FOUND (grep will fail or fall back)"}`,
+      `Git hook: ${gitInfo}`,
+      `Project hints: ${hints.length ? hints.map((h) => `${h.source}(${h.detail})`).join("; ") : "none"}`,
+    ].join("\n"),
+  );
   process.exit(0);
 }
 
 const [cmd, ...rest] = process.argv.slice(2);
 if (!cmd || cmd === "--help" || cmd === "-h") {
   console.log([
-    "pi-charset CLI — encoding governance, pre-commit hook & MCP setup",
-    "  pi-charset check [--staged | --diff <ref> | <paths...>] [--strict-eol] [--json]",
-    "  pi-charset install-hook [--strict-eol] [--force]",
-    "  pi-charset mcp-config [--client codex|antigravity|claude|generic]",
+    `pi-charset v${readPackageVersion()} — encoding governance, pre-commit hook, doctor & MCP setup`,
+    "Usage:",
+    "  pi-charset check [--staged | --diff <ref> | <paths...>] [--encoding <enc>] [--eol CRLF|LF] [--prefer-legacy] [--strict-eol] [--json]",
+    "  pi-charset install-hook [--encoding <enc>] [--eol CRLF|LF] [--prefer-legacy] [--strict-eol] [--force]",
+    "  pi-charset mcp-config [--client codex|antigravity|cursor|windsurf|claude|generic] [--local] [--cwd <dir>] [...]",
+    "  pi-charset explain <file>",
+    "  pi-charset doctor [dir]",
     "  pi-charset scan [dir] [--init [--force]] [--dry-run] [--damaged] [--list-unknown]",
     "  pi-charset hints [dir]",
+    "  pi-charset --version",
   ].join("\n"));
   process.exit(0);
 }
-if (cmd === "check") runCheck(rest);
-else if (cmd === "install-hook") runInstallHook(rest);
+if (cmd === "--version" || cmd === "-v") {
+  console.log(readPackageVersion());
+  process.exit(0);
+}
+
+if (cmd === "install-hook") runInstallHook(rest);
 else if (cmd === "mcp-config") runMcpConfig(rest);
 else if (cmd === "scan") {
   try {
@@ -360,10 +630,26 @@ else if (cmd === "scan") {
   } catch (e) {
     process.exit(e.status ?? 1);
   }
+} else if (cmd === "check") {
+  const core = await loadCore();
+  await runCheck(rest, core);
+} else if (cmd === "doctor") {
+  const core = await loadCore();
+  await runDoctor(rest, core);
+} else if (cmd === "explain") {
+  if (rest.includes("--help") || rest.includes("-h") || rest.length === 0) {
+    console.log("Usage: pi-charset explain <file>");
+    process.exit(rest.length === 0 ? 2 : 0);
+  }
+  const core = await loadCore();
+  const target = path.resolve(process.cwd(), rest[0]);
+  const res = await core.explainFileEncoding(target, process.cwd());
+  console.log(res.text);
+  process.exit(res.ok ? 0 : 1);
 } else if (cmd === "hints") {
-  const hints = detectProjectHintsCore(path.resolve(process.cwd(), rest[0] || "."));
-  console.log(hints.length ? hints.join("\n") : "No .editorconfig / .gitattributes / pom.xml / CMakeLists.txt encoding hints found.");
+  const core = await loadCore();
+  const hints = core.detectProjectHints(path.resolve(process.cwd(), rest[0] || "."));
+  console.log(hints.length ? hints.map((h) => `${h.source}: ${h.detail}`).join("\n") : "No .editorconfig / .gitattributes / pom.xml / CMakeLists.txt encoding hints found.");
 } else {
-  console.error(`Unknown subcommand "${cmd}". Run "pi-charset --help".`);
-  process.exit(2);
+  failArg(`Unknown subcommand "${cmd}". Run "pi-charset --help".`);
 }

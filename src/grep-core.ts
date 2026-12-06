@@ -189,10 +189,14 @@ const ZERO_CONFIG_CJK = ["GB18030", "BIG5", "SHIFT_JIS", "EUC-KR", "EUC-JP"] as 
 export function buildEncodingPasses(found: FoundConfig | null, pattern: string, regex = false): string[] {
   const passes = ["UTF-8"];
   const hasNonAscii = /[^\x00-\x7f]/.test(pattern);
-  if (!regex && !hasNonAscii) return passes;
+  const hasRegexMeta = regex && REGEX_META.test(pattern);
+  // Plain ASCII words (whether literal=true or default regex without metacharacters) are found by the
+  // single UTF-8 pass and verified against any non-UTF-8 file's decoded lines in `trusted()`.
+  if (!hasRegexMeta && !hasNonAscii) return passes;
   if (!found) {
     if (!hasNonAscii) {
-      passes.push(GB_SUPERSET);
+      // Actual regex (e.g. `TODO.*fix`) needs all zero-config CJK passes so multi-byte spans match across families.
+      passes.push(...ZERO_CONFIG_CJK);
       return passes;
     }
     for (const enc of ZERO_CONFIG_CJK) {
@@ -273,12 +277,19 @@ function buildRgArgs(input: GrepInput, encoding: string, searchPath: string): st
   return args;
 }
 
+export interface GrepPassFailure {
+  readonly encoding: string;
+  readonly error: string;
+}
+
 export interface GrepDetails {
   truncation?: HeadTruncation;
   matchLimitReached?: number;
   linesTruncated?: boolean;
   searchedWith?: string[];
   skippedPasses?: string[];
+  failedPasses?: GrepPassFailure[];
+  status?: "ok" | "partial" | "failed";
 }
 
 function runRgPass(
@@ -381,6 +392,9 @@ export interface SearchResult {
   details: GrepDetails;
   searchedWith: string[];
   skippedPasses: string[];
+  failedPasses: GrepPassFailure[];
+  status: "ok" | "partial" | "failed";
+  error?: string;
 }
 
 export async function searchFiles(rootAbs: string, input: GrepInput, signal?: AbortSignal): Promise<SearchResult | null> {
@@ -402,6 +416,7 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
   const matchedFiles = new Set<string>();
   const used: string[] = [];
   const skipped: string[] = [];
+  const failedPasses: GrepPassFailure[] = [];
 
   const MAX_RAW_CACHE_BYTES = 16 * 1024 * 1024;
   const MAX_SINGLE_RAW_BYTES = 4 * 1024 * 1024;
@@ -442,6 +457,7 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
     return source;
   };
 
+  const treatAsLiteral = Boolean(input.literal || !REGEX_META.test(input.pattern));
   const literalHitsLine = (line: string): boolean => input.ignoreCase
     ? line.toLowerCase().includes(input.pattern.toLowerCase())
     : line.includes(input.pattern);
@@ -467,7 +483,7 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
       return true;
     }
     if (isUtf16Or32Encoding(v.encoding) || isUtf16Or32Encoding(m.encoding)) return false;
-    if (!input.literal) return false;
+    if (!treatAsLiteral) return false;
     const line = sourceFor(abs)?.text(m.line);
     return line !== undefined && literalHitsLine(line);
   };
@@ -504,6 +520,7 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
     }, signal, passStop.signal);
     full.signal.removeEventListener("abort", onFull);
     if (error) {
+      failedPasses.push({ encoding: enc, error });
       skipped.push(`${enc}（${error.slice(0, 60)}）`);
       for (const key of passKeys) seen.delete(key);
       if (!filesOnly) accepted -= passKeys.size;
@@ -515,9 +532,23 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
   const passOrder = (a: string, b: string) => passes.indexOf(a) - passes.indexOf(b);
   used.sort(passOrder);
   skipped.sort(passOrder);
+  failedPasses.sort((a, b) => passOrder(a.encoding, b.encoding));
+
+  if (used.length === 0 && failedPasses.length > 0 && !signal?.aborted) {
+    const primaryError = failedPasses[0].error;
+    return {
+      text: `[GREP_FAILED] Search failed across all encoding passes (${failedPasses.map((f) => f.encoding).join(", ")}): ${primaryError}`,
+      details: { searchedWith: used, skippedPasses: skipped, failedPasses, status: "failed" },
+      searchedWith: used,
+      skippedPasses: skipped,
+      failedPasses,
+      status: "failed",
+      error: primaryError,
+    };
+  }
 
   const emitHashlines = input.hashlines !== undefined ? input.hashlines : found?.config.hashlines === true;
-  return formatLikeBuiltin(searchPath, isDir, collected, effectiveLimit, input, used, skipped, {
+  return formatLikeBuiltin(searchPath, isDir, collected, effectiveLimit, input, used, skipped, failedPasses, {
     text: (abs, line) => sourceFor(abs)?.text(line),
     count: (abs) => sourceFor(abs)?.count ?? 0,
   }, emitHashlines);
@@ -531,12 +562,21 @@ function formatLikeBuiltin(
   input: GrepInput,
   used: string[],
   skipped: string[],
+  failedPasses: GrepPassFailure[],
   lines: { text(abs: string, line: number): string | undefined; count(abs: string): number },
   emitHashlines = false,
 ): SearchResult {
-  const details: SearchResult["details"] = {};
+  const status: "ok" | "partial" = failedPasses.length > 0 ? "partial" : "ok";
+  const partialNotice = failedPasses.length > 0
+    ? `Warning: ${failedPasses.length} encoding pass(es) failed (${failedPasses.map((f) => `${f.encoding}: ${f.error.slice(0, 80)}`).join("; ")})`
+    : null;
+  const details: SearchResult["details"] = {
+    status,
+    ...(failedPasses.length > 0 ? { failedPasses } : {}),
+  };
   if (matches.length === 0) {
-    return { text: "No matches found", details, searchedWith: used, skippedPasses: skipped };
+    const text = partialNotice ? `No matches found\n\n[${partialNotice}]` : "No matches found";
+    return { text, details, searchedWith: used, skippedPasses: skipped, failedPasses, status };
   }
   matches.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
   const formatPath = (f: string) => {
@@ -564,8 +604,9 @@ function formatLikeBuiltin(
       notices.push(`${formatSize(DEFAULT_GREP_MAX_BYTES)} limit reached`);
       details.truncation = truncation;
     }
+    if (partialNotice) notices.push(partialNotice);
     if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
-    return { text: output, details, searchedWith: used, skippedPasses: skipped };
+    return { text: output, details, searchedWith: used, skippedPasses: skipped, failedPasses, status };
   }
   const contextValue = input.context && input.context > 0 ? input.context : 0;
   let linesTruncated = false;
@@ -633,8 +674,9 @@ function formatLikeBuiltin(
     notices.push(`Some lines truncated to ${GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines`);
     details.linesTruncated = true;
   }
+  if (partialNotice) notices.push(partialNotice);
   if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
-  return { text: output, details, searchedWith: used, skippedPasses: skipped };
+  return { text: output, details, searchedWith: used, skippedPasses: skipped, failedPasses, status };
 }
 
 interface LineSource {

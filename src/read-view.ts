@@ -45,6 +45,13 @@ export function normalizeLineRanges(ranges: readonly LineRange[], totalLines: nu
 }
 
 const DEFAULT_MAX_VIEW_BYTES = 48 * 1024;
+const NOTICE_RESERVE_BYTES = 192;
+
+function formatViewSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}MB`;
+}
 
 /** Strip a single leading UTF-8 BOM (U+FEFF) so line 1 hashes and outline matchers align with loadSnapshot(). */
 const stripLeadingBom = (text: string) => (text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
@@ -65,16 +72,96 @@ function countTotalLines(clean: string): number {
 }
 
 /**
+ * Bounded 1-based line window reader shared by MCP `charset_read`.
+ * Enforces a hard byte ceiling on EVERY line including line 1 (matching Pi's `firstLineExceedsLimit` contract)
+ * so a minified 1 MiB single-line file never blows up context budgets.
+ */
+export function sliceLinesBounded(
+  text: string,
+  offset = 1,
+  limit = 2000,
+  hashlines = false,
+  maxBytes = DEFAULT_MAX_VIEW_BYTES,
+): { text: string; totalLines: number; emittedLines: number; truncated: boolean; firstLineExceedsLimit: boolean } {
+  const startLine = Math.max(1, Math.floor(offset));
+  const maxLines = Math.max(1, Math.floor(limit));
+  const budget = Math.max(256, maxBytes - NOTICE_RESERVE_BYTES);
+  const clean = stripLeadingBom(text);
+  const totalLines = countTotalLines(clean);
+  if (totalLines === 0) {
+    return { text: "", totalLines: 0, emittedLines: 0, truncated: false, firstLineExceedsLimit: false };
+  }
+  if (startLine > totalLines) {
+    return {
+      text: `[Line ${startLine} exceeds end of file (${totalLines} lines).]`,
+      totalLines,
+      emittedLines: 0,
+      truncated: false,
+      firstLineExceedsLimit: false,
+    };
+  }
+
+  const endLine = Math.min(totalLines, startLine + maxLines - 1);
+  const out: string[] = [];
+  let bytes = 0;
+  let truncatedByBytes = false;
+  let firstLineExceedsLimit = false;
+  let pos = 0;
+  let ln = 1;
+  const len = clean.length;
+
+  while (pos < len && ln <= endLine) {
+    const nl = clean.indexOf("\n", pos);
+    const bodyEnd = nl === -1 ? len : nl > pos && clean.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    const nextPos = nl === -1 ? len : nl + 1;
+
+    if (ln >= startLine) {
+      const body = clean.slice(pos, bodyEnd);
+      const formatted = hashlines ? `${ln}:${lineHash(body)}|${body}` : body;
+      const lineBytes = Buffer.byteLength(formatted, "utf8");
+      const needed = lineBytes + (out.length ? 1 : 0);
+      if (bytes + needed > budget) {
+        truncatedByBytes = true;
+        if (out.length === 0) {
+          firstLineExceedsLimit = true;
+          const rawLineBytes = Buffer.byteLength(body, "utf8");
+          return {
+            text: `[Line ${ln} is ${formatViewSize(rawLineBytes)}, exceeds ${formatViewSize(maxBytes)} limit. Use grep or inspect smaller slices.]`,
+            totalLines,
+            emittedLines: 0,
+            truncated: true,
+            firstLineExceedsLimit: true,
+          };
+        }
+        break;
+      }
+      out.push(formatted);
+      bytes += needed;
+    }
+    pos = nextPos;
+    ln++;
+  }
+
+  let body = out.join("\n");
+  const shownEnd = startLine + out.length - 1;
+  const truncated = truncatedByBytes || shownEnd < totalLines;
+  if (truncated) {
+    body += `\n\n[Showing lines ${startLine}-${shownEnd} of ${totalLines}. Use offset=${shownEnd + 1} or ranges=[[a,b],...] to continue.]`;
+  }
+  return { text: body, totalLines, emittedLines: out.length, truncated, firstLineExceedsLimit };
+}
+
+/**
  * Extract multiple disjoint line ranges from decoded `text` in a single zero-span-allocation linear pass
  * that stops immediately after the last requested line (O(maxEnd) extraction, O(1) extra memory).
- * When `hashlines` is true, prefixes each emitted line with `<line>:<2-hex>|`.
+ * Enforces a hard byte ceiling on EVERY line including line 1 so single giant lines cannot bypass budgets.
  */
 export function formatLineRanges(
   text: string,
   ranges: readonly LineRange[],
   hashlines = false,
   maxBytes = DEFAULT_MAX_VIEW_BYTES,
-): { text: string; totalLines: number; emittedLines: number; truncated: boolean } {
+): { text: string; totalLines: number; emittedLines: number; truncated: boolean; firstLineExceedsLimit?: boolean } {
   const clean = stripLeadingBom(text);
   const totalLines = countTotalLines(clean);
   const merged = normalizeLineRanges(ranges, totalLines);
@@ -90,15 +177,25 @@ export function formatLineRanges(
     };
   }
 
+  const budget = Math.max(256, maxBytes - NOTICE_RESERVE_BYTES);
   const out: string[] = [];
   let bytes = 0;
   let emittedLines = 0;
   let truncated = false;
+  let firstLineExceedsLimit = false;
 
-  const push = (line: string): boolean => {
-    const b = Buffer.byteLength(line) + (out.length ? 1 : 0);
-    if (bytes + b > maxBytes && out.length > 0) {
+  const push = (line: string, lineNumber?: number): boolean => {
+    const lineBytes = Buffer.byteLength(line, "utf8");
+    const b = lineBytes + (out.length ? 1 : 0);
+    if (bytes + b > budget) {
       truncated = true;
+      if (emittedLines === 0 && lineNumber !== undefined) {
+        firstLineExceedsLimit = true;
+        out.length = 0;
+        out.push(
+          `[Line ${lineNumber} is ${formatViewSize(lineBytes)}, exceeds ${formatViewSize(maxBytes)} limit. Use grep or narrow slices.]`,
+        );
+      }
       return false;
     }
     out.push(line);
@@ -128,7 +225,7 @@ export function formatLineRanges(
       }
       const body = clean.slice(pos, bodyEnd);
       const formatted = hashlines ? `${ln}:${lineHash(body)}|${body}` : body;
-      if (!push(formatted)) break;
+      if (!push(formatted, ln)) break;
       emittedLines++;
       if (ln === r.end) {
         ri++;
@@ -139,10 +236,16 @@ export function formatLineRanges(
     ln++;
   }
 
-  if (truncated) {
+  if (truncated && !firstLineExceedsLimit) {
     out.push(`\n[Output truncated at ${Math.round(maxBytes / 1024)}KB. Narrow ranges to see remaining lines.]`);
   }
-  return { text: out.join("\n"), totalLines, emittedLines, truncated };
+  return {
+    text: out.join("\n"),
+    totalLines,
+    emittedLines,
+    truncated,
+    ...(firstLineExceedsLimit ? { firstLineExceedsLimit: true } : {}),
+  };
 }
 
 type LangFamily =

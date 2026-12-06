@@ -8,6 +8,24 @@
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-06
+
+### 修复
+
+- **P0 — 发布编译后纯标准 ESM 核心产物（`dist/`）解决 `node_modules` 安装后 MCP 启动阻断**：新增 `tsconfig.build.json` 与 `tools/build.mjs` 将全部 Pi 无关核心、MCP 与 CLI 依赖编译为标准 Node ESM（`dist/`），并在 `package.json` 的 `peerDependenciesMeta` 中将 Pi peer 依赖标记为可选，彻底消除标准 npm 安装后的 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` 并将独立安装体积由 ~131 包缩减为仅含直接运行依赖；同时在 `tools/check-release.mjs` 新增「真实 `.tgz` 解包至隔离 `node_modules/pi-charset/`（零 Pi 依赖）→ 真实 stdio MCP 握手 → GBK/CRLF 读写改逐字节断言」发布门禁。
+- **P1 — 修复 `dryRun: true` 撤销实际改盘与布尔参数容错隐患**：为 `undoWrite` 与 `charset_fix(action="undo", dryRun=true)` 补齐只读预览路径，保证零磁盘改动、不消费 journal 且不修改基线；对 `dryRun`/`bom`/`outline`/`hashlines` 等布尔参数改为严格类型校验，拒绝把 `"true"` 静默当作 `false`。
+- **P1 — 修复 `write` 写前 NUL 预检缺失与 `autoCommit` 先于 Gate 2 执行**：在 `encodeForWrite` 中统一前置拦截会产生二进制 NUL 的写入（覆盖 `write` 与 `apply_patch add`），并将 `writeEncodedLocked` 与 `apply_patch add` 改为 Gate 2 验证通过后才允许执行 `autoCommit`，彻底杜绝未校验或遭篡改字节进入 Git 历史。
+- **P1 — 修复 `autoCommit` 方括号路径通配误提交与失败时破坏部分暂存**：`src/journal.ts` 全部涉及路径的 Git 命令统一使用 `--literal-pathspecs`（修复 `motor[1].c` 误带入 `motor1.c`）；写前检测目标文件若已有用户部分暂存改动则跳过自动提交以保护原暂存区，并在提交或钩子失败时按 `ls-files --stage` 快照精确恢复暂存条目而不影响其它已暂存文件。
+- **P1 — 修复 CLI `--staged` 读工作树、中文路径漏检、`core.hooksPath` 忽略与分类器漂移**：重构 `tools/pi-charset-cli.mjs` 直接复用 `dist/` 同源核心；`check --staged` 改为 `git diff --cached --raw -z` + `git cat-file blob` 校验真实暂存区 stage-0 快照（完整支持中文及特殊文件名，并感知 `.gitattributes` 的 `text`/`eol`/`working-tree-encoding`）；`install-hook` 优先解析 `core.hooksPath` 再回退 `--git-common-dir`。
+- **P1 — 修复 `shell-guard.ts` 遇到单 `<` 输入重定向死循环**：补齐 `<`、`0<`、`<>`、`<<<` 与 `<(...)`/`>(...)` 进程替换解析（并递归检查进程替换内的命令）与不可破坏的循环推进不变量，`shellGuard: "off"` 提前短路返回。
+- **P1 — 修复 `apply_patch` Move 删源前并发窗口**：在删除源文件前再次复核 `lstat` 文件身份与精确字节，若移动窗口内源文件遭外部修改则保留外部版本并报告部分完成状态与可撤回批次号。
+- **P2 — 全面修复已知目标编码 Gate 2 误报、超长首行预算绕过、Pi `read` `outputSchema` 不匹配、`grep` 失败掩盖与 EUC-KR 漏搜、MCP JSON-RPC 韧性与 EOF 排空**：`verifyWritten` 在目标编码已知时不再重猜 UTF-8（消除 GBK `"漏"` `c2 a9` 误报）；统一 `sliceLinesBounded` 与 `formatLineRanges` 严格预算使 1 MiB 单行不再突破 50 KB 上限；对齐 Pi 1.4.0 `readOutputSchema`；显式传播 ripgrep 语法/执行错误并补齐零配置对 `EUC-KR`/`Big5`/`Shift_JIS`/`EUC-JP` 的正则与词搜索；为 MCP 补齐 JSON-RPC 2.0 信封校验、单请求异常隔离、`notifications/cancelled` 取消、有界请求队列与 EOF 输出排空。
+
+### 新增
+
+- 为 `charset_write` 与 `charset_edit` 增加请求级 `expectedVersion` 乐观并发版本锁（多 Agent 共享单 MCP 实例时防过期覆盖），并为 MCP 工具补齐机器可读 `structuredContent`（`applied`、`verified`、`committed`、`undoId`、`version`、`encoding`、`bom`、`eol`、`bytesOnDisk`）。
+- 新增 `pi-charset --version`、`pi-charset doctor`、`pi-charset explain <file>`、`mcp-config --help` / `--client cursor|windsurf` / `--local` 与严格的 CLI 参数校验。
+
 ## [0.1.6] - 2026-12-06
 
 ### 新增

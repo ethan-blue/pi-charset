@@ -30,7 +30,7 @@ interface CapturedTool {
     ctx?: { cwd?: string },
   ) => Promise<{
     content: { type: string; text?: string }[];
-    structuredContent?: { content: string; images?: unknown[] };
+    structuredContent?: string | { type: "image"; data: string; mimeType: string; note: string };
     details?: Record<string, unknown>;
   }>;
 }
@@ -73,20 +73,20 @@ describe("read native-Pi parity & edge interactions", () => {
     const p = join(root, "mod.c");
     writeFileSync(p, iconv.encode("int alpha() {\r\n  return 1; // 中文\r\n}\r\n", "GBK"));
 
-    // 1. Standard read with hashlines=true -> structuredContent matches annotated text (not stale pre-hashline text)
+    // 1. Standard read with hashlines=true -> structuredContent matches Pi's readOutputSchema (plain string)
     const rHash = await read.execute("r1", { file_path: p, hashlines: true });
     expect(rHash.content[0].text).toContain(`1:${lineHash("int alpha() {")}|int alpha() {`);
-    expect(rHash.structuredContent?.content).toBe(rHash.content.map((c) => c.text).join("\n"));
+    expect(rHash.structuredContent).toBe(rHash.content.map((c) => c.text).join("\n"));
 
-    // 2. outline=true -> returns structuredContent matching content
+    // 2. outline=true -> returns structuredContent string matching content
     const rOut = await read.execute("r2", { file_path: p, outline: true });
     expect(rOut.content[0].text).toContain("int alpha() {");
-    expect(rOut.structuredContent?.content).toBe(rOut.content[0].text);
+    expect(rOut.structuredContent).toBe(rOut.content[0].text);
 
     // 3. JSON-stringified ranges + hashlines=true -> coerced cleanly and structuredContent populated
     const rRng = await read.execute("r3", { file_path: p, ranges: "[[2,2]]", hashlines: true });
     expect(rRng.content[0].text).toContain(`2:${lineHash("  return 1; // 中文")}|  return 1; // 中文`);
-    expect(rRng.structuredContent?.content).toBe(rRng.content[0].text);
+    expect(rRng.structuredContent).toBe(rRng.content[0].text);
   });
 
   it("never hash-tags Pi's firstLineExceedsLimit truncation error when hashlines=true", async () => {
@@ -102,7 +102,7 @@ describe("read native-Pi parity & edge interactions", () => {
     expect(text.startsWith("[Line 1 is ")).toBe(true);
     expect(text).not.toMatch(/^1:[0-9a-f]{2}\|\[Line 1 is /);
     expect((res.details as { truncation?: { firstLineExceedsLimit?: boolean } })?.truncation?.firstLineExceedsLimit).toBe(true);
-    expect(res.structuredContent?.content).toBe(text);
+    expect(res.structuredContent).toBe(text);
   });
 
   it("resolves macOS curly-apostrophe and narrow-space AM/PM filename variants in resolveReadPathCompat", async () => {

@@ -122,8 +122,8 @@ export interface UndoneItem {
 }
 
 export type UndoResult =
-  | { ok: true; entry: JournalEntry; action: "restored" | "removed"; entries?: readonly UndoneItem[]; batchId?: number }
-  | { ok: false; reason: string; entry?: JournalEntry; batchId?: number; entries?: readonly UndoneItem[] };
+  | { ok: true; dryRun?: boolean; entry: JournalEntry; action: "restored" | "removed"; entries?: readonly UndoneItem[]; batchId?: number }
+  | { ok: false; dryRun?: boolean; reason: string; entry?: JournalEntry; batchId?: number; entries?: readonly UndoneItem[] };
 
 export interface UndoIoSeam {
   readonly atomicReplace?: (absPath: string, bytes: Buffer, expectedPrevRaw?: Buffer | null) => Promise<void>;
@@ -222,9 +222,10 @@ async function executeUndoEntries(
   scope: ReadScope,
   batchId?: number,
   io?: UndoIoSeam,
+  dryRun = false,
 ): Promise<UndoResult> {
   if (targets.length === 0) {
-    return { ok: false, ...(batchId !== undefined ? { batchId } : {}), reason: "本会话还没有可撤销的写入。" };
+    return { ok: false, ...(dryRun ? { dryRun: true } : {}), ...(batchId !== undefined ? { batchId } : {}), reason: "本会话还没有可撤销的写入。" };
   }
   // Lazy imports keep operations.ts free of a cycle back into this module.
   const ops = await import("./operations");
@@ -237,7 +238,21 @@ async function executeUndoEntries(
   return withPathLocks(targets.map((e) => e.absPath), async () => {
     const check = await verifyEntriesForUndo(targets);
     if (!check.ok) {
-      return { ok: false, entry: check.entry, ...(batchId !== undefined ? { batchId } : {}), reason: check.reason };
+      return { ok: false, ...(dryRun ? { dryRun: true } : {}), entry: check.entry, ...(batchId !== undefined ? { batchId } : {}), reason: check.reason };
+    }
+    if (dryRun) {
+      const planned: UndoneItem[] = targets.map((entry) => ({
+        entry,
+        action: entry.before === null ? "removed" : "restored",
+      }));
+      return {
+        ok: true,
+        dryRun: true,
+        entry: planned[0].entry,
+        action: planned[0].action,
+        entries: planned,
+        ...(batchId !== undefined ? { batchId } : {}),
+      };
     }
 
     const done: UndoneItem[] = [];
@@ -293,23 +308,23 @@ async function executeUndoEntries(
   });
 }
 
-/** Atomically revert every file operation belonging to one multi-file apply_patch batch. */
-export async function undoBatch(batchId: number, scope: ReadScope, io?: UndoIoSeam): Promise<UndoResult> {
+/** Atomically revert (or dry-run preview) every file operation belonging to one multi-file apply_patch batch. */
+export async function undoBatch(batchId: number, scope: ReadScope, io?: UndoIoSeam, dryRun = false): Promise<UndoResult> {
   const batchEntries: JournalEntry[] = [];
   for (let i = entries.length - 1; i >= 0; i--) {
     if (entries[i].batchId === batchId) batchEntries.push(entries[i]);
   }
   if (batchEntries.length === 0) {
-    return { ok: false, batchId, reason: `没有找到批次 B${batchId} 的写入记录。` };
+    return { ok: false, ...(dryRun ? { dryRun: true } : {}), batchId, reason: `没有找到批次 B${batchId} 的写入记录。` };
   }
-  return executeUndoEntries(batchEntries, scope, batchId, io);
+  return executeUndoEntries(batchEntries, scope, batchId, io, dryRun);
 }
 
-/** Revert a specific journal entry by its exact sequence ID. */
-export async function undoById(id: number, scope: ReadScope, io?: UndoIoSeam): Promise<UndoResult> {
+/** Revert (or dry-run preview) a specific journal entry by its exact sequence ID. */
+export async function undoById(id: number, scope: ReadScope, io?: UndoIoSeam, dryRun = false): Promise<UndoResult> {
   const entry = entries.find((e) => e.id === id);
-  if (!entry) return { ok: false, reason: `没有序号为 ${id} 的写入记录。` };
-  return executeUndoEntries([entry], scope, undefined, io);
+  if (!entry) return { ok: false, ...(dryRun ? { dryRun: true } : {}), reason: `没有序号为 ${id} 的写入记录。` };
+  return executeUndoEntries([entry], scope, undefined, io, dryRun);
 }
 
 async function findNewestByPath(target: string, cwd: string): Promise<JournalEntry | undefined> {
@@ -324,35 +339,41 @@ async function findNewestByPath(target: string, cwd: string): Promise<JournalEnt
 }
 
 /**
- * Undo the most recent write (or entire apply_patch batch), a named batch (`batch:<id>` / `b<id>`),
+ * Undo (or dry-run preview) the most recent write (or entire apply_patch batch), a named batch (`batch:<id>` / `b<id>`),
  * a specific entry (`#<id>` / `<id>`), or the most recent write to one path.
  * Guards mirror Aider's: any file changed, missing, symlinked, or read-only causes refusal without mutating disk.
  */
-export async function undoWrite(target: string | undefined, cwd: string, scope: ReadScope): Promise<UndoResult> {
+export async function undoWrite(
+  target: string | undefined,
+  cwd: string,
+  scope: ReadScope,
+  opts?: { dryRun?: boolean },
+): Promise<UndoResult> {
+  const dryRun = opts?.dryRun === true;
   if (!target) {
     const newest = entries.at(-1);
-    if (!newest) return { ok: false, reason: "本会话还没有可撤销的写入。" };
-    if (newest.batchId !== undefined) return undoBatch(newest.batchId, scope);
-    return executeUndoEntries([newest], scope);
+    if (!newest) return { ok: false, ...(dryRun ? { dryRun: true } : {}), reason: "本会话还没有可撤销的写入。" };
+    if (newest.batchId !== undefined) return undoBatch(newest.batchId, scope, undefined, dryRun);
+    return executeUndoEntries([newest], scope, undefined, undefined, dryRun);
   }
   const explicitBatch = /^batch:(\d+)$/i.exec(target);
-  if (explicitBatch) return undoBatch(Number(explicitBatch[1]), scope);
+  if (explicitBatch) return undoBatch(Number(explicitBatch[1]), scope, undefined, dryRun);
 
   const byHashId = /^#(\d+)$/.exec(target);
-  if (byHashId) return undoById(Number(byHashId[1]), scope);
+  if (byHashId) return undoById(Number(byHashId[1]), scope, undefined, dryRun);
 
   // Prefer an exact journaled file path before shorthand `b<id>` / bare `<id>` so files literally named
   // `b1` or `12` are never shadowed (explicit `batch:<id>` and `#<id>` always target IDs directly).
   const pathEntry = await findNewestByPath(target, cwd);
-  if (pathEntry) return executeUndoEntries([pathEntry], scope);
+  if (pathEntry) return executeUndoEntries([pathEntry], scope, undefined, undefined, dryRun);
 
   const shortBatch = /^b(\d+)$/i.exec(target);
-  if (shortBatch) return undoBatch(Number(shortBatch[1]), scope);
+  if (shortBatch) return undoBatch(Number(shortBatch[1]), scope, undefined, dryRun);
 
   const bareId = /^(\d+)$/.exec(target);
-  if (bareId) return undoById(Number(bareId[1]), scope);
+  if (bareId) return undoById(Number(bareId[1]), scope, undefined, dryRun);
 
-  return { ok: false, reason: `没有找到对 ${target} 的写入记录。` };
+  return { ok: false, ...(dryRun ? { dryRun: true } : {}), reason: `没有找到对 ${target} 的写入记录。` };
 }
 
 const workTreeDirs = new Map<string, boolean>();
@@ -397,36 +418,116 @@ async function insideWorkTree(dir: string): Promise<boolean> {
   return inside;
 }
 
-function git(dir: string, args: string[]): Promise<string> {
+function git(dir: string, args: string[], input?: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd: dir, windowsHide: true, timeout: 15000, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) reject(new Error((stderr || err.message).trim()));
-      else resolve(stdout);
-    });
+    const child = execFile(
+      "git",
+      args,
+      { cwd: dir, windowsHide: true, timeout: 15000, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) reject(new Error((stderr || err.message).trim()));
+        else resolve(stdout);
+      },
+    );
+    if (input !== undefined && child.stdin) {
+      child.stdin.end(input);
+    }
   });
 }
 
+export interface AutoCommitResult {
+  readonly committed: boolean;
+  readonly skippedReason?: string;
+  readonly error?: string;
+}
+
+interface SavedIndexEntry {
+  readonly mode: string;
+  readonly oid: string;
+  readonly stage: string;
+}
+
+async function readIndexStageEntries(topLevel: string, relatives: readonly string[]): Promise<Map<string, SavedIndexEntry>> {
+  const out = await git(topLevel, ["--literal-pathspecs", "ls-files", "-z", "--stage", "--", ...relatives]);
+  const map = new Map<string, SavedIndexEntry>();
+  for (const rec of out.split("\0")) {
+    if (!rec) continue;
+    const tab = rec.indexOf("\t");
+    if (tab === -1) continue;
+    const meta = rec.slice(0, tab).split(" ");
+    const file = rec.slice(tab + 1);
+    if (meta.length >= 3 && meta[2] === "0") {
+      map.set(file, { mode: meta[0], oid: meta[1], stage: meta[2] });
+    }
+  }
+  return map;
+}
+
+async function findPreStagedTargets(topLevel: string, relatives: readonly string[]): Promise<string[]> {
+  const out = await git(topLevel, ["--literal-pathspecs", "-c", "core.quotepath=false", "status", "--porcelain=v1", "-z", "--", ...relatives]);
+  const preStaged: string[] = [];
+  const parts = out.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry || entry.length < 4) continue;
+    const x = entry[0];
+    const file = entry.slice(3);
+    // Rename/copy entries consume an extra NUL-terminated source path.
+    if (x === "R" || x === "C") i++;
+    // Non-space, non-'?' index status means the user already staged changes on this target file.
+    if (x !== " " && x !== "?") {
+      preStaged.push(file);
+    }
+  }
+  return preStaged;
+}
+
+async function restoreIndexEntries(
+  topLevel: string,
+  relatives: readonly string[],
+  saved: Map<string, SavedIndexEntry>,
+): Promise<void> {
+  const toRemove: string[] = [];
+  const toRestore: string[] = [];
+  for (const rel of relatives) {
+    const prev = saved.get(rel);
+    if (!prev) {
+      toRemove.push(rel);
+    } else {
+      toRestore.push(`${prev.mode} ${prev.oid} 0\t${rel}\0`);
+    }
+  }
+  if (toRemove.length > 0) {
+    await git(topLevel, ["--literal-pathspecs", "rm", "--cached", "--quiet", "--ignore-unmatch", "--", ...toRemove]).catch(() => undefined);
+  }
+  if (toRestore.length > 0) {
+    await git(topLevel, ["update-index", "-z", "--index-info"], toRestore.join("")).catch(() => undefined);
+  }
+}
+
 /**
- * Opt-in Aider-style auto-commit: stage and commit only the file(s) this extension touched, with a path-limited
- * commit so the user's other staged work stays staged. Serialized per repo to avoid `.git/index.lock` races.
- * Failures become notices; the file write already succeeded.
+ * Opt-in Aider-style auto-commit: stage and commit only the exact literal file(s) this extension touched,
+ * preserving other staged work, skipping files that already have user-staged changes (partial staging),
+ * and restoring exact pre-commit index entries if git commit / pre-commit hooks fail.
+ * Serialized per repo to avoid `.git/index.lock` races. Failures become notices; the file write already succeeded.
  */
 export async function autoCommitBatch(
   absPaths: readonly string[],
   rule: ResolvedConfig | null,
   op: JournalOp | "patch",
   notify: (note: string) => void,
-): Promise<void> {
-  if (!rule?.autoCommit || absPaths.length === 0) return;
+): Promise<AutoCommitResult> {
+  if (!rule?.autoCommit || absPaths.length === 0) return { committed: false };
   const dir = path.dirname(absPaths[0]);
   try {
     if (!(await insideWorkTree(dir))) {
-      notify(`autoCommit 已启用，但 ${dir} 不在 git 工作树内，未提交。`);
-      return;
+      const msg = `autoCommit 已启用，但 ${dir} 不在 git 工作树内，未提交。`;
+      notify(msg);
+      return { committed: false, skippedReason: msg };
     }
     const rawTop = (await git(dir, ["rev-parse", "--show-toplevel"])).trim();
     const topLevel = await realpath(rawTop).catch(() => path.resolve(rawTop));
-    await withGitLock(topLevel, async () => {
+    return await withGitLock(topLevel, async (): Promise<AutoCommitResult> => {
       const relatives: string[] = [];
       const seen = new Set<string>();
       for (const p of absPaths) {
@@ -437,20 +538,44 @@ export async function autoCommitBatch(
           relatives.push(rel);
         }
       }
-      if (relatives.length === 0) return;
-      // `-A -- <paths>` stages additions, modifications, and deletions for ONLY the touched paths.
-      await git(topLevel, ["add", "-A", "--", ...relatives]);
+      if (relatives.length === 0) return { committed: false };
+
+      // Protect user's existing partial/manual staging on any target path: never silently overwrite or swallow it.
+      const preStaged = await findPreStagedTargets(topLevel, relatives);
+      if (preStaged.length > 0) {
+        const msg = `autoCommit 已跳过（文件已存在用户暂存改动，已保留原暂存区未修改）：${preStaged.join(", ")}`;
+        notify(msg);
+        return { committed: false, skippedReason: msg };
+      }
+
+      const savedIndex = await readIndexStageEntries(topLevel, relatives);
+      // `--literal-pathspecs` prevents glob expansion on filenames containing `[` `]` `*` `?`.
+      await git(topLevel, ["--literal-pathspecs", "add", "-A", "--", ...relatives]);
       const subject = relatives.length === 1
         ? `pi-charset: ${op} ${relatives[0]}`
         : `pi-charset: ${op} ${relatives.length} files (${relatives.slice(0, 3).join(", ")}${relatives.length > 3 ? ", ..." : ""})`;
-      await git(topLevel, ["commit", "-q", "-m", subject, "--", ...relatives]);
+      try {
+        await git(topLevel, ["--literal-pathspecs", "commit", "-q", "-m", subject, "--", ...relatives]);
+        return { committed: true };
+      } catch (commitErr) {
+        // Commit/hook failed: restore target index entries cleanly without touching other staged files or working tree.
+        await restoreIndexEntries(topLevel, relatives, savedIndex);
+        throw commitErr;
+      }
     });
   } catch (error) {
-    notify(`autoCommit 提交 ${absPaths.length === 1 ? path.basename(absPaths[0]) : `${absPaths.length} 个文件`} 失败：${(error as Error).message}`);
+    const errMsg = (error as Error).message;
+    notify(`autoCommit 提交 ${absPaths.length === 1 ? path.basename(absPaths[0]) : `${absPaths.length} 个文件`} 失败（磁盘写入已成功，暂存区已恢复）：${errMsg}`);
+    return { committed: false, error: errMsg };
   }
 }
 
-export async function autoCommit(absPath: string, rule: ResolvedConfig | null, op: JournalOp, notify: (note: string) => void): Promise<void> {
+export async function autoCommit(
+  absPath: string,
+  rule: ResolvedConfig | null,
+  op: JournalOp,
+  notify: (note: string) => void,
+): Promise<AutoCommitResult> {
   return autoCommitBatch([absPath], rule, op, notify);
 }
 

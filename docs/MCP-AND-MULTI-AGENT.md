@@ -7,8 +7,8 @@ When a team maintains a permanent legacy-encoded codebase (such as GBK embedded 
 `pi-charset` solves this with **one shared core, two runtime form factors, and one Git commit gate** reading the same repository `.pi-charset.json`:
 
 1. **Native Pi Extension (`src/index.ts`)**: Runs in-process with zero MCP overhead and full `shellGuard` interception.
-2. **Same-Core Stdio MCP Server (`pi-charset-mcp`)**: Exposes the exact same deterministic byte classifier, Gate 1/2/3 write protection, SHA-1 read baselines, Windows atomic retry replacement, 4 edit modes, multi-file `apply_patch`, multi-encoding `grep`, controlled EOL/encoding repair, and session undo to **Codex**, **Antigravity**, **Claude Code**, and **Cursor** — with **zero external MCP SDK dependencies** and **no Pi installation required**.
-3. **Git Pre-Commit Encoding Gate (`pi-charset install-hook`)**: Blocks any commit that introduces damaged bytes, mixed CRLF/LF, or encoding drift even if an agent bypasses tools via shell commands.
+2. **Same-Core Stdio MCP Server (`pi-charset-mcp`)**: Ships compiled standard ESM in `dist/` (runs cleanly when installed inside `node_modules/pi-charset/` with **no external MCP SDK dependencies** and **optional Pi peer dependencies** so standalone installs do not pull in Pi). Exposes the exact same deterministic byte classifier, Gate 1/2/3 write protection, SHA-1 baselines & request-level `expectedVersion` concurrency, Windows atomic retry replacement, 4 edit modes, multi-file `apply_patch`, multi-encoding `grep`, bounded views, controlled EOL/encoding repair, and zero-side-effect dry-run undo to **Codex**, **Antigravity**, **Claude Code**, **Cursor**, and **Windsurf**.
+3. **Git Pre-Commit Encoding Gate (`pi-charset install-hook`)**: Runs on the exact same compiled core (`dist/`), inspects actual Git index stage-0 blobs (`--staged`, handling Chinese/special paths via `-z` and honoring `.gitattributes` + `core.hooksPath`), and blocks damaged bytes, mixed CRLF/LF, or encoding drift before they enter Git history.
 
 ---
 
@@ -22,9 +22,10 @@ Print ready-to-paste snippets or one-command installs:
 
 ```bash
 npx pi-charset mcp-config --client codex
-npx pi-charset mcp-config --client codex --encoding GBK --eol CRLF --prefer-legacy
+npx pi-charset mcp-config --client cursor --local
 npx pi-charset mcp-config --client antigravity
 npx pi-charset mcp-config --client claude
+npx pi-charset doctor
 ```
 
 ### Codex (one-command CLI or `~/.codex/config.toml`)
@@ -64,21 +65,25 @@ All 7 tools share one in-memory session `ReadScope` (SHA-1 read baselines + boun
 
 | Tool | Purpose |
 | --- | --- |
-| `charset_read` | Encoding-safe read with `outline`, `ranges`, `offset`/`limit`, `hashlines`, and SHA-1 baseline recording |
-| `charset_write` | Full-file write through Gate 1/2/3, atomic Windows retry replace, SHA-1 conflict check, and undo |
-| `charset_edit` | Exact edit supporting `edits` (S/R), `hashlines`, `patch`, and `wholeFile` (returns updated Hashline anchors) |
-| `charset_apply_patch` | Atomic pre-validated multi-file patch (`*** Begin Patch`, Aider S/R, or unified diff) with batch undo |
-| `charset_grep` | Multi-encoding ripgrep (`UTF-8`, `GB18030`, `GBK`, `Big5`, `Shift_JIS`, `EUC-KR`, `EUC-JP`, `UTF-16`) |
+| `charset_read` | Encoding-safe read with `outline`, `ranges`, `offset`/`limit`, `hashlines`, strict byte budgets (including single giant lines), and SHA-1 `version` in `structuredContent` |
+| `charset_write` | Full-file write through Gate 1/2/3 (pre-write NUL guard, Gate 2 before `autoCommit`), optional `expectedVersion`, atomic Windows retry, undo, and structured status (`applied`/`verified`/`committed`/`undoId`/`version`/`encoding`/`eol`/`bytesOnDisk`) |
+| `charset_edit` | Exact edit supporting `edits` (S/R), `hashlines`, `patch`, and `wholeFile` with optional `expectedVersion`, updated anchors, and structured status |
+| `charset_apply_patch` | Pre-validated multi-file patch (`*** Begin Patch`, Aider S/R, unified diff) with deadlock-free path locks, move source re-verification before unlink, and batch undo |
+| `charset_grep` | Multi-encoding ripgrep (`UTF-8`, `GB18030`, `GBK`, `Big5`, `Shift_JIS`, `EUC-KR`, `EUC-JP`, `UTF-16`) with explicit failure propagation (`isError: true` on invalid regex) |
 | `charset_check` | Read-only file rule trace (`path` provided) or workspace health scan (`path` omitted) |
-| `charset_fix` | Controlled `normalize_eol`, `auto_fix_eol`, `convert`, and `undo` without touching shell scripts |
+| `charset_fix` | Controlled `normalize_eol`, `auto_fix_eol`, `convert`, and `undo` (with zero-side-effect `dryRun: true` preview) without touching shell scripts |
 
 ---
 
-## 3. Locking Down Short GBK Headers (`preferSourceOverUtf8`)
+## 3. Understanding Encoding Policies & `--prefer-legacy` (`preferSourceOverUtf8`)
 
-In rare cases, a very short BOM-less GBK file (for example a tiny `.h` header containing only a few Chinese characters whose bytes happen to satisfy 3-byte UTF-8 grammar) can pass strict `isUtf8` before GBK round-trip testing.
+Keep three distinct policy concepts clear when configuring a repository:
 
-In strictly GBK-locked source trees, set `"preferSourceOverUtf8": true` on the root or per-directory override in `.pi-charset.json`:
+- **Preserve**: Existing files keep their detected encoding, BOM, and line endings by default (`protectUtf8: true` preserves UTF-8 files).
+- **Default**: `--encoding` / `sourceEncoding` and `--eol` / `newFileLineEnding` choose the encoding/EOL for new files, pure-ASCII files, or tie-breaking when no stronger byte evidence exists.
+- **Force**: Per-pattern `"force": true` in `.pi-charset.json` explicitly mandates an encoding (required for single-byte codepages like `windows-1252`).
+
+> **Scope `--prefer-legacy` / `preferSourceOverUtf8` carefully on mixed repos**: Whenever BOM-less UTF-8 bytes also decode losslessly as GBK (for example `# 你好` in UTF-8 is also valid GBK bytes `# 浣犲ソ`), `preferSourceOverUtf8: true` resolves the overlap in favor of GBK. For mixed repos containing both legacy C/H files and UTF-8 Markdown/JSON docs, scope `"preferSourceOverUtf8": true` to legacy source overrides (e.g. `src/**/*.c`, `include/**/*.h`) and keep `docs/**` / `*.md` / `*.json` on UTF-8, rather than passing `--prefer-legacy` globally.
 
 ```jsonc
 {
@@ -90,22 +95,25 @@ In strictly GBK-locked source trees, set `"preferSourceOverUtf8": true` on the r
   "transcodeBash": "auto",
   "newFileLineEnding": "CRLF",
   "overrides": [
-    { "pattern": "docs/**", "encoding": "UTF-8", "preferSourceOverUtf8": false, "newFileLineEnding": "LF" }
+    { "pattern": "docs/**", "encoding": "UTF-8", "preferSourceOverUtf8": false, "newFileLineEnding": "LF" },
+    { "pattern": "*.{md,json}", "encoding": "UTF-8", "preferSourceOverUtf8": false, "newFileLineEnding": "LF" }
   ]
 }
 ```
 
-Files carrying a UTF-8 BOM or non-GBK UTF-8 sequences continue to classify safely as UTF-8, while BOM-less files whose bytes are valid GBK stay locked as GBK.
-
 ---
 
-## 4. Parallel Multi-Agent Workflow (`git worktree` + Pre-Commit Gate)
+## 4. Parallel Multi-Agent Workflow (`expectedVersion`, `git worktree` & Pre-Commit Gate)
 
-1. **Isolate concurrent agents with `git worktree`**: Give Pi, Codex, and Antigravity separate worktrees (for example main checkout for Keil + Pi, secondary worktree for Codex/Antigravity) so concurrent edits never collide on SHA-1 read baselines.
-2. **Install the Git pre-commit hard gate once** (automatically shared across all worktrees via `git rev-parse --git-common-dir`):
+Know what each safety layer guarantees:
+
+- **Request-level `expectedVersion`**: Pass the SHA-1 `version` returned by `charset_read` (or `"absent"` for new files) to `charset_write` / `charset_edit`. Even when two logical agents share one MCP process, a stale writer is rejected with `[STALE_VERSION; not_applied]` instead of overwriting the other agent's edit.
+- **Atomic temp-file rename + in-process path locks**: Prevents torn reads and serializes concurrent calls within one process; it is not a cross-process OS mutex against arbitrary external editors.
+- **Isolate concurrent agents with `git worktree`**: Give Pi, Codex, and Antigravity separate worktrees (e.g. main checkout for Keil + Pi, secondary worktree for Codex/Antigravity) so parallel writers never collide.
+- **Install the Git pre-commit hard gate once** (honors `core.hooksPath` and automatically shares across linked worktrees via `git rev-parse --git-common-dir`):
 
 ```bash
 npx pi-charset install-hook --strict-eol
 ```
 
-3. **Declare agent rules in project `AGENTS.md` / `GEMINI.md`**: Instruct Codex and Antigravity to always use `pi-charset` MCP tools (`charset_read`, `charset_edit`, `charset_apply_patch`, `charset_write`, `charset_grep`, `charset_fix`) for source files and never use shell redirects, `Set-Content`, `iconv`, or `python -c` to rewrite source files.
+- **Declare agent rules in project `AGENTS.md` / `GEMINI.md`**: MCP `instructions` guide tool choice but cannot disable host-native tools on their own; instruct Codex and Antigravity explicitly to use `pi-charset` MCP tools for source files and keep the Git `pre-commit` hook active as the final gate.

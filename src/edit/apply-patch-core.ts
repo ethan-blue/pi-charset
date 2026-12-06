@@ -36,6 +36,9 @@ export interface ApplyPatchFileResult {
 export interface ApplyPatchDetails {
   readonly files: readonly ApplyPatchFileResult[];
   readonly batchId?: number;
+  readonly committed?: boolean;
+  readonly commitSkippedReason?: string;
+  readonly commitError?: string;
 }
 
 type PreparedPatchOp =
@@ -197,11 +200,11 @@ export async function executeApplyPatch(
           await atomicReplace(item.absPath, bytes, null, undefined, signal);
           await recordWrite(item.absPath, null, bytes, "add", batchId);
           committedLabels.push(`A ${item.displayPath}`);
-          trackCommit(plan.rule, item.absPath);
           if (plan.rule && plan.rule.verifyWrite !== false) {
             const problem = await verifyWritten(item.absPath, bytes, text, g1.encoding, plan.rule, bomLen, provenLossless);
             if (problem) throw new EditError("VERIFY_FAILED", `Post-write verification failed for ${item.displayPath}: ${problem}`, "unknown");
           }
+          trackCommit(plan.rule, item.absPath);
           afterWrite(item.absPath, bytes, scope, item.key, epoch);
           results.push({ action: "added", path: item.displayPath });
           summaryLines.push(`A ${item.displayPath}`);
@@ -232,6 +235,25 @@ export async function executeApplyPatch(
           afterWrite(item.destAbsPath, bytes, scope, item.destKey, epoch);
           const destLabelIdx = committedLabels.length;
           committedLabels.push(`A ${item.moveToDisplay}`);
+          // Re-verify source identity and exact bytes immediately before unlinking so an external edit
+          // that landed while writing the destination is never silently deleted.
+          const srcStatBeforeUnlink = await lstat(item.absPath).catch(() => null);
+          const srcBytesBeforeUnlink =
+            srcStatBeforeUnlink &&
+            srcStatBeforeUnlink.isFile() &&
+            !srcStatBeforeUnlink.isSymbolicLink() &&
+            srcStatBeforeUnlink.nlink === 1 &&
+            srcStatBeforeUnlink.dev === snapshot.identity.dev &&
+            srcStatBeforeUnlink.ino === snapshot.identity.ino
+              ? await readFile(item.absPath).catch(() => null)
+              : null;
+          if (!srcBytesBeforeUnlink?.equals(snapshot.raw)) {
+            throw new EditError(
+              "STALE_PLAN",
+              `Source file changed externally during move; preserved modified source ${item.displayPath} without deleting it.`,
+              "unknown",
+            );
+          }
           await unlink(item.absPath);
           await recordWrite(item.absPath, snapshot.raw, null, "delete", batchId);
           committedLabels[destLabelIdx] = `R ${item.displayPath} -> ${item.moveToDisplay}`;
@@ -256,8 +278,9 @@ export async function executeApplyPatch(
       throw error;
     }
 
+    let commitRes: { committed: boolean; skippedReason?: string; error?: string } = { committed: false };
     if (autoCommitPaths.length > 0 && autoCommitRule) {
-      await autoCommitBatch(autoCommitPaths, autoCommitRule, "patch", (note) => pushEncodingNote(autoCommitPaths[0], note));
+      commitRes = await autoCommitBatch(autoCommitPaths, autoCommitRule, "patch", (note) => pushEncodingNote(autoCommitPaths[0], note));
     }
 
     const collectedNotes: string[] = [];
@@ -269,7 +292,13 @@ export async function executeApplyPatch(
     const suffix = notesToSuffix(collectedNotes);
     return {
       text: `Applied patch to ${results.length} file(s):\n${summaryLines.join("\n")}${suffix}`,
-      details: { files: results, ...(committedLabels.length > 0 ? { batchId } : {}) },
+      details: {
+        files: results,
+        ...(committedLabels.length > 0 ? { batchId } : {}),
+        committed: commitRes.committed,
+        ...(commitRes.skippedReason ? { commitSkippedReason: commitRes.skippedReason } : {}),
+        ...(commitRes.error ? { commitError: commitRes.error } : {}),
+      },
     };
   });
 }

@@ -38,9 +38,9 @@ it.skipIf(!findRg())("reports rg syntax failures and honors an expired deadline"
   try {
     writeFileSync(join(root, "sample.txt"), "NEEDLE\n");
     const grep = createEncodingGrepDefinition(root);
-    const bad = await grep.execute("bad", {pattern: "("}, undefined, undefined, undefined as never);
-    expect(bad.details?.searchedWith).toEqual([]);
-    expect(bad.details?.skippedPasses?.length).toBeGreaterThan(0);
+    await expect(grep.execute("bad", {pattern: "("}, undefined, undefined, undefined as never)).rejects.toThrow(/regex parse error/i);
+
+
     const deadline = AbortSignal.timeout(1);
     await new Promise<void>(resolve => deadline.addEventListener("abort", () => resolve(), {once: true}));
     const stopped = await grep.execute("deadline", {pattern: "NEEDLE"}, deadline, undefined, undefined as never);

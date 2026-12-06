@@ -48,15 +48,18 @@ const powerShellHost = piHost as typeof piHost & {
 type AnyText = { type: "text"; text: string };
 type AnyContentPart = AnyText | { type: "image"; data: string; mimeType: string };
 
-/** Mirror Pi's native `toReadOutput` so programmatic/codemode callers always receive up-to-date `structuredContent`. */
-function toReadStructuredContent(content: readonly AnyContentPart[]): { content: string; images?: { data: string; mimeType: string }[] } {
+/** Mirror Pi's native `toReadOutput` / `readOutputSchema` (`string | { type: "image", data, mimeType, note }`). */
+function toReadStructuredContent(
+  content: readonly AnyContentPart[],
+): string | { type: "image"; data: string; mimeType: string; note: string } {
   const texts: string[] = [];
-  const images: { data: string; mimeType: string }[] = [];
+  let image: { data: string; mimeType: string } | undefined;
   for (const part of content) {
     if (part.type === "text") texts.push(part.text);
-    else if (part.type === "image") images.push({ data: part.data, mimeType: part.mimeType });
+    else if (part.type === "image" && !image) image = { data: part.data, mimeType: part.mimeType };
   }
-  return images.length > 0 ? { content: texts.join("\n"), images } : { content: texts.join("\n") };
+  const joined = texts.join("\n");
+  return image ? { type: "image", data: image.data, mimeType: image.mimeType, note: joined } : joined;
 }
 
 function aliasFilePath(raw: unknown): Record<string, unknown> | undefined {

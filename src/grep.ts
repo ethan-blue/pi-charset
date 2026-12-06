@@ -52,9 +52,17 @@ export function createEncodingGrepDefinition(cwd: string): ToolDefinition<typeof
       if (!res) {
         return builtin.execute(toolCallId, params, signal, onUpdate, ctx);
       }
+      if (res.status === "failed") {
+        throw new Error(res.error || res.text);
+      }
       return {
         content: [{ type: "text", text: res.text }],
-        details: { ...res.details, searchedWith: res.searchedWith, skippedPasses: res.skippedPasses },
+        details: {
+          ...res.details,
+          searchedWith: res.searchedWith,
+          skippedPasses: res.skippedPasses,
+          ...(res.failedPasses.length ? { failedPasses: res.failedPasses } : {}),
+        },
       };
     },
     renderCall: builtin.renderCall,

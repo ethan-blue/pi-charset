@@ -1,6 +1,6 @@
 {
   "name": "pi-charset",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Encoding-aware read, write, edit, and grep extension for Pi",
   "type": "module",
   "license": "MIT",
@@ -38,6 +38,7 @@
     "pi-charset-mcp": "./tools/pi-charset-mcp.mjs"
   },
   "files": [
+    "dist",
     "src",
     "skills",
     "prompts",
@@ -61,11 +62,12 @@
     "access": "public"
   },
   "scripts": {
+    "build": "node tools/build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "check:release": "node tools/check-release.mjs",
-    "verify": "npm run typecheck && npm run test && npm run check:release",
+    "verify": "npm run build && npm run typecheck && npm run test && npm run check:release",
     "fixtures": "node test/fixtures/gen.ts",
     "scan": "node tools/scan-encoding.mjs",
     "check:encoding": "node tools/pi-charset-cli.mjs check",
@@ -77,6 +79,12 @@
     "@earendil-works/pi-coding-agent": ">=0.84.0",
     "@earendil-works/pi-tui": ">=0.84.0",
     "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-ai": { "optional": true },
+    "@earendil-works/pi-coding-agent": { "optional": true },
+    "@earendil-works/pi-tui": { "optional": true },
+    "typebox": { "optional": true }
   },
   "dependencies": {
     "iconv-lite": "^0.6.3",

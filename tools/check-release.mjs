@@ -5,8 +5,9 @@
 // 3. Verifies matching release sections exist in both CHANGELOG.md and CHANGELOG.zh-CN.md.
 // 4. Verifies all relative Markdown links across root and docs/**/*.md resolve on disk.
 // 5. Verifies npm pack --dry-run contents against required and forbidden file patterns.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -201,9 +202,16 @@ if (!skipPack) {
       "CHANGELOG.md",
       "CHANGELOG.zh-CN.md",
       "src/index.ts",
+      "dist/mcp/server.js",
+      "dist/config.js",
+      "dist/encoding/classify.js",
+      "dist/operations.js",
+      "dist/grep-core.js",
       "skills/charset-rules/SKILL.md",
       "prompts/charset-setup.md",
       "tools/scan-encoding.mjs",
+      "tools/pi-charset-cli.mjs",
+      "tools/pi-charset-mcp.mjs",
     ];
     for (const req of requiredFiles) {
       if (!files.has(req)) {
@@ -215,12 +223,98 @@ if (!skipPack) {
         packed.startsWith("test/") ||
         packed.startsWith(".") ||
         packed.endsWith(".tmp") ||
+        packed === "tools/build.mjs" ||
         packed === "tools/check-release.mjs" ||
         packed === "tools/sync-version.mjs" ||
         packed === "tools/extract-changelog.mjs"
       ) {
         fail(`npm pack tarball includes unexpected internal/test file: ${packed}`);
       }
+    }
+
+    // 6. Real installed-tarball smoke test inside an isolated `node_modules/pi-charset/` (no Pi peers present).
+    // Catches Node's ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING and accidental Pi runtime imports before release.
+    const tmpSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "pi-charset-pack-gate-"));
+    try {
+      const packArgs = ["pack", "--pack-destination", tmpSandbox, "--json"];
+      const packOut = npmCli
+        ? execFileSync(process.execPath, [npmCli, ...packArgs], { cwd: root, encoding: "utf-8", windowsHide: true })
+        : execFileSync("npm", packArgs, { cwd: root, encoding: "utf-8", shell: process.platform === "win32", windowsHide: true });
+      const tgzName = JSON.parse(packOut)[0]?.filename;
+      if (!tgzName) throw new Error("npm pack returned no filename");
+      const tgzPath = path.join(tmpSandbox, tgzName);
+      const installedPkg = path.join(tmpSandbox, "node_modules", "pi-charset");
+      fs.mkdirSync(installedPkg, { recursive: true });
+      execFileSync("tar", ["-xzf", tgzPath, "-C", installedPkg, "--strip-components=1"], { windowsHide: true });
+
+      // Copy ONLY declared direct runtime dependencies (and their transitive deps) — ZERO Pi peer packages.
+      const runtimeDeps = new Set();
+      const collectDeps = (depName) => {
+        if (runtimeDeps.has(depName)) return;
+        const depDir = path.join(root, "node_modules", depName);
+        if (!fs.existsSync(depDir)) return;
+        runtimeDeps.add(depName);
+        try {
+          const dp = JSON.parse(fs.readFileSync(path.join(depDir, "package.json"), "utf8"));
+          for (const sub of Object.keys(dp.dependencies ?? {})) collectDeps(sub);
+        } catch { /* ignore */ }
+      };
+      for (const dep of Object.keys(pkg.dependencies ?? {})) collectDeps(dep);
+      for (const dep of runtimeDeps) {
+        const srcDep = path.join(root, "node_modules", dep);
+        const dstDep = path.join(tmpSandbox, "node_modules", dep);
+        fs.mkdirSync(path.dirname(dstDep), { recursive: true });
+        fs.symlinkSync(srcDep, dstDep, process.platform === "win32" ? "junction" : "dir");
+      }
+
+      // Create a GBK + CRLF fixture outside the repo and run real stdio MCP initialize -> tools/list -> read -> edit -> write.
+      const workDir = path.join(tmpSandbox, "work");
+      fs.mkdirSync(workDir, { recursive: true });
+      const gbkBytes = Buffer.from([
+        0x2f, 0x2f, 0x20, 0xb5, 0xe7, 0xbb, 0xfa, 0x0d, 0x0a, // "// 电机\r\n" in GBK
+        0x69, 0x6e, 0x74, 0x20, 0x78, 0x20, 0x3d, 0x20, 0x31, 0x3b, 0x0d, 0x0a, // "int x = 1;\r\n"
+      ]);
+      const sampleFile = path.join(workDir, "motor.c");
+      fs.writeFileSync(sampleFile, gbkBytes);
+
+      const mcpBin = path.join(installedPkg, "tools", "pi-charset-mcp.mjs");
+      const rpcInput = [
+        JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "release-gate", version: "1.0" } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+        JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "charset_read", arguments: { path: "motor.c" } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "charset_edit", arguments: { path: "motor.c", edits: [{ oldText: "int x = 1;", newText: "int x = 2;" }] } } }),
+        JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "charset_write", arguments: { path: "new.c", content: "// 电机\nint y = 3;\n" } } }),
+      ].join("\n") + "\n";
+
+      const run = spawnSync(process.execPath, [mcpBin, "--cwd", workDir], {
+        input: rpcInput,
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 15000,
+      });
+      if (run.status !== 0) {
+        throw new Error(`Installed node_modules MCP exited with status ${run.status}: ${run.stderr}`);
+      }
+      const replies = run.stdout.trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l));
+      if (replies.length !== 5) throw new Error(`Expected 5 MCP JSON-RPC responses, got ${replies.length}`);
+      if (replies[0].result?.serverInfo?.version !== pkg.version) throw new Error("MCP initialize version mismatch");
+      if (!Array.isArray(replies[1].result?.tools) || replies[1].result.tools.length < 7) throw new Error("MCP tools/list incomplete");
+      if (!replies[2].result?.content?.[0]?.text?.includes("电机")) throw new Error("MCP charset_read failed to decode GBK");
+      if (replies[3].result?.isError || replies[4].result?.isError) throw new Error(`MCP write/edit failed: ${JSON.stringify([replies[3], replies[4]])}`);
+      const expectedEdited = Buffer.from([
+        0x2f, 0x2f, 0x20, 0xb5, 0xe7, 0xbb, 0xfa, 0x0d, 0x0a,
+        0x69, 0x6e, 0x74, 0x20, 0x78, 0x20, 0x3d, 0x20, 0x32, 0x3b, 0x0d, 0x0a,
+      ]);
+      if (!fs.readFileSync(sampleFile).equals(expectedEdited)) {
+        throw new Error("Installed MCP charset_edit did not preserve exact GBK+CRLF bytes");
+      }
+      const cliBin = path.join(installedPkg, "tools", "pi-charset-cli.mjs");
+      const cliRun = spawnSync(process.execPath, [cliBin, "check", "--json", workDir], { encoding: "utf8", windowsHide: true, timeout: 10000 });
+      if (cliRun.status !== 0) {
+        throw new Error(`Installed node_modules CLI check failed (${cliRun.status}): ${cliRun.stderr || cliRun.stdout}`);
+      }
+    } finally {
+      fs.rmSync(tmpSandbox, { recursive: true, force: true });
     }
   } catch (e) {
     fail(`npm pack --dry-run failed: ${e.message}`);

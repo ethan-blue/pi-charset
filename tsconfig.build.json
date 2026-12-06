@@ -1,0 +1,36 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "noEmit": false,
+    "outDir": "dist",
+    "rootDir": "src",
+    "declaration": false,
+    "sourceMap": false,
+    "types": ["node"]
+  },
+  "include": [
+    "src/version.ts",
+    "src/path-key.ts",
+    "src/notify.ts",
+    "src/config.ts",
+    "src/resolve.ts",
+    "src/journal.ts",
+    "src/operations.ts",
+    "src/maintenance.ts",
+    "src/read-view.ts",
+    "src/grep-core.ts",
+    "src/encoding/**/*.ts",
+    "src/edit/paths.ts",
+    "src/edit/plan.ts",
+    "src/edit/hashline.ts",
+    "src/edit/patch.ts",
+    "src/edit/diagnostics.ts",
+    "src/edit/apply-patch-core.ts",
+    "src/mcp/**/*.ts"
+  ]
+}

@@ -71,6 +71,7 @@ function parseShellSegments(command: string): { segments: ShellSegment[]; nested
 
     // Parse one line/segment until an unquoted command separator or newline.
     while (i < len) {
+      const loopStart = i;
       const c = command[i];
       if (c === " " || c === "\t" || c === "\r") {
         i++;
@@ -95,6 +96,25 @@ function parseShellSegments(command: string): { segments: ShellSegment[]; nested
       // Line comment only starts at token boundary.
       if (c === "#") {
         while (i < len && command[i] !== "\n") i++;
+        continue;
+      }
+      // Process substitution `<(...)` or `>(...)`: inspect nested command and advance past closing `)`.
+      if ((c === "<" || c === ">") && command[i + 1] === "(") {
+        const inner = readBalancedSubshell(command, i + 2);
+        if (inner) {
+          nested.push(inner.body);
+          tokens.push({ text: command.slice(i, inner.end), quoted: false });
+          i = inner.end;
+        } else {
+          tokens.push({ text: command.slice(i, i + 2), quoted: false });
+          i += 2;
+        }
+        continue;
+      }
+      // Here-string (`<<<`).
+      if (c === "<" && command[i + 1] === "<" && command[i + 2] === "<") {
+        tokens.push({ text: "<<<", quoted: false });
+        i += 3;
         continue;
       }
       // Unquoted heredoc operators (`<<` / `<<-`).
@@ -125,6 +145,19 @@ function parseShellSegments(command: string): { segments: ShellSegment[]; nested
           tokens.push({ text: delim, quoted: dQuoted });
           heredocDelims.push({ delim, stripTabs });
         }
+        continue;
+      }
+      // Unquoted input / read-write redirection (`<`, `<>`, `<&`, `0<`, `3<&0`, etc.).
+      if (c === "<" || (/[0-9]/.test(c) && command[i + 1] === "<")) {
+        let p = c === "<" ? i + 1 : i + 2;
+        if (command[p] === "&" || command[p] === ">") {
+          p++;
+          if (command[p - 1] === "&") {
+            while (p < len && /[0-9-]/.test(command[p])) p++;
+          }
+        }
+        tokens.push({ text: command.slice(i, p), quoted: false });
+        i = p;
         continue;
       }
       // Unquoted output redirection (`>`, `>>`, `1>`, `1>>`, ignore `2>`, `&>`, `>&`).
@@ -223,6 +256,8 @@ function parseShellSegments(command: string): { segments: ShellSegment[]; nested
       if (buf.length > 0 || startedQuoted) {
         tokens.push({ text: buf, quoted });
       }
+      // Unbreakable progress guard: no malformed syntax or unrecognized metacharacter can ever hang the parser.
+      if (i === loopStart) i++;
     }
 
     // Consume heredoc body lines so data inside `<<EOF ... EOF` is never misparsed as shell commands.
@@ -568,10 +603,12 @@ function isLegacyEncodedFile(absPath: string): boolean {
  *   while staying transparent in pure UTF-8 workspaces.
  */
 export async function evaluateShellGuard(command: string, cwd: string): Promise<ShellGuardVerdict> {
+  const found = await findNearestConfig(cwd);
+  if (found && found.config.shellGuard === "off") return { action: "allow" };
+
   const hazard = detectShellEncodingHazard(command);
   if (!hazard) return { action: "allow" };
 
-  const found = await findNearestConfig(cwd);
   let mode: ShellGuardMode | null = null;
   const resolvedTargets = hazard.targets.map((t) => {
     try { return resolveEditPath(t, cwd); } catch { return path.resolve(cwd, t); }

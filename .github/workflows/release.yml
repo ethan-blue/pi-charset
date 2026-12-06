@@ -37,6 +37,7 @@ jobs:
           cache: npm
 
       - run: npm ci
+      - run: npm run build
       - run: node tools/check-release.mjs --tag ${{ github.ref_name }}
       - run: npm run typecheck
       - run: npm test
@@ -67,6 +68,7 @@ jobs:
           node -e 'const [maj,min]=process.argv[1].split(".").map(Number); process.exit(maj>11||(maj===11&&min>=6)?0:1)' "$(npm --version)" || npm install -g npm@^11.6.0
 
       - run: npm ci
+      - run: npm run build
       - run: npm publish --provenance --access public --tag "$RELEASE_CHANNEL"
 
   github-release:
@@ -85,6 +87,7 @@ jobs:
           cache: npm
 
       - run: npm ci
+      - run: npm run build
 
       - name: Build tarball and release notes
         run: |
