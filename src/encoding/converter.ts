@@ -199,9 +199,18 @@ export function charListMessage(chars: string[]): string {
   return chars.map((c) => `${c} U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`).join(", ");
 }
 
-// Common LLM typographic characters that frequently fail Gate 1 in legacy CJK/single-byte files, mapped to ASCII-safe equivalents.
+// Common LLM typographic characters and status symbols that frequently fail Gate 1 in legacy CJK/single-byte files.
 const TYPO_SUGGESTIONS: Readonly<Record<number, string>> = {
   0x00a0: " ",
+  0x200b: "",
+  0x00a9: "(C)",
+  0x00ae: "(R)",
+  0x00b0: "deg",
+  0x00b1: "+/-",
+  0x00ab: '"',
+  0x00bb: '"',
+  0x00d7: "x",
+  0x00f7: "/",
   0x2013: "-",
   0x2014: "--",
   0x2018: "'",
@@ -210,21 +219,35 @@ const TYPO_SUGGESTIONS: Readonly<Record<number, string>> = {
   0x201d: '"',
   0x2022: "-",
   0x2026: "...",
+  0x2039: "'",
+  0x203a: "'",
+  0x2122: "(TM)",
   0x2190: "<-",
   0x2192: "->",
   0x21d2: "=>",
+  0x2139: "[INFO]",
+  0x221e: "inf",
+  0x2248: "~=",
   0x2260: "!=",
   0x2264: "<=",
   0x2265: ">=",
-  0x00d7: "x",
-  0x00f7: "/",
+  0x25aa: "*",
+  0x25b8: ">",
+  0x25ba: ">",
+  0x2605: "*",
+  0x2606: "*",
+  0x26a0: "[WARN]",
   0x2713: "[OK]",
   0x2714: "[OK]",
   0x2705: "[OK]",
   0x2717: "[FAIL]",
   0x2718: "[FAIL]",
   0x274c: "[FAIL]",
-  0x26a0: "[WARN]",
+  0x1f4a1: "[TIP]",
+  0x1f4e6: "[PKG]",
+  0x1f50d: "[SEARCH]",
+  0x1f527: "[FIX]",
+  0x1f680: "[LAUNCH]",
 };
 
 export interface UnmappableDetail {

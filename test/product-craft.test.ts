@@ -423,3 +423,93 @@ describe("Architecture & product polish: CLI/core classifier parity, full en loc
     expect((await evaluateShellGuard(`echo "int x = 1;" > legacy/motor.c`, dir)).action).toBe("block");
   });
 });
+
+describe("Foolproof zero-config magic: full-CJK grep, .editorconfig/pom inheritance, write-through hot cache, /charset & /charset fix", () => {
+  it("auto-searches Shift_JIS, EUC-KR, and Big5 in zero-config mode without any .pi-charset.json", async () => {
+    writeFileSync(join(dir, "jp.txt"), iconv.encode("システム起動処理\r\n", "Shift_JIS"));
+    writeFileSync(join(dir, "kr.txt"), iconv.encode("시스템 설정 파일\r\n", "EUC-KR"));
+    writeFileSync(join(dir, "tw.txt"), iconv.encode("繁體標記內容\r\n", "Big5"));
+
+    expect((await searchFiles(dir, { pattern: "システム", literal: true }))?.text).toContain("jp.txt:1: システム起動処理");
+    expect((await searchFiles(dir, { pattern: "설정", literal: true }))?.text).toContain("kr.txt:1: 시스템 설정 파일");
+    expect((await searchFiles(dir, { pattern: "繁體標記", literal: true }))?.text).toContain("tw.txt:1: 繁體標記內容");
+  });
+
+  it("auto-inherits GBK + CRLF from .editorconfig / pom.xml in zero-config mode even before any legacy siblings exist", async () => {
+    writeFileSync(join(dir, ".editorconfig"), "root = true\n[*]\ncharset = gbk\nend_of_line = crlf\n");
+    writeFileSync(join(dir, "existing_ascii.c"), "int ok = 1;\n", "ascii");
+    const rule = await inferAdaptiveRuleAsync(join(dir, "fresh.c"), null);
+    expect(rule.sourceEncoding).toBe("GBK");
+    expect(rule.newFileLineEnding).toBe("CRLF");
+  });
+
+  it("pre-warms unified cache on write-through after editing >=64KB GBK files so chained edit #2 hits warm", async () => {
+    process.chdir(dir);
+    writeFileSync(join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK", writeEncoding: "GBK" }));
+    const tools = new Map<string, any>();
+    register({ registerTool: (t: any) => tools.set(t.name, t), registerCommand: () => {}, on: () => {} } as never);
+
+    const p = join(dir, "chain_big.c");
+    const body = "int v1 = 1; // 首行标记\r\n" + "// 电机循环数据填充行\r\nint pad = 0;\r\n".repeat(3500);
+    writeFileSync(p, iconv.encode(body, "GBK"));
+
+    await tools.get("edit").execute("wt1", {
+      path: p,
+      hashlines: [{ op: "replace", start: `1:${lineHash("int v1 = 1; // 首行标记")}`, content: "int v1 = 2; // 首行二改" }],
+    });
+    // Write-through hot cache is already populated immediately after edit #1!
+    expect(decodedReadCacheStats().entries).toBeGreaterThanOrEqual(1);
+
+    const e2 = await tools.get("edit").execute("wt2", {
+      path: p,
+      hashlines: [{ op: "replace", start: `1:${lineHash("int v1 = 2; // 首行二改")}`, content: "int v1 = 3; // 首行三改" }],
+    });
+    expect(e2.details?.status).toBe("applied");
+    expect(iconv.decode(readFileSync(p), "GBK").startsWith("int v1 = 3; // 首行三改\r\n")).toBe(true);
+  });
+
+  it("provides one-command /charset health check, /charset fix atomic batch EOL repair + undo, and once-per-session bash mojibake hint", async () => {
+    process.chdir(dir);
+    const commands = new Map<string, { handler: (args: string, ctx: any) => Promise<void> }>();
+    const handlers = new Map<string, (ev: any, ctx: any) => Promise<any>>();
+    register({
+      registerTool: () => {},
+      registerCommand: (n: string, c: any) => commands.set(n, c),
+      on: (n: string, fn: any) => handlers.set(n, fn),
+    } as never);
+
+    // 2 mixed-EOL files: f1 majority CRLF (3 CRLF + 1 LF), f2 majority LF (3 LF + 1 CRLF)
+    const f1 = join(dir, "m1.c");
+    const f2 = join(dir, "m2.ts");
+    const raw1 = iconv.encode("// 中文1\r\n// 中文2\r\n// 中文3\r\nint a = 1;\n", "GBK");
+    const raw2 = Buffer.from("const a = 1;\nconst b = 2;\nconst c = 3;\r\nconst d = 4;\n", "utf8");
+    writeFileSync(f1, raw1);
+    writeFileSync(f2, raw2);
+
+    const notices: string[] = [];
+    const ctx = { cwd: dir, ui: { notify: (t: string) => notices.push(t) } };
+
+    // 1. `/charset` health check surfaces the 2 mixed files and tells user to run `/charset fix`
+    await commands.get("charset")!.handler("", ctx);
+    expect(notices[0]).toContain("混合换行：2");
+    expect(notices[0]).toContain("/charset fix");
+
+    // 2. `/charset fix` normalizes f1 -> CRLF (preserving GBK!) and f2 -> LF in ONE undo batch!
+    await commands.get("charset")!.handler("fix", ctx);
+    expect(readFileSync(f1).equals(iconv.encode("// 中文1\r\n// 中文2\r\n// 中文3\r\nint a = 1;\r\n", "GBK"))).toBe(true);
+    expect(readFileSync(f2).equals(Buffer.from("const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n", "utf8"))).toBe(true);
+
+    // 3. Single `/charset-undo` reverts BOTH fixed files atomically!
+    await commands.get("charset-undo")!.handler("", ctx);
+    expect(readFileSync(f1).equals(raw1)).toBe(true);
+    expect(readFileSync(f2).equals(raw2)).toBe(true);
+
+    // 4. Bash mojibake auto-hint fires ONCE per session on U+FFFD output (never spams)
+    const toolResult = handlers.get("tool_result")!;
+    const beforeCount = notices.length;
+    await toolResult({ toolName: "bash", content: [{ type: "text", text: "error: \ufffd\ufffd\ufffd" }], isError: true }, ctx);
+    await toolResult({ toolName: "bash", content: [{ type: "text", text: "error: \ufffd\ufffd\ufffd" }], isError: true }, ctx);
+    expect(notices.length - beforeCount).toBe(1);
+    expect(notices[notices.length - 1]).toContain("transcodeBash");
+  });
+});

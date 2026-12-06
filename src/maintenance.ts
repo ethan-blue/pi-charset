@@ -3,11 +3,11 @@
 // - /charset-normalize-eol <path> --to crlf|lf [--dry-run]: atomic, encoding-preserving EOL normalization with /charset-undo.
 // - /charset-convert <path> --to <enc> [--bom|--no-bom] [--dry-run]: Gate-1/2 verified transcoding with /charset-undo.
 // - detectProjectHints(dir): reads .editorconfig, .gitattributes, pom.xml, CMakeLists.txt for prior encoding/EOL signals.
-import { constants, existsSync, readFileSync } from "node:fs";
+import { constants, existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { access, lstat, readFile } from "node:fs/promises";
 import * as path from "node:path";
-import { findNearestConfig, CONFIG_FILENAME } from "./config";
-import { describeVerdict } from "./encoding/classify";
+import { findNearestConfig, resolveLocale, CONFIG_FILENAME } from "./config";
+import { classifyBuffer, describeVerdict } from "./encoding/classify";
 import {
   canEncodeAll,
   decodeToUtf8,
@@ -17,9 +17,9 @@ import {
   normalizeEncoding,
   unmappableDetails,
 } from "./encoding/converter";
-import { detectLineEndingKind, restoreLineEndings, type LineEndingStyle } from "./encoding/line-endings";
+import { detectLineEndingKind, dominantLineEndingStyle, restoreLineEndings, type LineEndingStyle } from "./encoding/line-endings";
 import { detectSupportedImageMimeType } from "./encoding/mime";
-import { recordWrite } from "./journal";
+import { allocateBatchId, recordWrite } from "./journal";
 import {
   afterWrite,
   atomicReplace,
@@ -208,6 +208,7 @@ export async function normalizeFileLineEndings(
   style: LineEndingStyle,
   scope: ReadScope,
   dryRun = false,
+  batchId?: number,
 ): Promise<MaintenanceResult> {
   return withPathLock(absPath, async () => {
     const epoch = scope.epoch;
@@ -232,7 +233,7 @@ export async function normalizeFileLineEndings(
       };
     }
     await atomicReplace(absPath, out, raw);
-    await recordWrite(absPath, raw, out, "write");
+    await recordWrite(absPath, raw, out, "write", batchId);
     if (rule.verifyWrite !== false) {
       const problem = await verifyWritten(absPath, out, normalized, encoding, rule, bomLen, true);
       if (problem) throw new Error(`[GATE2_VERIFY_FAILED; unknown] Post-write check failed: ${problem}`);
@@ -244,6 +245,149 @@ export async function normalizeFileLineEndings(
       text: `Normalized ${absPath} line endings: ${currentEol} -> ${style} (${encoding}, ${raw.length}B -> ${out.length}B; /charset-undo available).`,
     };
   });
+}
+
+const HEALTH_SKIP_DIRS = new Set([".git", ".svn", ".hg", "node_modules", "dist", "build", "target", ".next", "out"]);
+const MAX_HEALTH_FILES = 500;
+const MAX_HEALTH_FILE_BYTES = 2 * 1024 * 1024;
+
+function collectWorkspaceFiles(rootDir: string, acc: string[]): void {
+  const stack = [rootDir];
+  while (stack.length > 0 && acc.length < MAX_HEALTH_FILES) {
+    const cur = stack.pop()!;
+    let entries: import("node:fs").Dirent[];
+    try { entries = readdirSync(cur, { withFileTypes: true }); } catch { continue; }
+    for (const e of entries) {
+      if (acc.length >= MAX_HEALTH_FILES) break;
+      if (e.isSymbolicLink()) continue;
+      if (e.isDirectory()) {
+        if (!HEALTH_SKIP_DIRS.has(e.name) && !e.name.startsWith(".")) stack.push(path.join(cur, e.name));
+      } else if (e.isFile() && e.name !== CONFIG_FILENAME) {
+        acc.push(path.join(cur, e.name));
+      }
+    }
+  }
+}
+
+/** Foolproof one-command workspace health check (`/charset` with no arguments). */
+export async function runQuickCharsetCheck(cwd: string): Promise<MaintenanceResult> {
+  const found = await findNearestConfig(cwd);
+  const isEn = resolveLocale(found?.config.locale) === "en";
+  const hints = detectProjectHints(found?.configDir ?? cwd);
+  const files: string[] = [];
+  collectWorkspaceFiles(cwd, files);
+
+  const encCounts = new Map<string, number>();
+  const mixedFiles: string[] = [];
+  const unknownFiles: string[] = [];
+  let textFiles = 0;
+
+  for (const abs of files) {
+    let st: ReturnType<typeof statSync>;
+    try { st = statSync(abs); } catch { continue; }
+    if (st.size === 0 || st.size > MAX_HEALTH_FILE_BYTES) continue;
+    let buf: Buffer;
+    try { buf = readFileSync(abs); } catch { continue; }
+    if (detectSupportedImageMimeType(buf)) continue;
+    const v = classifyBuffer(buf, null, { exhaustive: false });
+    if (v.kind === "binary") continue;
+    textFiles++;
+    const label = v.kind === "ascii" ? "UTF-8/ASCII" : v.encoding;
+    encCounts.set(label, (encCounts.get(label) ?? 0) + 1);
+    const rel = path.relative(cwd, abs).replace(/\\/g, "/");
+    if (v.kind === "unknown") unknownFiles.push(rel);
+    else if (detectLineEndingKind(buf, v.encoding) === "MIXED") mixedFiles.push(rel);
+  }
+
+  const dist = [...encCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([enc, n]) => `${enc} ${n}`)
+    .join(" / ") || (isEn ? "none" : "无");
+  const modeStr = found
+    ? (isEn ? `config (${path.basename(found.configPath ?? CONFIG_FILENAME)})` : `已配置 (${path.basename(found.configPath ?? CONFIG_FILENAME)})`)
+    : (isEn ? "zero-config auto-protection — no setup needed" : "零配置自动保护已开启，无需任何手动配置");
+
+  const healthy = mixedFiles.length === 0 && unknownFiles.length === 0;
+  const lines: string[] = [];
+  if (isEn) {
+    lines.push(`${healthy ? "OK" : "ATTENTION"}: pi-charset (${modeStr})`);
+    lines.push(`  Scanned ${textFiles} text file(s): ${dist} | mixed-EOL: ${mixedFiles.length} | damaged/unknown: ${unknownFiles.length}`);
+    if (hints.length) lines.push(`  Auto-detected project hints: ${hints.map((h) => `${h.source}(${h.detail})`).join("; ")}`);
+    if (mixedFiles.length) lines.push(`  Mixed line endings: ${mixedFiles.slice(0, 5).join(", ")}${mixedFiles.length > 5 ? " ..." : ""} -> run /charset fix`);
+    if (unknownFiles.length) lines.push(`  Damaged/unknown: ${unknownFiles.slice(0, 5).join(", ")}${unknownFiles.length > 5 ? " ..." : ""} -> run /charset-scan --damaged`);
+    if (healthy) lines.push(`  Everything looks clean. Just edit normally; /charset-undo reverts any write.`);
+  } else {
+    lines.push(`${healthy ? "正常" : "需处理"}：pi-charset（${modeStr}）`);
+    lines.push(`  已体检 ${textFiles} 个文本文件：${dist}｜混合换行：${mixedFiles.length}｜受损/未知：${unknownFiles.length}`);
+    if (hints.length) lines.push(`  已自动识别项目线索：${hints.map((h) => `${h.source}(${h.detail})`).join("；")}`);
+    if (mixedFiles.length) lines.push(`  混合换行文件：${mixedFiles.slice(0, 5).join(", ")}${mixedFiles.length > 5 ? " ..." : ""} -> 输入 /charset fix 一键修复`);
+    if (unknownFiles.length) lines.push(`  受损/未知文件：${unknownFiles.slice(0, 5).join(", ")}${unknownFiles.length > 5 ? " ..." : ""} -> 输入 /charset-scan --damaged 排查`);
+    if (healthy) lines.push(`  一切正常，直接读写编辑即可；随时可用 /charset-undo 撤回。`);
+  }
+  return { ok: healthy, text: lines.join("\n") };
+}
+
+/** Foolproof one-command auto-fix (`/charset fix [path]`): normalizes mixed EOLs to each file's majority style under one undo batch. */
+export async function autoFixMixedLineEndings(
+  cwd: string,
+  targetAbs: string | null,
+  scope: ReadScope,
+  dryRun = false,
+): Promise<MaintenanceResult> {
+  const isEn = resolveLocale((await findNearestConfig(cwd))?.config.locale) === "en";
+  const candidates: string[] = [];
+  if (targetAbs) {
+    candidates.push(targetAbs);
+  } else {
+    collectWorkspaceFiles(cwd, candidates);
+  }
+
+  const toFix: { abs: string; style: LineEndingStyle }[] = [];
+  for (const abs of candidates) {
+    let st: ReturnType<typeof statSync>;
+    try { st = statSync(abs); } catch { continue; }
+    if (!st.isFile() || st.size === 0 || st.size > MAX_HEALTH_FILE_BYTES) continue;
+    let buf: Buffer;
+    try { buf = readFileSync(abs); } catch { continue; }
+    if (detectSupportedImageMimeType(buf)) continue;
+    const v = classifyBuffer(buf, null, { exhaustive: false });
+    if (v.kind === "binary" || v.kind === "unknown") continue;
+    if (detectLineEndingKind(buf, v.encoding) === "MIXED") {
+      toFix.push({ abs, style: dominantLineEndingStyle(buf, v.encoding) });
+    }
+  }
+
+  if (toFix.length === 0) {
+    return {
+      ok: true,
+      changed: false,
+      text: isEn ? "No mixed line-ending files found; nothing to fix." : "未发现混合换行文件，一切正常无需修复。",
+    };
+  }
+
+  const batchId = toFix.length > 1 && !dryRun ? allocateBatchId() : undefined;
+  const fixed: string[] = [];
+  for (const item of toFix) {
+    const res = await normalizeFileLineEndings(item.abs, item.style, scope, dryRun, batchId);
+    if (res.changed) fixed.push(`${path.relative(cwd, item.abs).replace(/\\/g, "/")} -> ${item.style}`);
+  }
+  if (dryRun) {
+    return {
+      ok: true,
+      changed: fixed.length > 0,
+      text: isEn
+        ? `[dry-run] Would normalize ${fixed.length} file(s):\n  ${fixed.join("\n  ")}`
+        : `[dry-run] 将统一 ${fixed.length} 个混合换行文件：\n  ${fixed.join("\n  ")}`,
+    };
+  }
+  return {
+    ok: true,
+    changed: fixed.length > 0,
+    text: isEn
+      ? `Fixed ${fixed.length} mixed-EOL file(s) (original encoding & BOM preserved; /charset-undo reverts):\n  ${fixed.join("\n  ")}`
+      : `已一键修复 ${fixed.length} 个混合换行文件（原编码与 BOM 不变，可 /charset-undo 撤回）：\n  ${fixed.join("\n  ")}`,
+  };
 }
 
 /**

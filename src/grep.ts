@@ -157,20 +157,31 @@ export function resetRgCache(): void {
 
 const GB_SUPERSET = "GB18030";
 const GB_FAMILY = new Set(["GBK", "GB2312", "GB_2312", "HZ-GB-2312", "CP936", "WINDOWS-936"]);
+const ZERO_CONFIG_CJK = ["GB18030", "BIG5", "SHIFT_JIS", "EUC-KR", "EUC-JP"] as const;
 
 /**
  * Compute the list of encoding passes for a search pattern:
  * - Always run UTF-8 first; ASCII-only literals can use just this pass.
  * - Regex mode also runs legacy passes for ASCII patterns (Unicode classes and dots can match non-ASCII).
- * - In zero-config mode (`found === null`), non-ASCII patterns run `["UTF-8", "GB18030"]`.
- * - When a configuration file exists, collect declared multi-byte encodings and fold GB-family encodings into GB18030.
+ * - In zero-config mode (`found === null`), non-ASCII patterns automatically cover all encodable CJK families
+ *   (GB18030 / Big5 / Shift_JIS / EUC-KR / EUC-JP) pruned by mathematical encodability so Simplified Chinese
+ *   still runs only UTF-8 + GB18030 while Japanese/Korean/Traditional Chinese work with zero configuration.
+ * - When a configuration file exists, collect declared encodings and fold GB-family encodings into GB18030.
  */
 export function buildEncodingPasses(found: FoundConfig | null, pattern: string, regex = false): string[] {
   const passes = ["UTF-8"];
+  const hasNonAscii = /[^\x00-\x7f]/.test(pattern);
   // An ASCII regex can still match non-ASCII text (e.g. \\p{Han} or a dot).
-  if (!regex && /[^\x00-\x7f]/.test(pattern) === false) return passes;
+  if (!regex && !hasNonAscii) return passes;
   if (!found) {
-    passes.push(GB_SUPERSET);
+    if (!hasNonAscii) {
+      passes.push(GB_SUPERSET);
+      return passes;
+    }
+    for (const enc of ZERO_CONFIG_CJK) {
+      if (isEncodingPassPossible(pattern, enc, !regex)) passes.push(enc);
+    }
+    if (passes.length === 1) passes.push(GB_SUPERSET);
     return passes;
   }
   const { config } = found;

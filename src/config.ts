@@ -243,7 +243,7 @@ function selectSiblingEntries(
     .slice(0, 16);
 }
 
-function scoreSiblingBuffers(buffers: readonly Buffer[]): { encoding: string; eol: NewFileLineEnding | null } {
+function scoreSiblingBuffers(buffers: readonly Buffer[]): { encoding: string; eol: NewFileLineEnding | null; hasSignal: boolean } {
   let cjkCount = 0;
   let utf8Count = 0;
   let crlfCount = 0;
@@ -287,10 +287,11 @@ function scoreSiblingBuffers(buffers: readonly Buffer[]): { encoding: string; eo
   cjkCount = legacyTotal - pending.length;
 
   const dominantEol: NewFileLineEnding | null = crlfCount > lfCount ? "CRLF" : lfCount > crlfCount ? "LF" : null;
+  if (cjkCount === 0 && utf8Count === 0) return { encoding: "UTF-8", eol: null, hasSignal: false };
   // Line endings are inherited only from legacy-encoded siblings; UTF-8 trees keep the host default.
   return cjkCount > 0 && cjkCount >= utf8Count
-    ? { encoding: common ?? "GB18030", eol: dominantEol }
-    : { encoding: "UTF-8", eol: null };
+    ? { encoding: common ?? "GB18030", eol: dominantEol, hasSignal: true }
+    : { encoding: "UTF-8", eol: null, hasSignal: true };
 }
 
 function siblingSignature(selected: readonly SiblingCandidate[]): string {
@@ -311,6 +312,73 @@ function isBoundaryDir(dir: string): boolean {
 
 function hasGitRoot(dir: string): boolean {
   try { return existsSync(path.join(dir, ".git")); } catch { return false; }
+}
+
+/**
+ * Zero-config fallback: inspect existing project declaration files (.editorconfig, .gitattributes, pom.xml, CMakeLists.txt)
+ * in `dir` and up to 3 parent directories so users never need to duplicate existing team encoding/EOL settings into .pi-charset.json.
+ */
+function inferFromProjectFiles(dir: string): { encoding: string; eol: NewFileLineEnding | null } | null {
+  let cur = path.resolve(dir);
+  for (let depth = 0; depth <= MAX_PARENT_SIBLING_DEPTH; depth++) {
+    if (depth > 0 && isBoundaryDir(cur)) break;
+    const readSmall = (name: string): string | null => {
+      const p = path.join(cur, name);
+      if (!existsSync(p)) return null;
+      try {
+        const b = readFileSync(p);
+        return b.length <= 256 * 1024 ? b.toString("utf8") : null;
+      } catch {
+        return null;
+      }
+    };
+    let enc: string | null = null;
+    let eol: NewFileLineEnding | null = null;
+
+    const ec = readSmall(".editorconfig");
+    if (ec) {
+      const cm = /^\s*charset\s*=\s*([^\s#;]+)/im.exec(ec);
+      const em = /^\s*end_of_line\s*=\s*(crlf|lf)\b/im.exec(ec);
+      if (cm) {
+        const clean = cm[1].trim().toLowerCase() === "utf-8-bom" ? "UTF-8" : cm[1].trim();
+        enc = safeNormalize(clean);
+      }
+      if (em) eol = em[1].toUpperCase() as NewFileLineEnding;
+    }
+    if (!enc || !eol) {
+      const ga = readSmall(".gitattributes");
+      if (ga) {
+        if (!enc) {
+          const wm = /working-tree-encoding=([^\s#]+)/i.exec(ga);
+          if (wm) enc = safeNormalize(wm[1]);
+        }
+        if (!eol) {
+          const em = /\beol=(crlf|lf)\b/i.exec(ga);
+          if (em) eol = em[1].toUpperCase() as NewFileLineEnding;
+        }
+      }
+    }
+    if (!enc) {
+      const pom = readSmall("pom.xml");
+      const pm = pom && /<project\.build\.sourceEncoding>\s*([^<\s]+)\s*<\/project\.build\.sourceEncoding>/i.exec(pom);
+      if (pm) enc = safeNormalize(pm[1]);
+    }
+    if (!enc) {
+      const cmk = readSmall("CMakeLists.txt");
+      const cm = cmk && /(?:\/source-charset:|-finput-charset=)([A-Za-z0-9._-]+)/i.exec(cmk);
+      if (cm) enc = safeNormalize(cm[1]);
+    }
+
+    // Only adopt non-single-byte encodings automatically (single-byte encodings need explicit force:true).
+    if (enc && (isSingleByteEncoding(enc) || isStatefulEncoding(enc))) enc = null;
+    if (enc || eol) return { encoding: enc ?? "UTF-8", eol };
+
+    if (hasGitRoot(cur)) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
 }
 
 /**
@@ -346,8 +414,9 @@ function inferFromSiblings(dir: string, targetExt: string, excludeBase: string):
           try { buffers.push(readFileSync(s.abs)); } catch { /* unreadable sibling: ignore */ }
         }
         const result = scoreSiblingBuffers(buffers);
-        storeSiblingInference(cacheKey, signature, result);
-        return result;
+        const resolved = result.hasSignal ? { encoding: result.encoding, eol: result.eol } : (inferFromProjectFiles(dir) ?? { encoding: "UTF-8", eol: null });
+        storeSiblingInference(cacheKey, signature, resolved);
+        return resolved;
       }
     }
     if (hasGitRoot(cur)) break;
@@ -355,10 +424,10 @@ function inferFromSiblings(dir: string, targetExt: string, excludeBase: string):
     if (parent === cur) break;
     cur = parent;
   }
-  return { encoding: "UTF-8", eol: null };
+  return inferFromProjectFiles(dir) ?? { encoding: "UTF-8", eol: null };
 }
 
-/** Non-blocking sibling inference (with parent fallback for empty/new subdirectories) used on async hot paths. */
+/** Non-blocking sibling inference (with parent & project-file fallback for empty/new subdirectories) used on async hot paths. */
 async function inferFromSiblingsAsync(dir: string, targetExt: string, excludeBase: string): Promise<{ encoding: string; eol: NewFileLineEnding | null }> {
   let cur = path.resolve(dir);
   for (let depth = 0; depth <= MAX_PARENT_SIBLING_DEPTH; depth++) {
@@ -388,8 +457,9 @@ async function inferFromSiblingsAsync(dir: string, targetExt: string, excludeBas
         const readResults = await Promise.all(selected.map((s) => readFile(s.abs).catch(() => null)));
         const buffers = readResults.filter((b) => b !== null);
         const result = scoreSiblingBuffers(buffers);
-        storeSiblingInference(cacheKey, signature, result);
-        return result;
+        const resolved = result.hasSignal ? { encoding: result.encoding, eol: result.eol } : (inferFromProjectFiles(dir) ?? { encoding: "UTF-8", eol: null });
+        storeSiblingInference(cacheKey, signature, resolved);
+        return resolved;
       }
     }
     if (hasGitRoot(cur)) break;
@@ -397,7 +467,7 @@ async function inferFromSiblingsAsync(dir: string, targetExt: string, excludeBas
     if (parent === cur) break;
     cur = parent;
   }
-  return { encoding: "UTF-8", eol: null };
+  return inferFromProjectFiles(dir) ?? { encoding: "UTF-8", eol: null };
 }
 
 // The verdict behind an adaptive rule, keyed by the very buffer it classified, so the read plan that

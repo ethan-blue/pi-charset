@@ -66,6 +66,32 @@ export function detectLineEndingKind(input: Buffer | string, encoding?: string):
   return hasCrlf ? "CRLF" : hasLf ? "LF" : "NONE";
 }
 
+/** Count CRLF vs LF occurrences and return the majority line-ending style (tie breaks to LF on POSIX, CRLF on Windows). */
+export function dominantLineEndingStyle(input: Buffer | string, encoding?: string): LineEndingStyle {
+  let crlf = 0;
+  let lf = 0;
+  if (typeof input === "string") {
+    for (let p = input.indexOf("\n"); p !== -1; p = input.indexOf("\n", p + 1)) {
+      if (p > 0 && input.charCodeAt(p - 1) === 13) crlf++;
+      else lf++;
+    }
+  } else {
+    const upper = encoding?.toUpperCase() ?? "";
+    const isUtf16Le = upper === "UTF-16LE" || (input.length >= 2 && input[0] === 0xff && input[1] === 0xfe && !(input.length >= 4 && input[2] === 0 && input[3] === 0));
+    const isUtf16Be = upper === "UTF-16BE" || (input.length >= 2 && input[0] === 0xfe && input[1] === 0xff);
+    if (isUtf16Le || isUtf16Be) {
+      const text = isUtf16Le ? input.toString("utf16le") : Buffer.from(input).swap16().toString("utf16le");
+      return dominantLineEndingStyle(text);
+    }
+    for (let p = input.indexOf(0x0a); p !== -1; p = input.indexOf(0x0a, p + 1)) {
+      if (p > 0 && input[p - 1] === 0x0d) crlf++;
+      else lf++;
+    }
+  }
+  if (crlf === lf) return process.platform === "win32" ? "CRLF" : "LF";
+  return crlf > lf ? "CRLF" : "LF";
+}
+
 export function restoreLineEndings(text: string, style: LineEndingStyle): string {
   if (style === "LF") {
     return text.indexOf("\r\n") === -1 ? text : text.replace(/\r\n/g, "\n");

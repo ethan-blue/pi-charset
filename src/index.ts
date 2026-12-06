@@ -29,7 +29,13 @@ import { evaluateShellGuard } from "./shell-guard";
 import { systemNoteFor } from "./sysnote";
 import { clearEncodingNotes, drainEncodingNotes, drainShellNotes, pushEncodingNote, notesToSuffix } from "./notify";
 import { runCharsetInit, runCharsetScan, PRESET_TEMPLATES } from "./scaffold";
-import { convertFileEncoding, explainFileEncoding, normalizeFileLineEndings } from "./maintenance";
+import {
+  autoFixMixedLineEndings,
+  convertFileEncoding,
+  explainFileEncoding,
+  normalizeFileLineEndings,
+  runQuickCharsetCheck,
+} from "./maintenance";
 import { journalEntries, undoWrite, UNDO_USAGE } from "./journal";
 import { PLUGIN_VERSION } from "./version";
 
@@ -256,6 +262,7 @@ export default function (pi: ExtensionAPI) {
 
   const shellRule = shellRuleFor(cwd);
   const registeredShellTools = !!shellRule;
+  let warnedBashMojibake = false;
 
   const statusHandler = async (_args: string, ctx: any) => {
     const baseCwd = ctx?.cwd || cwd;
@@ -301,6 +308,43 @@ export default function (pi: ExtensionAPI) {
     );
     ctx.ui?.notify?.(lines.join("\n"), "info");
   };
+
+  pi.registerCommand("charset", {
+    description: "零门槛一键体检与修复（无参数体检 | fix [路径] 一键修混合换行 | setup 生成配置）",
+    handler: async (args: string, ctx: any) => {
+      const baseCwd = ctx?.cwd || cwd;
+      const toks = tokenizeCommandArgs(args);
+      const sub = (toks[0] ?? "").toLowerCase();
+      if (!sub) {
+        const res = await runQuickCharsetCheck(baseCwd);
+        ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
+        return;
+      }
+      if (sub === "fix") {
+        const dryRun = toks.includes("--dry-run");
+        const targetArg = toks.slice(1).find((t) => !t.startsWith("-"));
+        const targetAbs = targetArg ? resolveEditPath(targetArg, baseCwd) : null;
+        try {
+          const res = await autoFixMixedLineEndings(baseCwd, targetAbs, scope, dryRun);
+          ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
+        } catch (e) {
+          ctx.ui?.notify?.(e instanceof Error ? e.message : String(e), "warning");
+        }
+        return;
+      }
+      if (sub === "setup" || sub === "init") {
+        const res = await runCharsetInit(baseCwd, toks.slice(1).join(" "));
+        if (res.wroteFile) resetAllCaches();
+        ctx.ui?.notify?.(res.text, res.ok ? "info" : "warning");
+        return;
+      }
+      if (sub === "status") {
+        await statusHandler("", ctx);
+        return;
+      }
+      ctx.ui?.notify?.("用法: /charset [fix [路径] [--dry-run] | setup | status]", "info");
+    },
+  });
 
   pi.registerCommand("charset-status", {
     description: "编码扩展状态：插件与 Pi 版本、cwd、生效模式与接管范围",
@@ -482,10 +526,12 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async () => {
+    warnedBashMojibake = false;
     resetAllCaches();
   });
   pi.on("resources_discover", async (event) => {
     if (event.reason === "reload") {
+      warnedBashMojibake = false;
       resetAllCaches();
     }
   });
@@ -517,12 +563,28 @@ export default function (pi: ExtensionAPI) {
     const name = event.toolName;
     if (name === "bash" || name === "powershell") {
       const sn = drainShellNotes();
-      if (sn.length === 0) return undefined;
-      for (const n of sn) ctx.ui?.notify?.(n, "info");
-      if (event.isError) return undefined;
-      const suffix = notesToSuffix(sn);
-      const content = (event.content ?? []) as (AnyText | { type: "image"; data: string; mimeType: string })[];
-      return { content: [...content, { type: "text", text: suffix }] };
+      if (sn.length > 0) {
+        for (const n of sn) ctx.ui?.notify?.(n, "info");
+        if (event.isError) return undefined;
+        const suffix = notesToSuffix(sn);
+        const content = (event.content ?? []) as (AnyText | { type: "image"; data: string; mimeType: string })[];
+        return { content: [...content, { type: "text", text: suffix }] };
+      }
+      // Once per session, gently alert users when unconfigured bash/powershell output contains U+FFFD mojibake.
+      if (!registeredShellTools && !warnedBashMojibake) {
+        const parts = (event.content ?? []) as (AnyText | { type: "image"; data: string; mimeType: string })[];
+        if (parts.some((p) => p.type === "text" && p.text.includes("\ufffd"))) {
+          warnedBashMojibake = true;
+          const isEn = resolveLocale((await findNearestConfig(ctx?.cwd || cwd))?.config.locale) === "en";
+          ctx.ui?.notify?.(
+            isEn
+              ? `[pi-charset] Detected garbled shell output (U+FFFD). Run /charset setup and enable "transcodeBash": true (then /reload) to auto-transcode compiler output.`
+              : `[pi-charset] 检测到终端输出含乱码（U+FFFD）。可执行 /charset setup 并在 .pi-charset.json 中设 "transcodeBash": true（然后 /reload）自动转码编译输出。`,
+            "info",
+          );
+        }
+      }
+      return undefined;
     }
     if (name !== "edit" && name !== "write") return undefined;
     const input = (event.input ?? {}) as Record<string, unknown>;

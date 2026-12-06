@@ -131,16 +131,17 @@ node tools/scan-encoding.mjs /path/to/project --init
 }
 ```
 
-### 3. 状态诊断、受控维护与 CI 门禁
+### 3. 一键体检、自动修复与 CI 门禁
 
-在 Pi 会话中执行：
+**安装即忘、零配置直接生效**——自动识别并保真读写 GBK/GB18030/Big5/Shift_JIS/EUC-KR/EUC-JP/UTF-16/UTF-8，零配置全东亚多编码搜索，并自动继承 `.editorconfig` / `.gitattributes` / `pom.xml` / `CMakeLists.txt`。只需记住一个命令 `/charset`：
 
 ```text
-/charset-status                                   # 查看插件版本、生效配置、shellGuard 与撤销日志
+/charset                                          # 一键体检（一切正常无需配置，或直接给出一步修复指令）
+/charset fix [路径]                               # 按各文件多数行尾一键修混合换行（原编码与 BOM 不变，可一键撤回）
+/charset setup                                    # 自动融合字节与项目声明生成 .pi-charset.json
+/charset-undo [list|b<批次号>|#<序号>|<路径>]      # 撤销最近一次写入或整批 apply_patch / fix
 /charset-explain <路径>                           # 解释字节判定、命中 override、BOM/EOL 与项目线索
-/charset-normalize-eol <路径> --to crlf|lf        # 在保持原编码与 BOM 下安全统一混合换行（可撤销）
 /charset-convert <路径> --to UTF-8 [--bom]        # 带闸门 1/2 预检的受控转码（可撤销，无需关 shellGuard）
-/charset-undo [list|b<批次号>|#<序号>|<路径>]      # 撤销最近一次写入或整批 apply_patch
 ```
 
 在 CI 或 Git pre-commit 中复用同一份 `.pi-charset.json` 规则做团队门禁（同时提供 [schema/pi-charset.schema.json](./schema/pi-charset.schema.json) 供 IDE 自动补全与校验）：

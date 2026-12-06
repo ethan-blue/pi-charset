@@ -31,6 +31,7 @@ import { sameFileStamp, stampFromStat, type FileStamp } from "./encoding/file-st
 import { fastCanEncodeAll, fastDecodeDbcs, hasCombiningSequences, spliceEditedBytes } from "./encoding/fast-codec";
 import {
   detectLineEndingKind,
+  dominantLineEndingStyle,
   restoreLineEndings,
   type LineEndingKind,
 } from "./encoding/line-endings";
@@ -173,17 +174,18 @@ function isFreshCacheHit(entry: DecodedReadEntry | undefined, curStamp: FileStam
   );
 }
 
-function mixedLineEndingError(absPath: string, locale?: LocaleMode): Error {
+function mixedLineEndingError(absPath: string, locale?: LocaleMode, suggested?: "CRLF" | "LF"): Error {
+  const rec = (suggested ?? "lf").toLowerCase();
   if (resolveLocale(locale) === "en") {
     return new Error(
       `[MIXED_EOL; not_applied] Refused to write ${absPath}: file contains mixed CRLF and LF line endings. ` +
-        `Run /charset-normalize-eol ${absPath} --to crlf|lf before editing.`,
+        `Run /charset fix ${absPath} (or /charset-normalize-eol ${absPath} --to ${rec}) before editing.`,
     );
   }
   return new Error(
     `[MIXED_EOL; not_applied] 拒写 ${absPath}：文件同时包含 CRLF 与 LF（混合换行）。` +
       `直接写入会将全文行尾统一，已拒绝修改；文件仍可正常读取。` +
-      `请先执行 /charset-normalize-eol ${absPath} --to crlf|lf（或使用编辑器）统一换行后再修改。`,
+      `请先执行 /charset fix（或 /charset-normalize-eol ${absPath} --to ${rec}）一键统一为多数行尾后再修改。`,
   );
 }
 
@@ -384,7 +386,10 @@ function encodeForWrite(
   // Unified line ending handling across all encodings
   const kind: LineEndingKind | null =
     prevRaw === null ? null : detectLineEndingKind(prevRaw, plan.verdict?.encoding ?? encoding);
-  if (kind === "MIXED") throw mixedLineEndingError(absPath, plan.rule?.locale);
+  if (kind === "MIXED") {
+    const suggested = dominantLineEndingStyle(prevRaw!, plan.verdict?.encoding ?? encoding);
+    throw mixedLineEndingError(absPath, plan.rule?.locale, suggested);
+  }
   let restored = body;
   if (kind === "CRLF" || kind === "LF") {
     restored = restoreLineEndings(body, kind);
@@ -578,6 +583,46 @@ export function invalidatePathCaches(absPath: string): void {
   if (path.basename(absPath) === CONFIG_FILENAME) {
     clearConfigCache();
   }
+}
+
+/** Pre-fill the unified content cache after a verified write/edit so chained edits and subsequent reads hit warm in ~0.03ms. */
+async function warmCacheAfterWrite(
+  absPath: string,
+  key: string,
+  raw: Buffer,
+  text: string,
+  encoding: string,
+  bomLen: number,
+  rule: ResolvedConfig,
+  verdict: Verdict,
+): Promise<void> {
+  if (raw.length > MAX_SINGLE_READ_CACHE_BYTES || rule.adaptive) return;
+  try {
+    const st = await stat(absPath, { bigint: true });
+    if (!st.isFile() || Number(st.size) !== raw.length) return;
+    const utf8Buf = encoding.toUpperCase() === "UTF-8" ? raw : Buffer.from(text, "utf8");
+    const memBytes = raw === utf8Buf ? raw.length : raw.length + utf8Buf.length;
+    stashDecodedRead(key, {
+      stamp: stampFromStat(st),
+      configGen: configGeneration(),
+      raw,
+      utf8Buf,
+      rawSha1: sha1(raw),
+      key,
+      meta: {
+        encoding,
+        kind: verdict.kind,
+        bom: bomLen > 0,
+        lineEnding: detectLineEndingKind(raw, encoding),
+        transcoded: encoding.toUpperCase() !== "UTF-8",
+      },
+      verdict,
+      rule,
+      warnings: [],
+      note: null,
+      memBytes,
+    });
+  } catch { /* Non-fatal: cache simply stays cold on stat error. */ }
 }
 
 export function afterWrite(absPath: string, written: Buffer | null, scope: ReadScope, key: string, epoch: number): void {
@@ -1065,4 +1110,7 @@ export async function commitPlanLocked(
     await autoCommit(abs, s.rule, "edit", (note) => pushEncodingNote(abs, note));
   }
   afterWrite(abs, bytes, scope, s.key, epoch);
+  if (bytes.length >= 64 * 1024 && s.verdict.kind !== "ascii") {
+    await warmCacheAfterWrite(abs, s.key, bytes, plan.after, s.encoding, s.bomLength, s.rule, s.verdict);
+  }
 }

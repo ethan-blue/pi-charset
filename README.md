@@ -133,14 +133,15 @@ Or create `.pi-charset.json` manually in the project root (JSONC comments suppor
 
 ### 3. Diagnostics, Recovery & CI Gate
 
-Run inside a Pi session:
+**Zero-config works out of the box** — install once and edit normally (automatically detects GBK/GB18030/Big5/Shift_JIS/EUC-KR/EUC-JP/UTF-16/UTF-8, searches all CJK encodings, and inherits `.editorconfig` / `.gitattributes` / `pom.xml` / `CMakeLists.txt`). When you ever need help, remember just one command: `/charset`:
 
 ```text
-/charset-status                                   # Show version, active config, shellGuard, and undo journal
+/charset                                          # Instant health check ("everything OK" or exact next step)
+/charset fix [path]                               # Auto-normalize mixed CRLF/LF to majority style (preserves encoding; undoable)
+/charset setup                                    # Auto-generate .pi-charset.json from bytes + project hints
+/charset-undo [list|b<batch>|#<id>|<path>]        # Undo the latest write or whole apply_patch / fix batch
 /charset-explain <path>                           # Full decision trace (bytes, rule/override, BOM/EOL, project hints)
-/charset-normalize-eol <path> --to crlf|lf        # Safely unify mixed CRLF/LF preserving encoding & BOM (undoable)
 /charset-convert <path> --to UTF-8 [--bom]        # Controlled Gate-1/2 transcoding without disabling shellGuard (undoable)
-/charset-undo [list|b<batch>|#<id>|<path>]        # Undo the latest write or whole apply_patch batch
 ```
 
 Run in CI or Git pre-commit hooks (uses the same `.pi-charset.json` rules, plus IDE autocomplete via [schema/pi-charset.schema.json](./schema/pi-charset.schema.json)):
