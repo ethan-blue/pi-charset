@@ -8,6 +8,18 @@
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-07
+
+### 性能、多并发与 Token 优化
+
+- **按文件路径隔离的 MCP 并发调度器与 16 路并行读（`src/mcp/server.ts`）**：移除粗粒度全局 `mutatingChain` 写屏障，改为 4 车道细粒度调度（`read_paths`、`read_global`、`write_path`、`write_global`），并将 `MAX_CONCURRENT_READS` 从 `8` 提升至 `16`。单进程 `pi-charset-mcp` 下，不同文件的读写可全并行执行互不阻塞；同一文件的 `read -> edit -> read`（含批量 `paths[]` 读）及全局操作（`initialize`、批请求、`charset_apply_patch`、`auto_fix_eol`、`undo`）仍严格线性有序。
+- **批量 `charset_read({ paths: [...] })`（`src/mcp/server.ts`）**：支持单次 MCP 往返并行读取最多 16 个文件（完整支持 `outline`、`ranges`、`offset`/`limit`、`hashlines` 与 `callerId`），统一受 `50 KiB` 响应预算约束并为每个文件记录 SHA-1 基线与 `readReceipt`。实测 10 个 500 行 GBK C 模块探索：1 次批量 `outline: true` 将返回字符数从 `273,070` 降至 `4,098`（**响应 Token 减少 66.6×**，**MCP 往返减少 10×**，热缓存 `4.8 ms` / 冷启动 `60.6 ms` 对比串行 `76.5 ms`）。
+- **`charset_grep` 严谨字面量分支剪枝（`src/grep-core.ts`）**：纯 ASCII 正则多分支（如 `Motor_Ctrl|Encoder_Read|Pos_Loop`）从 **6 趟 `rg` 扫描降至 1 趟（`["UTF-8"]`）**，纯简体中文多分支（如 `标记|驱动|编码`）从 **6 趟降至 2 趟（`["UTF-8", "GB18030"]`）**，并经解码行复核确保零漏报。80 个 GBK 文件、8 路并发搜索实测：`873.4 ms -> 181.7 ms`（**快 4.81×**，`rg` 进程数从 48 降至 8）。
+- **在途冷读请求合并（`src/operations.ts`）**：多路并发首次读取同一未缓存文件时共享单次磁盘读取、确定性分类、DBCS 解码与 SHA-1 计算（按路径 + 配置代次 + 大小 + mtimeNs 精确建键并在失效时清理）。12 路并发冷读 250 KB GBK 文件实测：`75.0 ms -> 3.3 ms`（**快 22.95×**，零重复解码并共享同一 `Buffer` 实例）。
+- **全异步非阻塞工作区扫描（`src/maintenance.ts`）**：将 `runQuickCharsetCheck` 与 `autoFixMixedLineEndings` 从同步 `readdirSync`/`statSync`/`readFileSync` 改为 16 路受限并发异步文件遍历并支持 `AbortSignal`，消除并发 MCP 请求期间的事件循环卡顿。
+- **MCP 工具 Schema 极致精简（`src/mcp/server.ts`）**：在完整保留全部 7 个工具、3 个 `antigravity/alwaysLoad` 标记、`annotations` 与全部参数契约的前提下，`MCP_TOOLS` 体积从 `7,592 B` 降至 `4,962 B`（对比 `v0.1.14` **−34.6%**，对比 `v0.1.12` **−41.3%**）；常驻的 3 个 `alwaysLoad` 核心工具从 `4,237 B` 降至 `2,729 B`（**−35.6%**，约 680 tokens）。
+- **并发与 Token 回归测试套件（`test/concurrency-and-token-perf.test.ts`）**：新增 5 项永久回归测试，覆盖严谨多分支剪枝、12 路冷读合并、10 文件批量 `charset_read(paths[], outline: true, callerId)` 后立即带 `expectedVersion` 编辑、Schema 字节预算门禁，以及单 stdio MCP 进程下 16 并发读 + 独立文件并发写 + 异步 `charset_check` 压力验证。
+
 ## [0.1.14] - 2026-12-07
 
 ### 新增与改进

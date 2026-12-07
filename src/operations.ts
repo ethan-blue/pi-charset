@@ -177,9 +177,21 @@ const MAX_READ_CACHE_ENTRIES = 1024;
 const decodedReadCache = new Map<string, DecodedReadEntry>();
 let decodedReadCacheBytes = 0;
 
+interface ColdReadPayload {
+  readonly utf8Buf: Buffer;
+  readonly isBinaryOrImage: boolean;
+  readonly key?: string;
+  readonly rawSha1?: string;
+  readonly meta?: ReadFileMeta;
+  readonly warnings: readonly string[];
+  readonly note: string | null;
+}
+const inFlightReads = new Map<string, Promise<ColdReadPayload>>();
+
 export function clearDecodedReadCache(): void {
   decodedReadCache.clear();
   decodedReadCacheBytes = 0;
+  inFlightReads.clear();
 }
 
 export function decodedReadCacheStats(): { entries: number; bytes: number } {
@@ -192,6 +204,10 @@ function invalidateDecodedReadCache(absPath: string): void {
     const dirReal = realpathSync.native(path.dirname(absPath));
     keys.add(normalizePathKey(path.join(dirReal, path.basename(absPath))));
   } catch { /* parent may not exist */ }
+  for (const k of [...inFlightReads.keys()]) {
+    const base = k.slice(0, k.indexOf("\u0000"));
+    if (keys.has(base)) inFlightReads.delete(k);
+  }
   for (const [k, entry] of decodedReadCache) {
     if (keys.has(k) || keys.has(entry.key)) {
       decodedReadCacheBytes -= entry.memBytes;
@@ -276,49 +292,70 @@ async function readAsUtf8Buffer(
     return cached.utf8Buf;
   }
 
-  const raw = await readFile(absPath);
-  if (detectSupportedImageMimeType(raw)) return raw;
-
-  const plan = await resolveReadPlan(absPath, raw);
-  const notify = opts?.notify ?? ((note: string) => pushEncodingNote(absPath, note));
-  for (const warning of plan.warnings) notify(warning);
-  if (plan.note) notify(plan.note);
-  if (plan.verdict.kind === "binary") return raw;
-
-  const key = await baselineKey(absPath);
-  const rawSha1 = sha1(raw);
-  if (opts?.observe) opts.observe(key, rawSha1);
-  const utf8Buf =
-    plan.encoding === "UTF-8" || plan.encoding === "BINARY" || plan.encoding === "UNKNOWN"
-      ? raw
-      : Buffer.from(decodeToUtf8(raw, plan.encoding), "utf-8");
-  const meta: ReadFileMeta = {
-    encoding: plan.encoding,
-    kind: plan.verdict.kind,
-    bom: plan.verdict.bom,
-    lineEnding: detectLineEndingKind(raw, plan.verdict.encoding),
-    transcoded: plan.transcoded,
-    bytesOnDisk: raw.length,
-  };
-  opts?.onMeta?.(meta);
-  if (curStamp && curStamp.size === raw.length && (!plan.rule.adaptive || plan.verdict.kind !== "ascii")) {
-    const memBytes = raw === utf8Buf ? raw.length : raw.length + utf8Buf.length;
-    stashDecodedRead(cacheKey, {
-      stamp: curStamp,
-      configGen: configGeneration(),
-      raw,
-      utf8Buf,
-      rawSha1,
-      key,
-      meta,
-      verdict: plan.verdict,
-      rule: plan.rule,
-      warnings: plan.warnings,
-      note: plan.note,
-      memBytes,
-    });
+  // Coalesce concurrent cold reads of the exact same path+stamp+configGen so N parallel callers share
+  // 1 disk read, 1 classification, 1 DBCS decode, and 1 SHA-1 computation instead of N redundant copies.
+  const inflightKey = curStamp ? `${cacheKey}\u0000${curGen}\u0000${curStamp.size}\u0000${curStamp.mtimeNs ?? curStamp.mtimeMs}` : null;
+  let pending = inflightKey ? inFlightReads.get(inflightKey) : undefined;
+  if (!pending) {
+    const loadPromise = (async (): Promise<ColdReadPayload> => {
+      const raw = await readFile(absPath);
+      if (detectSupportedImageMimeType(raw)) {
+        return { utf8Buf: raw, isBinaryOrImage: true, warnings: [], note: null };
+      }
+      const plan = await resolveReadPlan(absPath, raw);
+      if (plan.verdict.kind === "binary") {
+        return { utf8Buf: raw, isBinaryOrImage: true, warnings: plan.warnings, note: plan.note };
+      }
+      const key = await baselineKey(absPath);
+      const rawSha1 = sha1(raw);
+      const utf8Buf =
+        plan.encoding === "UTF-8" || plan.encoding === "BINARY" || plan.encoding === "UNKNOWN"
+          ? raw
+          : Buffer.from(decodeToUtf8(raw, plan.encoding), "utf-8");
+      const meta: ReadFileMeta = {
+        encoding: plan.encoding,
+        kind: plan.verdict.kind,
+        bom: plan.verdict.bom,
+        lineEnding: detectLineEndingKind(raw, plan.verdict.encoding),
+        transcoded: plan.transcoded,
+        bytesOnDisk: raw.length,
+      };
+      if (curStamp && curStamp.size === raw.length && (!plan.rule.adaptive || plan.verdict.kind !== "ascii")) {
+        const memBytes = raw === utf8Buf ? raw.length : raw.length + utf8Buf.length;
+        stashDecodedRead(cacheKey, {
+          stamp: curStamp,
+          configGen: configGeneration(),
+          raw,
+          utf8Buf,
+          rawSha1,
+          key,
+          meta,
+          verdict: plan.verdict,
+          rule: plan.rule,
+          warnings: plan.warnings,
+          note: plan.note,
+          memBytes,
+        });
+      }
+      return { utf8Buf, isBinaryOrImage: false, key, rawSha1, meta, warnings: plan.warnings, note: plan.note };
+    })();
+    pending = loadPromise;
+    if (inflightKey) {
+      inFlightReads.set(inflightKey, loadPromise);
+      void loadPromise.finally(() => {
+        if (inFlightReads.get(inflightKey) === loadPromise) inFlightReads.delete(inflightKey);
+      });
+    }
   }
-  return utf8Buf;
+
+  const payload = await pending;
+  const notify = opts?.notify ?? ((note: string) => pushEncodingNote(absPath, note));
+  for (const warning of payload.warnings) notify(warning);
+  if (payload.note) notify(payload.note);
+  if (payload.isBinaryOrImage) return payload.utf8Buf;
+  if (opts?.observe && payload.key && payload.rawSha1) opts.observe(payload.key, payload.rawSha1);
+  if (payload.meta) opts?.onMeta?.(payload.meta);
+  return payload.utf8Buf;
 }
 
 function isNotFound(e: unknown): boolean {

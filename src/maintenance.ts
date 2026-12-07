@@ -1,7 +1,7 @@
 // Controlled encoding maintenance, rule inspection, and workspace health checks:
 // - /charset, /charset fix, /charset-explain, /charset-normalize-eol, /charset-convert
-import { constants, readdirSync, readFileSync, statSync } from "node:fs";
-import { access, lstat, readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, lstat, readdir, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { detectProjectHints, findNearestConfig, resolveLocale, CONFIG_FILENAME, type ProjectHint, type ResolvedConfig } from "./config";
 import { classifyBuffer, describeVerdict, type Verdict } from "./encoding/classify";
@@ -212,13 +212,14 @@ export async function normalizeFileLineEndings(
 const HEALTH_SKIP_DIRS = new Set([".git", ".svn", ".hg", "node_modules", "dist", "build", "target", ".next", "out"]);
 const MAX_HEALTH_FILES = 500;
 const MAX_HEALTH_FILE_BYTES = 2 * 1024 * 1024;
+const HEALTH_CONCURRENCY = 16;
 
-function collectWorkspaceFiles(rootDir: string, acc: string[]): void {
+async function collectWorkspaceFilesAsync(rootDir: string, acc: string[]): Promise<void> {
   const stack = [rootDir];
   while (stack.length > 0 && acc.length < MAX_HEALTH_FILES) {
     const cur = stack.pop()!;
     let entries: import("node:fs").Dirent[];
-    try { entries = readdirSync(cur, { withFileTypes: true }); } catch { continue; }
+    try { entries = await readdir(cur, { withFileTypes: true }); } catch { continue; }
     for (const e of entries) {
       if (acc.length >= MAX_HEALTH_FILES) break;
       if (e.isSymbolicLink()) continue;
@@ -231,44 +232,52 @@ function collectWorkspaceFiles(rootDir: string, acc: string[]): void {
   }
 }
 
-function forEachWorkspaceTextFile(
+async function forEachWorkspaceTextFileAsync(
   candidates: readonly string[],
   visit: (abs: string, buf: Buffer, verdict: Verdict) => void,
-): void {
-  for (const abs of candidates) {
-    let st: ReturnType<typeof statSync>;
-    try { st = statSync(abs); } catch { continue; }
-    if (!st.isFile() || st.size === 0 || st.size > MAX_HEALTH_FILE_BYTES) continue;
-    let buf: Buffer;
-    try { buf = readFileSync(abs); } catch { continue; }
-    if (detectSupportedImageMimeType(buf)) continue;
-    const v = classifyBuffer(buf, null, { exhaustive: false });
-    if (v.kind === "binary") continue;
-    visit(abs, buf, v);
-  }
+  signal?: AbortSignal,
+): Promise<void> {
+  let nextIdx = 0;
+  const worker = async () => {
+    while (nextIdx < candidates.length) {
+      if (signal?.aborted) return;
+      const abs = candidates[nextIdx++];
+      let st: Awaited<ReturnType<typeof stat>>;
+      try { st = await stat(abs); } catch { continue; }
+      if (!st.isFile() || st.size === 0 || st.size > MAX_HEALTH_FILE_BYTES) continue;
+      let buf: Buffer;
+      try { buf = await readFile(abs); } catch { continue; }
+      if (detectSupportedImageMimeType(buf)) continue;
+      const v = classifyBuffer(buf, null, { exhaustive: false });
+      if (v.kind === "binary") continue;
+      visit(abs, buf, v);
+    }
+  };
+  const workers = Math.min(HEALTH_CONCURRENCY, candidates.length);
+  await Promise.all(Array.from({ length: workers }, () => worker()));
 }
 
 /** Foolproof one-command workspace health check (`/charset` with no arguments). */
-export async function runQuickCharsetCheck(cwd: string): Promise<MaintenanceResult> {
+export async function runQuickCharsetCheck(cwd: string, signal?: AbortSignal): Promise<MaintenanceResult> {
   const found = await findNearestConfig(cwd);
   const isEn = resolveLocale(found?.config.locale) === "en";
   const hints = detectProjectHints(found?.configDir ?? cwd);
   const files: string[] = [];
-  collectWorkspaceFiles(cwd, files);
+  await collectWorkspaceFilesAsync(cwd, files);
 
   const encCounts = new Map<string, number>();
   const mixedFiles: string[] = [];
   const unknownFiles: string[] = [];
   let textFiles = 0;
 
-  forEachWorkspaceTextFile(files, (abs, buf, v) => {
+  await forEachWorkspaceTextFileAsync(files, (abs, buf, v) => {
     textFiles++;
     const label = v.kind === "ascii" ? "UTF-8/ASCII" : v.encoding;
     encCounts.set(label, (encCounts.get(label) ?? 0) + 1);
     const rel = path.relative(cwd, abs).replace(/\\/g, "/");
     if (v.kind === "unknown") unknownFiles.push(rel);
     else if (detectLineEndingKind(buf, v.encoding) === "MIXED") mixedFiles.push(rel);
-  });
+  }, signal);
 
   const dist = [...encCounts.entries()]
     .sort((a, b) => b[1] - a[1])
@@ -314,14 +323,14 @@ export async function autoFixMixedLineEndings(
   checkEditAbort(signal);
   const isEn = resolveLocale((await findNearestConfig(cwd))?.config.locale) === "en";
   const candidates: string[] = targetAbs ? [targetAbs] : [];
-  if (!targetAbs) collectWorkspaceFiles(cwd, candidates);
+  if (!targetAbs) await collectWorkspaceFilesAsync(cwd, candidates);
 
   const toFix: { abs: string; style: LineEndingStyle }[] = [];
-  forEachWorkspaceTextFile(candidates, (abs, buf, v) => {
+  await forEachWorkspaceTextFileAsync(candidates, (abs, buf, v) => {
     if (v.kind !== "unknown" && detectLineEndingKind(buf, v.encoding) === "MIXED") {
       toFix.push({ abs, style: dominantLineEndingStyle(buf, v.encoding) });
     }
-  });
+  }, signal);
 
   if (toFix.length === 0) {
     return {

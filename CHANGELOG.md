@@ -9,6 +9,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-07
+
+### Performance, Concurrency & Token Efficiency
+
+- **Per-Path Concurrent MCP Scheduler & 16-Way Parallel Reads (`src/mcp/server.ts`)**: Replaced the coarse global `mutatingChain` convoy barrier with a fine-grained 4-lane per-path scheduler (`read_paths`, `read_global`, `write_path`, `write_global`) and raised `MAX_CONCURRENT_READS` from `8` to `16`. Independent-file reads and writes now execute concurrently over a single `pi-charset-mcp` process without stalling each other, while same-file `read -> edit -> read` (including batch `paths[]` reads) and global operations (`initialize`, batches, `charset_apply_patch`, `auto_fix_eol`, `undo`) remain strictly linearized.
+- **Batch `charset_read({ paths: [...] })` (`src/mcp/server.ts`)**: Added parallel batch reading for up to 16 files in one MCP round-trip (supporting `outline`, `ranges`, `offset`/`limit`, `hashlines`, and `callerId`) with a shared `50 KiB` bounded output budget and per-file SHA-1 baseline + `readReceipt` recording. On 10 × 500-line GBK C modules, 1 batch `outline: true` call cut output from `273,070` to `4,098` chars (**66.6× fewer response tokens**, **10× fewer MCP round-trips**, `4.8 ms` warm / `60.6 ms` cold vs `76.5 ms` sequential).
+- **Sound Literal-Alternation Pass Pruning in `charset_grep` (`src/grep-core.ts`)**: Pure-ASCII regex alternations (e.g. `Motor_Ctrl|Encoder_Read|Pos_Loop`) now execute **1 `rg` pass (`["UTF-8"]`) instead of 6**, and Simplified-only CJK alternations (e.g. `标记|驱动|编码`) execute **2 passes (`["UTF-8", "GB18030"]`) instead of 6**, verified against decoded lines. Measured across 80 GBK files under 8-way concurrent grep fan-out: `873.4 ms -> 181.7 ms` (**4.81× faster**, 48 -> 8 `rg` processes).
+- **In-Flight Cold-Read Coalescing (`src/operations.ts`)**: Concurrent cold reads of the same uncached file now share a single disk read, deterministic classification, DBCS decode, and SHA-1 computation (keyed by path + config generation + size + mtimeNs and evicted on invalidation). Measured 12-way cold read of a 250 KB GBK file: `75.0 ms -> 3.3 ms` (**22.95× faster**, identical shared `Buffer` instance).
+- **Non-Blocking Async Workspace Scan (`src/maintenance.ts`)**: Converted `runQuickCharsetCheck` and `autoFixMixedLineEndings` from synchronous `readdirSync`/`statSync`/`readFileSync` loops to 16-way bounded-concurrency async filesystem traversal with `AbortSignal` support, eliminating event-loop stalls during concurrent MCP traffic.
+- **Compacted MCP Tool Schemas (`src/mcp/server.ts`)**: Trimmed verbose MCP tool descriptions while keeping all 7 tools, 3 `antigravity/alwaysLoad` markers, `annotations`, and all parameter contracts intact: `MCP_TOOLS` dropped `7,592 B -> 4,962 B` (**−34.6%** vs `v0.1.14`, **−41.3%** vs `v0.1.12`), and the 3 `alwaysLoad` core tools dropped `4,237 B -> 2,729 B` (**−35.6%**, ~680 tokens).
+- **Concurrency & Token Regression Suite (`test/concurrency-and-token-perf.test.ts`)**: Added 5 permanent regression tests covering sound alternation pass pruning, 12-way cold-read coalescing, 10-file batch `charset_read(paths[], outline: true, callerId)` + immediate `expectedVersion` edits, schema byte budget enforcement, and 16-way concurrent reads + independent edits + async `charset_check` over one real stdio MCP process.
+
 ## [0.1.14] - 2026-12-07
 
 ### Added & Improved

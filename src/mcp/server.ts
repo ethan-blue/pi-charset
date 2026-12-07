@@ -37,19 +37,21 @@ import {
   type ReadFileMeta,
   type ReadScope,
 } from "../operations";
+import { normalizePathKey } from "../path-key";
 import { buildFileOutline, formatLineRanges, sliceLinesBounded, type LineRange } from "../read-view";
 import { PLUGIN_VERSION } from "../version";
 
 const SUPPORTED_PROTOCOLS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 const DEFAULT_READ_LIMIT = 2000;
 const MAX_READ_BYTES = 50 * 1024;
+const MAX_BATCH_READ_PATHS = 16;
 const MAX_PENDING_REQUESTS = 64;
 const MAX_PENDING_BYTES = 32 * 1024 * 1024;
-const MAX_CONCURRENT_READS = 8;
+const MAX_CONCURRENT_READS = 16;
 const READ_ONLY_TOOLS = new Set(["charset_read", "charset_grep", "charset_check"]);
 const MCP_INSTRUCTIONS =
-  "Zero-config encoding-safe file tools (no .pi-charset.json needed): preserve GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8, BOM, and CRLF/LF. " +
-  "Pass charset_read's version as expectedVersion (or expectedVersions in charset_apply_patch) and optional callerId in multi-agent sessions.";
+  "Zero-config encoding-safe tools (no .pi-charset.json needed; preserves GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8, BOM, CRLF/LF). " +
+  "Use paths[]/outline/ranges to minimize tokens; pass version as expectedVersion + optional callerId.";
 
 class InputValidationError extends CharsetFault {
   constructor(message: string) {
@@ -200,10 +202,10 @@ const HASHLINE_ITEM_SCHEMA = {
   required: ["op"],
   properties: {
     op: { type: "string", enum: ["replace", "delete", "insert_after", "insert_before"] },
-    start: { type: "string", description: "Start anchor (<line>:<2-hex>) for replace/delete." },
-    end: { type: "string", description: "Inclusive end anchor (<line>:<2-hex>)." },
-    anchor: { type: "string", description: "Anchor (<line>:<2-hex>) for insert_after/insert_before." },
-    content: { type: "string", description: "Replacement or inserted text." },
+    start: { type: "string" },
+    end: { type: "string" },
+    anchor: { type: "string" },
+    content: { type: "string" },
   },
 } as const;
 
@@ -211,7 +213,7 @@ export const MCP_TOOLS = [
   {
     name: "charset_read",
     description:
-      "Read text preserving encoding/BOM/EOL (GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8); returns SHA-1 version and readReceipt. Bounded output; supports outline, ranges, offset/limit, hashlines.",
+      "Encoding-safe read (GBK/GB18030/CJK/UTF-16/UTF-8) returning SHA-1 version/readReceipt. Supports batch paths[], outline, ranges, offset/limit, hashlines.",
     annotations: {
       title: "Read File (Encoding-Safe)",
       readOnlyHint: true,
@@ -224,26 +226,26 @@ export const MCP_TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        path: { type: "string", description: "File path (or file_path)." },
-        file_path: { type: "string", description: "Path alias." },
-        offset: { type: "number", description: "1-based start line." },
-        limit: { type: "number", description: "Max lines." },
+        path: { type: "string" },
+        file_path: { type: "string" },
+        paths: { type: "array", items: { type: "string" }, description: "Batch read up to 16 files in parallel." },
+        offset: { type: "number" },
+        limit: { type: "number" },
         ranges: {
           type: "array",
           items: { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 },
-          description: "Disjoint 1-based inclusive [[start, end], ...] slices.",
+          description: "[[start,end],...] 1-based slices.",
         },
-        outline: { type: "boolean", description: "Symbol outline with <line>:<2-hex>| anchors." },
-        hashlines: { type: "boolean", description: "Prefix lines with <line>:<2-hex>| anchors." },
-        callerId: { type: "string", description: "Logical caller ID for per-caller read-receipt isolation." },
-        cwd: { type: "string", description: "Workspace root override." },
+        outline: { type: "boolean" },
+        hashlines: { type: "boolean" },
+        callerId: { type: "string" },
+        cwd: { type: "string" },
       },
     },
   },
   {
     name: "charset_write",
-    description:
-      "Write text via Gate 1/2/3 (preserves encoding/BOM/EOL or inherits sibling/config, atomic replace, SHA-1/expectedVersion/callerId guard, undo).",
+    description: "Gate-1/2/3 encoding-safe write (preserves encoding/BOM/EOL, atomic replace, expectedVersion/callerId guard, undo).",
     annotations: {
       title: "Write File (Encoding-Safe)",
       readOnlyHint: false,
@@ -256,19 +258,18 @@ export const MCP_TOOLS = [
       additionalProperties: false,
       required: ["content"],
       properties: {
-        path: { type: "string", description: "File path (or file_path)." },
-        file_path: { type: "string", description: "Path alias." },
-        content: { type: "string", description: "UTF-8 text to encode and write." },
-        expectedVersion: { type: "string", description: "Expected SHA-1 from prior read/write/edit, or 'absent' for new file." },
-        callerId: { type: "string", description: "Logical caller ID for per-caller read-receipt isolation." },
-        cwd: { type: "string", description: "Workspace root override." },
+        path: { type: "string" },
+        file_path: { type: "string" },
+        content: { type: "string" },
+        expectedVersion: { type: "string", description: "SHA-1 or 'absent'." },
+        callerId: { type: "string" },
+        cwd: { type: "string" },
       },
     },
   },
   {
     name: "charset_edit",
-    description:
-      "Atomic encoding/BOM/EOL-preserving edit. Pass exactly one of: edits ([{oldText, newText}]), hashlines, patch (unified/Codex/Aider), or wholeFile.",
+    description: "Atomic encoding/BOM/EOL-preserving edit. Pass one of: edits, hashlines, patch, or wholeFile.",
     annotations: {
       title: "Edit File (Encoding-Safe)",
       readOnlyHint: false,
@@ -281,8 +282,8 @@ export const MCP_TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        path: { type: "string", description: "File path (or file_path)." },
-        file_path: { type: "string", description: "Path alias." },
+        path: { type: "string" },
+        file_path: { type: "string" },
         edits: {
           type: "array",
           items: {
@@ -291,25 +292,19 @@ export const MCP_TOOLS = [
             required: ["oldText", "newText"],
             properties: { oldText: { type: "string" }, newText: { type: "string" } },
           },
-          description: "Exact non-overlapping Search/Replace pairs.",
         },
-        hashlines: {
-          type: "array",
-          items: HASHLINE_ITEM_SCHEMA,
-          description: "Anchored Hashline ops (replace|delete|insert_after|insert_before).",
-        },
-        patch: { type: "string", description: "Single-file unified, Codex, or Aider diff." },
-        wholeFile: { type: "string", description: "Full replacement text." },
-        expectedVersion: { type: "string", description: "Expected SHA-1 from prior read/write/edit." },
-        callerId: { type: "string", description: "Logical caller ID for per-caller read-receipt isolation." },
-        cwd: { type: "string", description: "Workspace root override." },
+        hashlines: { type: "array", items: HASHLINE_ITEM_SCHEMA },
+        patch: { type: "string" },
+        wholeFile: { type: "string" },
+        expectedVersion: { type: "string" },
+        callerId: { type: "string" },
+        cwd: { type: "string" },
       },
     },
   },
   {
     name: "charset_apply_patch",
-    description:
-      "Pre-validate and apply multi-file patch (Codex `*** Begin Patch`, Aider SEARCH/REPLACE, or `diff --git`) with path locks, per-file expectedVersions/callerId checks, and batch undo.",
+    description: "Atomic multi-file patch (Codex/Aider/diff) with path locks, expectedVersions/callerId checks, batch undo.",
     annotations: {
       title: "Apply Multi-File Patch (Encoding-Safe)",
       readOnlyHint: false,
@@ -322,21 +317,16 @@ export const MCP_TOOLS = [
       additionalProperties: false,
       required: ["patch"],
       properties: {
-        patch: { type: "string", description: "Multi-file patch text." },
-        expectedVersions: {
-          type: "object",
-          additionalProperties: { type: "string" },
-          description: "Map of target path to expected SHA-1 (or 'absent' for new files).",
-        },
-        callerId: { type: "string", description: "Logical caller ID for per-caller read-receipt isolation." },
-        cwd: { type: "string", description: "Workspace root override." },
+        patch: { type: "string" },
+        expectedVersions: { type: "object", additionalProperties: { type: "string" } },
+        callerId: { type: "string" },
+        cwd: { type: "string" },
       },
     },
   },
   {
     name: "charset_grep",
-    description:
-      "Multi-encoding ripgrep across UTF-8/GBK/GB18030/Big5/Shift_JIS/EUC-KR/EUC-JP/UTF-16. Supports filesOnly and hashlines; ripgrep errors propagate explicitly.",
+    description: "Multi-encoding ripgrep (UTF-8/GBK/GB18030/CJK/UTF-16). Supports filesOnly and hashlines.",
     annotations: {
       title: "Search Files (Multi-Encoding)",
       readOnlyHint: true,
@@ -350,24 +340,23 @@ export const MCP_TOOLS = [
       additionalProperties: false,
       required: ["pattern"],
       properties: {
-        pattern: { type: "string", description: "Regex (or literal when literal=true)." },
-        path: { type: "string", description: "Search path (default: workspace root)." },
-        file_path: { type: "string", description: "Path alias." },
-        glob: { type: "string", description: "File glob filter (e.g. '*.c')." },
+        pattern: { type: "string" },
+        path: { type: "string" },
+        file_path: { type: "string" },
+        glob: { type: "string" },
         ignoreCase: { type: "boolean" },
         literal: { type: "boolean" },
         context: { type: "number" },
         limit: { type: "number" },
-        hashlines: { type: "boolean", description: "Prefix hits with <line>:<2-hex>| anchors." },
-        filesOnly: { type: "boolean", description: "Return matching paths and hit counts only." },
-        cwd: { type: "string", description: "Workspace root override." },
+        hashlines: { type: "boolean" },
+        filesOnly: { type: "boolean" },
+        cwd: { type: "string" },
       },
     },
   },
   {
     name: "charset_check",
-    description:
-      "Read-only encoding diagnostics: pass path to explain verdict/rule/BOM/EOL; omit path for workspace health scan.",
+    description: "Read-only diagnostics: pass path to explain file encoding/BOM/EOL; omit path for workspace health scan.",
     annotations: {
       title: "Check Encoding & Health",
       readOnlyHint: true,
@@ -379,16 +368,15 @@ export const MCP_TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        path: { type: "string", description: "File path to explain." },
-        file_path: { type: "string", description: "Path alias." },
-        cwd: { type: "string", description: "Workspace root override." },
+        path: { type: "string" },
+        file_path: { type: "string" },
+        cwd: { type: "string" },
       },
     },
   },
   {
     name: "charset_fix",
-    description:
-      "Gate-1/2-verified maintenance: normalize_eol, auto_fix_eol, convert (with BOM), or undo (supports dryRun).",
+    description: "Gate-1/2 maintenance: normalize_eol, auto_fix_eol, convert, or undo (supports dryRun).",
     annotations: {
       title: "Fix Encoding / EOL / Undo",
       readOnlyHint: false,
@@ -402,13 +390,13 @@ export const MCP_TOOLS = [
       required: ["action"],
       properties: {
         action: { type: "string", enum: ["normalize_eol", "convert", "auto_fix_eol", "undo"] },
-        path: { type: "string", description: "Target path (required for normalize_eol/convert)." },
-        file_path: { type: "string", description: "Path alias." },
-        to: { type: "string", description: "Target EOL ('CRLF'|'LF') or encoding ('UTF-8'|'GBK'|...)." },
-        bom: { type: "boolean", description: "BOM override for convert." },
-        dryRun: { type: "boolean", description: "Preview without disk/journal changes." },
-        target: { type: "string", description: "Undo target ('#<id>', 'b<batchId>', or path)." },
-        cwd: { type: "string", description: "Workspace root override." },
+        path: { type: "string" },
+        file_path: { type: "string" },
+        to: { type: "string" },
+        bom: { type: "boolean" },
+        dryRun: { type: "boolean" },
+        target: { type: "string" },
+        cwd: { type: "string" },
       },
     },
   },
@@ -484,10 +472,18 @@ export function createMcpDispatcher(
 
     if (name === "charset_read") {
       const pathArg = coercePathArg(args);
-      if (!pathArg) {
+      const rawPaths = args.paths !== undefined ? coerceArrayArg<unknown>(args.paths, "paths", false) : undefined;
+      if (pathArg && rawPaths !== undefined) {
         return failTool(
-          "[INVALID_INPUT; not_applied] path is required.",
-          { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass path or file_path." },
+          "[INVALID_INPUT; not_applied] Supply either path/file_path or paths[], not both.",
+          { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass path for a single file or paths[] for batch read." },
+          "read",
+        );
+      }
+      if (!pathArg && rawPaths === undefined) {
+        return failTool(
+          "[INVALID_INPUT; not_applied] path (or paths[]) is required.",
+          { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass path, file_path, or paths[]." },
           "read",
         );
       }
@@ -498,98 +494,179 @@ export function createMcpDispatcher(
       const rangesArg = coerceArrayArg<LineRange>(args.ranges, "ranges", false);
       const callerId = coerceOptionalString(args, "callerId");
 
-      const absPath = await resolveReadPathCompat(pathArg, baseCwd);
-      const epoch = scope.epoch;
-      let observed: { key: string; version: string } | undefined;
-      let meta: ReadFileMeta | undefined;
-      const notes: string[] = [];
-      const readOps = makeReadOperations(
-        (key, version) => { observed = { key, version }; },
-        (note) => { if (notes.length < 6 && !notes.includes(note)) notes.push(note); },
-        (m) => { meta = m; },
-      );
-      const buf = await readOps.readFile(absPath);
-      if (detectSupportedImageMimeType(buf)) {
-        return failTool(
-          `[BINARY_IMAGE] ${absPath} (${buf.length}B) is an image file; use a binary/image reader.`,
-          { code: "BINARY_FILE", category: "policy", phase: "detect", outcome: "not_applied", retryable: false, actionHint: "Use an image/binary reader for image files.", fileBytes: buf.length },
-          "read",
+      const readOne = async (targetPath: string, perFileBudget: number): Promise<ToolCallOutcome & { absPath?: string }> => {
+        const absPath = await resolveReadPathCompat(targetPath, baseCwd);
+        const epoch = scope.epoch;
+        let observed: { key: string; version: string } | undefined;
+        let meta: ReadFileMeta | undefined;
+        const notes: string[] = [];
+        const readOps = makeReadOperations(
+          (key, version) => { observed = { key, version }; },
+          (note) => { if (notes.length < 6 && !notes.includes(note)) notes.push(note); },
+          (m) => { meta = m; },
         );
-      }
-      if (containsNul(buf)) {
-        return failTool(
-          `[BINARY_FILE] ${absPath} (${buf.length}B) contains NUL bytes and cannot be displayed as text.`,
-          { code: "BINARY_FILE", category: "policy", phase: "detect", outcome: "not_applied", retryable: false, actionHint: "Binary files are refused by text tools.", fileBytes: buf.length },
-          "read",
-        );
-      }
-      if (scope.epoch === epoch && observed) {
-        scope.baselines.set(observed.key, observed.version);
-        recordCallerBaseline(scope, callerId, observed.key, observed.version);
-      }
+        const buf = await readOps.readFile(absPath);
+        if (detectSupportedImageMimeType(buf)) {
+          return {
+            ...failTool(
+              `[BINARY_IMAGE] ${absPath} (${buf.length}B) is an image file; use a binary/image reader.`,
+              { code: "BINARY_FILE", category: "policy", phase: "detect", outcome: "not_applied", retryable: false, actionHint: "Use an image/binary reader for image files.", fileBytes: buf.length },
+              "read",
+            ),
+            absPath,
+          };
+        }
+        if (containsNul(buf)) {
+          return {
+            ...failTool(
+              `[BINARY_FILE] ${absPath} (${buf.length}B) contains NUL bytes and cannot be displayed as text.`,
+              { code: "BINARY_FILE", category: "policy", phase: "detect", outcome: "not_applied", retryable: false, actionHint: "Binary files are refused by text tools.", fileBytes: buf.length },
+              "read",
+            ),
+            absPath,
+          };
+        }
+        if (scope.epoch === epoch && observed) {
+          scope.baselines.set(observed.key, observed.version);
+          recordCallerBaseline(scope, callerId, observed.key, observed.version);
+        }
 
-      const cfgHashlines =
-        hashlinesOpt !== undefined
-          ? hashlinesOpt
-          : ((await findNearestConfig(path.dirname(absPath)))?.config.hashlines ?? getRuntimeDefaults()?.hashlines) === true;
-      const decoded = buf.toString("utf8");
-      const badge = formatBadge(meta);
-      const header = badge && !outlineArg ? `[${badge}]\n` : "";
-      const mixedNote = meta?.lineEnding === "MIXED"
-        ? "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via charset_fix(action='normalize_eol')]"
-        : "";
-      const suffix = notesToSuffix(notes) + mixedNote;
-      const overheadBytes = Buffer.byteLength(header, "utf8") + Buffer.byteLength(suffix, "utf8");
-      const viewBudget = Math.max(512, MAX_READ_BYTES - overheadBytes);
+        const cfgHashlines =
+          hashlinesOpt !== undefined
+            ? hashlinesOpt
+            : ((await findNearestConfig(path.dirname(absPath)))?.config.hashlines ?? getRuntimeDefaults()?.hashlines) === true;
+        const decoded = buf.toString("utf8");
+        const badge = formatBadge(meta);
+        const header = badge && !outlineArg ? `[${badge}]\n` : "";
+        const mixedNote = meta?.lineEnding === "MIXED"
+          ? "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via charset_fix(action='normalize_eol')]"
+          : "";
+        const suffix = notesToSuffix(notes) + mixedNote;
+        const overheadBytes = Buffer.byteLength(header, "utf8") + Buffer.byteLength(suffix, "utf8");
+        const viewBudget = Math.max(512, perFileBudget - overheadBytes);
 
-      let body: string;
-      let truncated = false;
-      if (outlineArg) {
-        body = buildFileOutline(decoded, absPath, {
-          offset: offsetArg,
-          limit: limitArg,
-          encodingLabel: badge,
-        }).text;
-      } else if (rangesArg !== undefined) {
-        const view = formatLineRanges(decoded, rangesArg, cfgHashlines, viewBudget);
-        body = view.text;
-        truncated = view.truncated;
-      } else {
-        const view = sliceLinesBounded(
-          decoded,
-          offsetArg ?? 1,
-          limitArg ?? DEFAULT_READ_LIMIT,
-          cfgHashlines,
-          viewBudget,
-        );
-        body = view.text;
-        truncated = view.truncated;
-      }
-      return {
-        text: `${header}${body}${suffix}`,
-        structuredContent: {
-          path: absPath,
-          ...(observed
-            ? {
-                version: observed.version,
-                readReceipt: {
-                  path: absPath,
+        let body: string;
+        let truncated = false;
+        if (outlineArg) {
+          body = buildFileOutline(decoded, absPath, {
+            offset: offsetArg,
+            limit: limitArg,
+            encodingLabel: badge,
+          }).text;
+        } else if (rangesArg !== undefined) {
+          const view = formatLineRanges(decoded, rangesArg, cfgHashlines, viewBudget);
+          body = view.text;
+          truncated = view.truncated;
+        } else {
+          const view = sliceLinesBounded(
+            decoded,
+            offsetArg ?? 1,
+            limitArg ?? DEFAULT_READ_LIMIT,
+            cfgHashlines,
+            viewBudget,
+          );
+          body = view.text;
+          truncated = view.truncated;
+        }
+        return {
+          absPath,
+          text: `${header}${body}${suffix}`,
+          structuredContent: {
+            path: absPath,
+            ...(observed
+              ? {
                   version: observed.version,
-                  ...(callerId?.trim() ? { callerId: callerId.trim() } : {}),
+                  readReceipt: {
+                    path: absPath,
+                    version: observed.version,
+                    ...(callerId?.trim() ? { callerId: callerId.trim() } : {}),
+                  },
+                }
+              : {}),
+            ...(meta
+              ? {
+                  encoding: meta.encoding,
+                  bom: meta.bom,
+                  eol: meta.lineEnding,
+                  kind: meta.kind,
+                  bytesOnDisk: meta.bytesOnDisk,
+                }
+              : {}),
+            truncated,
+          },
+        };
+      };
+
+      if (rawPaths !== undefined) {
+        if (rawPaths.length === 0 || rawPaths.length > MAX_BATCH_READ_PATHS) {
+          return failTool(
+            `[INVALID_INPUT; not_applied] paths[] must contain 1..${MAX_BATCH_READ_PATHS} file paths.`,
+            { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: `Pass between 1 and ${MAX_BATCH_READ_PATHS} paths.` },
+            "read",
+          );
+        }
+        const batchPaths: string[] = [];
+        for (let i = 0; i < rawPaths.length; i++) {
+          const item = rawPaths[i];
+          if (typeof item !== "string" || !item.trim()) {
+            return failTool(
+              `[INVALID_INPUT; not_applied] paths[${i}] must be a non-empty string.`,
+              { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass valid file path strings in paths[]." },
+              "read",
+            );
+          }
+          batchPaths.push(item);
+        }
+        const perFileBudget = Math.max(1024, Math.floor((MAX_READ_BYTES - batchPaths.length * 120) / batchPaths.length));
+        const outcomes = await Promise.all(
+          batchPaths.map(async (p) => {
+            try {
+              return { requested: p, outcome: await readOne(p, perFileBudget) };
+            } catch (err) {
+              const fault = faultFromCaught(err);
+              recordFault(fault, "read");
+              const msg = err instanceof Error ? err.message : String(err);
+              return {
+                requested: p,
+                outcome: {
+                  text: msg,
+                  isError: true,
+                  structuredContent: { path: p, error: toMcpErrorEnvelope(fault) },
                 },
-              }
-            : {}),
-          ...(meta
-            ? {
-                encoding: meta.encoding,
-                bom: meta.bom,
-                eol: meta.lineEnding,
-                kind: meta.kind,
-                bytesOnDisk: meta.bytesOnDisk,
-              }
-            : {}),
-          truncated,
-        },
+              };
+            }
+          }),
+        );
+        const sections: string[] = [];
+        const files: Record<string, unknown>[] = [];
+        const readReceipts: Record<string, unknown>[] = [];
+        let errorCount = 0;
+        for (const { requested, outcome } of outcomes) {
+          if (outcome.isError) {
+            errorCount++;
+            sections.push(`=== ${requested} [ERROR] ===\n${outcome.text}`);
+            files.push({ requested, ok: false, ...(outcome.structuredContent ?? {}) });
+          } else {
+            const sc = outcome.structuredContent ?? {};
+            sections.push(`=== ${requested} ===\n${outcome.text}`);
+            files.push({ requested, ok: true, ...sc });
+            if (sc.readReceipt && typeof sc.readReceipt === "object") {
+              readReceipts.push(sc.readReceipt as Record<string, unknown>);
+            }
+          }
+        }
+        return {
+          text: sections.join("\n\n"),
+          ...(errorCount === outcomes.length ? { isError: true } : {}),
+          structuredContent: { files, readReceipts, count: outcomes.length, errors: errorCount },
+        };
+      }
+
+      const single = await readOne(pathArg!, MAX_READ_BYTES);
+      return {
+        text: single.text,
+        ...(single.isError ? { isError: true } : {}),
+        ...(single.structuredContent ? { structuredContent: single.structuredContent } : {}),
       };
     }
 
@@ -790,7 +867,7 @@ export function createMcpDispatcher(
           structuredContent: { ok: res.ok, path: absPath },
         };
       }
-      const res = await runQuickCharsetCheck(baseCwd);
+      const res = await runQuickCharsetCheck(baseCwd, signal);
       return {
         text: res.text,
         structuredContent: { ok: res.ok, workspace: baseCwd },
@@ -1033,31 +1110,88 @@ export function createMcpDispatcher(
   return { handleRequest, scope };
 }
 
-function isConcurrentReadOnlyMessage(parsed: unknown): boolean {
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+type DispatchLane =
+  | { readonly kind: "read_paths"; readonly pathKeys: readonly string[] }
+  | { readonly kind: "read_global" }
+  | { readonly kind: "write_path"; readonly pathKey: string }
+  | { readonly kind: "write_global" };
+
+function classifyDispatchLane(parsed: unknown, defaultCwd: string): DispatchLane {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { kind: "write_global" };
   const req = parsed as Record<string, unknown>;
   const method = req.method;
   if (method === "ping" || method === "tools/list" || method === "resources/list" || method === "resources/templates/list" || method === "prompts/list") {
-    return true;
+    return { kind: "read_global" };
   }
-  if (method === "tools/call") {
-    const params = req.params as Record<string, unknown> | undefined;
-    return typeof params?.name === "string" && READ_ONLY_TOOLS.has(params.name);
+  if (method !== "tools/call") return { kind: "write_global" };
+  const params = req.params as Record<string, unknown> | undefined;
+  const toolName = typeof params?.name === "string" ? params.name : "";
+  const rawArgs = params?.arguments;
+  const args = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? (rawArgs as Record<string, unknown>) : {};
+  const cwdArg = typeof args.cwd === "string" && args.cwd.trim() ? path.resolve(defaultCwd, args.cwd) : defaultCwd;
+  const rawPath = typeof args.path === "string" && args.path.trim()
+    ? args.path
+    : typeof args.file_path === "string" && args.file_path.trim()
+      ? args.file_path
+      : null;
+
+  const tryKey = (p: string): string | null => {
+    try { return normalizePathKey(resolveEditPath(p, cwdArg)); } catch { return null; }
+  };
+
+  if (READ_ONLY_TOOLS.has(toolName)) {
+    if (toolName === "charset_read" && args.paths !== undefined) {
+      let rawPaths: unknown = args.paths;
+      if (typeof rawPaths === "string") {
+        try { rawPaths = JSON.parse(rawPaths); } catch { rawPaths = undefined; }
+      }
+      if (Array.isArray(rawPaths) && rawPaths.length > 0 && rawPaths.length <= MAX_BATCH_READ_PATHS) {
+        const keys = new Set<string>();
+        let allValid = true;
+        for (const p of rawPaths) {
+          if (typeof p !== "string" || !p.trim()) { allValid = false; break; }
+          const k = tryKey(p);
+          if (!k) { allValid = false; break; }
+          keys.add(k);
+        }
+        if (allValid && keys.size > 0) return { kind: "read_paths", pathKeys: [...keys] };
+      }
+      return { kind: "read_global" };
+    }
+    if ((toolName === "charset_read" || toolName === "charset_check") && rawPath) {
+      const k = tryKey(rawPath);
+      if (k) return { kind: "read_paths", pathKeys: [k] };
+    }
+    return { kind: "read_global" };
   }
-  return false;
+  if (toolName === "charset_write" || toolName === "charset_edit") {
+    const k = rawPath ? tryKey(rawPath) : null;
+    if (k) return { kind: "write_path", pathKey: k };
+  }
+  if (toolName === "charset_fix") {
+    const action = typeof args.action === "string" ? args.action : "";
+    if ((action === "normalize_eol" || action === "convert") && rawPath) {
+      const k = tryKey(rawPath);
+      if (k) return { kind: "write_path", pathKey: k };
+    }
+  }
+  return { kind: "write_global" };
 }
 
-/** Run the MCP server over stdin/stdout (supports newline-delimited JSON-RPC and Content-Length framing, concurrent read-only dispatch, backpressure drain, cancellation, and error isolation). */
+/** Run the MCP server over stdin/stdout (newline/Content-Length framing, per-path concurrent read/write scheduling, backpressure drain, cancellation, and error isolation). */
 export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?: string }): void {
   const { handleRequest } = createMcpDispatcher(defaultCwd, createReadScope(), { client: opts?.client });
   let useContentLength = false;
   let sendChain = Promise.resolve();
-  let mutatingChain = Promise.resolve();
+  let globalBarrier = Promise.resolve();
+  const pathMutatingChains = new Map<string, Promise<void>>();
+  const pathActiveReads = new Map<string, Set<Promise<void>>>();
+  const allActiveReads = new Set<Promise<void>>();
+  const allActiveMutations = new Set<Promise<void>>();
   let pendingCount = 0;
   let pendingBytes = 0;
   let activeReads = 0;
   const readWaiters: Array<() => void> = [];
-  const activeReadPromises = new Set<Promise<void>>();
   const activeTasks = new Set<Promise<void>>();
   const inFlight = new Map<string | number, AbortController>();
 
@@ -1253,10 +1387,12 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
 
       pendingCount += memberCount;
       pendingBytes += rawBytes;
-      const waitForReads = [...activeReadPromises];
-      const task = mutatingChain.then(async () => {
+      const waitForReads = [...allActiveReads];
+      const waitForMutations = [...allActiveMutations];
+      const task = globalBarrier.then(async () => {
         try {
           if (waitForReads.length > 0) await Promise.allSettled(waitForReads);
+          if (waitForMutations.length > 0) await Promise.allSettled(waitForMutations);
           const responses: JsonRpcResponse[] = [];
           for (const entry of registrations) {
             if (entry.dupError) {
@@ -1279,7 +1415,7 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
           pendingBytes -= rawBytes;
         }
       });
-      mutatingChain = task;
+      globalBarrier = task;
       void trackTask(task);
       return;
     }
@@ -1313,13 +1449,22 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
     pendingCount++;
     pendingBytes += rawBytes;
 
-    // Run read-only tool calls & metadata queries concurrently (after initialize and any prior mutations) so multi-file
-    // reads/greps do not head-of-line block each other and can be cancelled out-of-band immediately.
-    if (isConcurrentReadOnlyMessage(parsed)) {
-      const waitForMutations = mutatingChain;
+    const lane = classifyDispatchLane(parsed, defaultCwd);
+
+    // 1. Path-scoped read (single or batch `charset_read` / single-path `charset_check`):
+    // runs concurrently with unrelated reads AND unrelated file writes; waits only for globalBarrier
+    // and prior writes targeting the exact same file path(s).
+    if (lane.kind === "read_paths") {
+      const waitGlobal = globalBarrier;
+      const waitSamePathWrites: Promise<void>[] = [];
+      for (const k of lane.pathKeys) {
+        const chain = pathMutatingChains.get(k);
+        if (chain) waitSamePathWrites.push(chain);
+      }
       const readPromise = (async () => {
         try {
-          await waitForMutations;
+          await waitGlobal;
+          if (waitSamePathWrites.length > 0) await Promise.allSettled(waitSamePathWrites);
           await acquireReadSlot();
           try {
             const res = await runSingle(parsed, preReg);
@@ -1335,16 +1480,97 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
           pendingBytes -= rawBytes;
         }
       })();
-      activeReadPromises.add(readPromise);
-      readPromise.finally(() => activeReadPromises.delete(readPromise));
+      for (const k of lane.pathKeys) {
+        let set = pathActiveReads.get(k);
+        if (!set) {
+          set = new Set();
+          pathActiveReads.set(k, set);
+        }
+        set.add(readPromise);
+      }
+      allActiveReads.add(readPromise);
+      void readPromise.finally(() => {
+        for (const k of lane.pathKeys) {
+          const set = pathActiveReads.get(k);
+          if (set) {
+            set.delete(readPromise);
+            if (set.size === 0 && pathActiveReads.get(k) === set) pathActiveReads.delete(k);
+          }
+        }
+        allActiveReads.delete(readPromise);
+      });
       void trackTask(readPromise);
       return;
     }
 
-    const waitForReads = [...activeReadPromises];
-    const task = mutatingChain.then(async () => {
+    // 2. Multi-file / workspace-wide read (`charset_grep`, `charset_read(paths)`, `charset_check()`):
+    // runs up to MAX_CONCURRENT_READS in parallel after prior mutations settle, never stalling unrelated reads.
+    if (lane.kind === "read_global") {
+      const waitGlobal = globalBarrier;
+      const waitMutations = [...allActiveMutations];
+      const readPromise = (async () => {
+        try {
+          await waitGlobal;
+          if (waitMutations.length > 0) await Promise.allSettled(waitMutations);
+          await acquireReadSlot();
+          try {
+            const res = await runSingle(parsed, preReg);
+            if (res) await send(res);
+          } finally {
+            releaseReadSlot();
+          }
+        } catch (err) {
+          await send({ jsonrpc: "2.0", id: null, error: { code: -32603, message: `Internal error: ${err instanceof Error ? err.message : String(err)}` } });
+        } finally {
+          if (preReg && inFlight.get(preReg.idKey) === preReg.controller) inFlight.delete(preReg.idKey);
+          pendingCount--;
+          pendingBytes -= rawBytes;
+        }
+      })();
+      allActiveReads.add(readPromise);
+      void readPromise.finally(() => allActiveReads.delete(readPromise));
+      void trackTask(readPromise);
+      return;
+    }
+
+    // 3. Single-file mutation (`charset_edit`, `charset_write`, single-file `charset_fix`):
+    // serializes strictly against same-file reads/writes while running in parallel with other files!
+    if (lane.kind === "write_path") {
+      const waitGlobal = globalBarrier;
+      const prevPathChain = pathMutatingChains.get(lane.pathKey) ?? Promise.resolve();
+      const waitSamePathReads = [...(pathActiveReads.get(lane.pathKey) ?? [])];
+      const task = prevPathChain.then(async () => {
+        try {
+          await waitGlobal;
+          if (waitSamePathReads.length > 0) await Promise.allSettled(waitSamePathReads);
+          const res = await runSingle(parsed, preReg);
+          if (res) await send(res);
+        } catch (err) {
+          await send({ jsonrpc: "2.0", id: null, error: { code: -32603, message: `Internal error: ${err instanceof Error ? err.message : String(err)}` } });
+        } finally {
+          if (preReg && inFlight.get(preReg.idKey) === preReg.controller) inFlight.delete(preReg.idKey);
+          pendingCount--;
+          pendingBytes -= rawBytes;
+        }
+      });
+      pathMutatingChains.set(lane.pathKey, task);
+      allActiveMutations.add(task);
+      void task.finally(() => {
+        if (pathMutatingChains.get(lane.pathKey) === task) pathMutatingChains.delete(lane.pathKey);
+        allActiveMutations.delete(task);
+      });
+      void trackTask(task);
+      return;
+    }
+
+    // 4. Global / multi-file mutation (`initialize`, `charset_apply_patch`, `auto_fix_eol`, `undo`):
+    // linearizes cleanly across the whole server without starving subsequent per-path concurrency.
+    const waitForReads = [...allActiveReads];
+    const waitForMutations = [...allActiveMutations];
+    const task = globalBarrier.then(async () => {
       try {
         if (waitForReads.length > 0) await Promise.allSettled(waitForReads);
+        if (waitForMutations.length > 0) await Promise.allSettled(waitForMutations);
         const res = await runSingle(parsed, preReg);
         if (res) await send(res);
       } catch (err) {
@@ -1355,7 +1581,7 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
         pendingBytes -= rawBytes;
       }
     });
-    mutatingChain = task;
+    globalBarrier = task;
     void trackTask(task);
   };
 

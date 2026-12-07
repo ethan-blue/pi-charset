@@ -186,16 +186,45 @@ const GB_SUPERSET = "GB18030";
 const GB_FAMILY = new Set(["GBK", "GB2312", "GB_2312", "HZ-GB-2312", "CP936", "WINDOWS-936"]);
 const ZERO_CONFIG_CJK = ["GB18030", "BIG5", "SHIFT_JIS", "EUC-KR", "EUC-JP"] as const;
 
+const REGEX_META = /[\\^$.*+?()[\]{}|]/;
+const REGEX_META_EXCEPT_PIPE = /[\\^$.*+?()[\]{}]/;
+
+/**
+ * If `pattern` is either a fixed literal or a pure top-level alternation of non-empty literals (`A|B|C` with no other
+ * regex metacharacters), return its literal branches; otherwise return null.
+ * Mathematically sound: `A|B` matches a line iff at least one literal branch matches it.
+ */
+function extractLiteralBranches(pattern: string, literal: boolean | undefined): string[] | null {
+  if (literal) return [pattern];
+  if (!REGEX_META.test(pattern)) return [pattern];
+  if (!REGEX_META_EXCEPT_PIPE.test(pattern) && pattern.includes("|")) {
+    const parts = pattern.split("|");
+    if (parts.every((p) => p.length > 0)) return parts;
+  }
+  return null;
+}
+
+function canEncodeCaselessNonAscii(branch: string, enc: string): boolean {
+  let caselessNonAscii = "";
+  for (const ch of branch) {
+    if ((ch.codePointAt(0) ?? 0) > 0x7f && ch.toLowerCase() === ch.toUpperCase()) {
+      caselessNonAscii += ch;
+    }
+  }
+  return caselessNonAscii.length === 0 || canEncodeAll(caselessNonAscii, enc);
+}
+
 export function buildEncodingPasses(found: FoundConfig | null, pattern: string, regex = false): string[] {
   const passes = ["UTF-8"];
   const hasNonAscii = /[^\x00-\x7f]/.test(pattern);
-  const hasRegexMeta = regex && REGEX_META.test(pattern);
-  // Plain ASCII words (whether literal=true or default regex without metacharacters) are found by the
-  // single UTF-8 pass and verified against any non-UTF-8 file's decoded lines in `trusted()`.
-  if (!hasRegexMeta && !hasNonAscii) return passes;
+  const literalBranches = extractLiteralBranches(pattern, !regex);
+  // Plain ASCII words and pure-ASCII literal alternations (`foo|bar|baz`) are byte-identical across UTF-8 and
+  // every CJK encoding (and ripgrep auto-detects UTF-16 BOM on the UTF-8 pass); non-ASCII lines are verified
+  // against each file's decoded lines in `trusted()`.
+  if (literalBranches !== null && !hasNonAscii) return passes;
   if (!found) {
     if (!hasNonAscii) {
-      // Actual regex (e.g. `TODO.*fix`) needs all zero-config CJK passes so multi-byte spans match across families.
+      // Actual regex with metacharacters (e.g. `TODO.*fix`) needs all zero-config CJK passes.
       passes.push(...ZERO_CONFIG_CJK);
       return passes;
     }
@@ -213,7 +242,7 @@ export function buildEncodingPasses(found: FoundConfig | null, pattern: string, 
     try { n = normalizeEncoding(name); } catch { n = null; }
     if (!n || n.toUpperCase() === "UTF-8") return;
     if (isSingleByteEncoding(n)) {
-      if (!forced || (!regex && !canEncodeAll(pattern, n))) return;
+      if (!forced || (literalBranches !== null && !literalBranches.some((b) => canEncodeAll(b, n!)))) return;
     }
     declared.add(n.toUpperCase());
   };
@@ -233,18 +262,11 @@ export function buildEncodingPasses(found: FoundConfig | null, pattern: string, 
   return passes;
 }
 
-const REGEX_META = /[\\^$.*+?()[\]{}|]/;
-
 function isEncodingPassPossible(pattern: string, enc: string, literal: boolean | undefined): boolean {
   if (enc.toUpperCase() === "UTF-8") return true;
-  if (!literal && REGEX_META.test(pattern)) return true;
-  let caselessNonAscii = "";
-  for (const ch of pattern) {
-    if ((ch.codePointAt(0) ?? 0) > 0x7f && ch.toLowerCase() === ch.toUpperCase()) {
-      caselessNonAscii += ch;
-    }
-  }
-  return caselessNonAscii.length === 0 || canEncodeAll(caselessNonAscii, enc);
+  const branches = extractLiteralBranches(pattern, literal);
+  if (!branches) return true;
+  return branches.some((b) => canEncodeCaselessNonAscii(b, enc));
 }
 
 function rgEncodingLabel(encoding: string): string | null {
@@ -457,10 +479,17 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
     return source;
   };
 
-  const treatAsLiteral = Boolean(input.literal || !REGEX_META.test(input.pattern));
-  const literalHitsLine = (line: string): boolean => input.ignoreCase
-    ? line.toLowerCase().includes(input.pattern.toLowerCase())
-    : line.includes(input.pattern);
+  const literalBranches = extractLiteralBranches(input.pattern, input.literal);
+  const literalBranchesLower = literalBranches && input.ignoreCase ? literalBranches.map((b) => b.toLowerCase()) : null;
+  const treatAsLiteral = literalBranches !== null;
+  const literalHitsLine = (line: string): boolean => {
+    if (!literalBranches) return false;
+    if (literalBranchesLower) {
+      const lower = line.toLowerCase();
+      return literalBranchesLower.some((b) => lower.includes(b));
+    }
+    return literalBranches.some((b) => line.includes(b));
+  };
 
   const trusted = (abs: string, m: RawMatch): boolean => {
     if (m.text !== undefined && ASCII_LINE.test(m.text)) {
