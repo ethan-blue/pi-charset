@@ -11,8 +11,9 @@ import { lineHash } from "../src/edit/hashline";
 import { inspectClients, runSetup, verifyMcpSmoke } from "../src/setup/adapters";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const NODE_MCP_BIN = path.join(REPO_ROOT, "tools", "pi-charset-mcp.mjs");
-const RUST_MCP_BIN = path.join(
+// Release gate: PI_CHARSET_*_MCP_BIN point these at the backends inside the candidate npm package.
+const NODE_MCP_BIN = process.env.PI_CHARSET_NODE_MCP_BIN ?? path.join(REPO_ROOT, "tools", "pi-charset-mcp.mjs");
+const RUST_MCP_BIN = process.env.PI_CHARSET_RUST_MCP_BIN ?? path.join(
   REPO_ROOT,
   "rust",
   "target",

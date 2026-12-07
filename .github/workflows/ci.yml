@@ -63,3 +63,42 @@ jobs:
       - run: npm test
         env:
           PI_HOST_VERSION: ${{ matrix.piHost || '1.8.0' }}
+
+  # Native core on every push and pull request: unit tests, then the candidate package gate so the
+  # Node/Rust differentials run with PI_CHARSET_REQUIRE_RUST=1 against both backends from the tarball.
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: rust/target/release/pi-charset-mcp.exe
+          - os: ubuntu-latest
+            artifact: rust/target/release/pi-charset-mcp
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install ripgrep (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: Install ripgrep (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ripgrep -y
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npm run build
+      - name: Native unit tests and release binary
+        working-directory: rust
+        run: |
+          cargo test --release
+          cargo build --release --bin pi-charset-mcp
+      - name: Candidate package gate
+        run: node tools/candidate-gate.mjs --artifact "${{ matrix.artifact }}"

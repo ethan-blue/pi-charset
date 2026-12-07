@@ -9,8 +9,9 @@ import iconv from "iconv-lite";
 import { JsonRpcClient } from "./review-v021-differential.test";
 
 const REPO_ROOT = path.resolve(__dirname, "..");
-const NODE_MCP_BIN = path.join(REPO_ROOT, "tools", "pi-charset-mcp.mjs");
-const RUST_MCP_BIN = path.join(REPO_ROOT, "rust", "target", "release", process.platform === "win32" ? "pi-charset-mcp.exe" : "pi-charset-mcp");
+// Release gate: PI_CHARSET_*_MCP_BIN point these at the backends inside the candidate npm package.
+const NODE_MCP_BIN = process.env.PI_CHARSET_NODE_MCP_BIN ?? path.join(REPO_ROOT, "tools", "pi-charset-mcp.mjs");
+const RUST_MCP_BIN = process.env.PI_CHARSET_RUST_MCP_BIN ?? path.join(REPO_ROOT, "rust", "target", "release", process.platform === "win32" ? "pi-charset-mcp.exe" : "pi-charset-mcp");
 const HAS_RUST = existsSync(RUST_MCP_BIN);
 if (process.env.PI_CHARSET_REQUIRE_RUST === "1" && !HAS_RUST) throw new Error(`PI_CHARSET_REQUIRE_RUST=1 set, but Rust binary is missing at ${RUST_MCP_BIN}`);
 

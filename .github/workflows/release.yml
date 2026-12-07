@@ -81,8 +81,56 @@ jobs:
           path: bin/${{ matrix.artifact }}
           if-no-files-found: error
 
-  npm-publish:
+  # Review §7: nothing is published until BOTH backends are started from inside the real candidate
+  # package (tarball + prebuilt native binary + runtime deps) and pass the Node/Rust contract and
+  # counterexample differentials with PI_CHARSET_REQUIRE_RUST=1, plus size budgets.
+  candidate-gate:
     needs: [verify, build-native]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: bin/pi-charset-mcp-win32-x64.exe
+          - os: ubuntu-latest
+            artifact: bin/pi-charset-mcp-linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Install ripgrep (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ripgrep
+
+      - name: Install ripgrep (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ripgrep -y
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Download prebuilt native MCP binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: native-*
+          path: bin
+          merge-multiple: true
+
+      - name: Set executable permissions on Linux native binary
+        if: runner.os == 'Linux'
+        run: chmod +x bin/pi-charset-mcp-linux-x64
+
+      - run: npm ci
+      - run: npm run build
+      - name: Candidate package gate (both backends from the staged tarball)
+        run: node tools/candidate-gate.mjs --artifact "${{ matrix.artifact }}"
+
+  npm-publish:
+    needs: [verify, build-native, candidate-gate]
     if: vars.ENABLE_NPM_PUBLISH == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -123,7 +171,7 @@ jobs:
       - run: npm publish --provenance --access public --tag "$RELEASE_CHANNEL"
 
   github-release:
-    needs: [verify, build-native]
+    needs: [verify, build-native, candidate-gate]
     runs-on: ubuntu-latest
     permissions:
       contents: write
