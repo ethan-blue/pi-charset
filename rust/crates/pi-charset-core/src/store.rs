@@ -1,9 +1,10 @@
 //! Unified snapshot store, in-flight cold-read coalescing, Gate 1/2/3 verified atomic writes,
 //! per-caller read receipts, zero-config sibling inference, and identity-verified undo journaling.
 
+use crate::config::{EffectiveRule, UnmappablePolicy};
 use crate::encoding::{
-    classify_bytes, decode_strict, detect_line_ending, dominant_line_ending, encode_strict,
-    is_image_header, leading_bom_len, normalize_encoding, restore_line_endings, FileKind,
+    classify_bytes, decode_strict, detect_line_ending, dominant_line_ending, encode_strict, exact_round_trip,
+    is_image_header, leading_bom_len, normalize_encoding, restore_line_endings, EncodeError, FileKind,
     LineEndingKind, Verdict,
 };
 use crate::lock::{
@@ -179,6 +180,8 @@ pub struct CharsetStore {
     in_flight: Mutex<HashMap<String, InFlightSlot>>,
     /// Short-lived per-directory `.pi-charset.json` lookup cache (invalidated immediately on `.pi-charset.json` writes).
     config_cache: Mutex<HashMap<PathBuf, (Instant, Option<String>)>>,
+    /// Full `.pi-charset.json` policy (overrides, writeEncoding, force) resolved per path.
+    config: crate::config::ConfigResolver,
     /// Global observed SHA-1 baselines per canonical path key.
     baselines: Mutex<HashMap<String, String>>,
     /// Per-caller isolated SHA-1 baselines (`callerId -> pathKey -> sha1`).
@@ -245,6 +248,7 @@ impl CharsetStore {
             cache_bytes: AtomicU64::new(0),
             in_flight: Mutex::new(HashMap::new()),
             config_cache: Mutex::new(HashMap::new()),
+            config: crate::config::ConfigResolver::new(CONFIG_CACHE_TTL),
             baselines: Mutex::new(HashMap::new()),
             caller_baselines: Mutex::new(HashMap::new()),
             journal: Mutex::new(Vec::new()),
@@ -299,6 +303,7 @@ impl CharsetStore {
     }
 
     pub fn invalidate_config_cache(&self) {
+        self.config.invalidate();
         self.config_cache.lock().clear();
     }
 
@@ -683,51 +688,106 @@ impl CharsetStore {
             }
         }
 
-        // Gate 3: reject binary, unknown, cross-family ambiguous, or mixed-EOL targets
-        let cfg = self.find_config_hint(validated.parent().unwrap_or(&validated));
-        let pref = cfg.as_deref().or(self.default_encoding.as_deref());
-        let (target_enc, add_bom, target_eol) = if let Some(ref snap) = snap_opt {
-            let v = &snap.verdict;
-            if v.kind == FileKind::Binary {
-                return Err(format!("[BINARY_FILE; not_applied] Gate 3 refused binary file: {}", validated.display()));
-            }
-            if v.kind == FileKind::Unknown {
-                return Err(format!("[UNKNOWN_ENCODING; not_applied] Gate 3 refused unknown encoding: {}", validated.display()));
-            }
-            if v.cross_family_ambiguous && pref.is_some() {
-                return Err(format!(
-                    "[AMBIGUOUS_ENCODING; not_applied] Gate 3 refused cross-family ambiguous file ({}): {}",
-                    v.candidates.join("/"),
-                    validated.display()
-                ));
-            }
-            if snap.eol == LineEndingKind::MIXED {
-                return Err(format!(
-                    "[MIXED_EOL; not_applied] Refused to write {}: file contains mixed CRLF and LF line endings. Normalize via charset_fix(action='normalize_eol') first.",
-                    validated.display()
-                ));
-            }
-            let enc = if v.kind == FileKind::Ascii {
-                let ext = validated.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-                let (sib_enc, _) = self.infer_sibling_convention(validated.parent().unwrap_or(&validated), &ext);
-                sib_enc
-            } else {
-                v.encoding.clone()
-            };
-            (enc, v.bom, snap.eol)
+        // Effective policy: the nearest `.pi-charset.json` rule when one applies, otherwise an
+        // adaptive rule from the file's own bytes (zero-config). One write contract with the Node
+        // reference: detected encodings are kept unless a migration intent is declared, and only `force`
+        // authorizes a rewrite the existing bytes cannot survive losslessly.
+        let ext = validated.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let ascii_or_new = snap_opt.as_ref().map(|s| s.verdict.kind == FileKind::Ascii).unwrap_or(true);
+        let (sib_enc, sib_eol) = if ascii_or_new {
+            let (e, l) = self.infer_sibling_convention(validated.parent().unwrap_or(&validated), &ext);
+            (Some(e), l)
         } else {
-            let ext = validated.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-            let (sib_enc, sib_eol) = self.infer_sibling_convention(validated.parent().unwrap_or(&validated), &ext);
-            (sib_enc, false, sib_eol.unwrap_or(LineEndingKind::NONE))
+            (None, None)
+        };
+        let pref = self.config.effective_rule(&validated).or_else(|| {
+            let source = match &snap_opt {
+                Some(s) if s.verdict.kind != FileKind::Ascii => s.verdict.encoding.clone(),
+                _ => sib_enc.clone().filter(|e| e != "UTF-8").or_else(|| self.default_encoding.clone()).unwrap_or_else(|| "UTF-8".to_string()),
+            };
+            Some(EffectiveRule::adaptive(&source, if snap_opt.is_none() { sib_eol.or(self.default_eol) } else { None }))
+        });
+        let rule = pref.unwrap_or_else(|| EffectiveRule::adaptive("UTF-8", self.default_eol));
+        let pref_label = rule.source_encoding.clone().or_else(|| self.default_encoding.clone());
+        let target = rule
+            .write_encoding
+            .clone()
+            .or_else(|| rule.source_encoding.clone())
+            .or_else(|| self.default_encoding.clone())
+            .unwrap_or_else(|| "UTF-8".to_string());
+
+        // Gate 3: binary, unknown, cross-family ambiguous (under a declared preference) and mixed EOL.
+        let (target_enc, add_bom, target_eol) = match &snap_opt {
+            None => {
+                let utf8_target = target == "UTF-8";
+                (target.clone(), content_starts_with_bom(utf8_content) && utf8_target, rule.new_file_line_ending.unwrap_or(LineEndingKind::NONE))
+            }
+            Some(snap) => {
+                let v = &snap.verdict;
+                if v.kind == FileKind::Binary {
+                    return Err(format!("[BINARY_FILE; not_applied] Gate 3 refused binary file: {}", validated.display()));
+                }
+                if v.kind == FileKind::Unknown {
+                    return Err(format!("[UNKNOWN_ENCODING; not_applied] Gate 3 refused unknown encoding: {}", validated.display()));
+                }
+                if v.cross_family_ambiguous && pref_label.is_some() && rule.write_intent.is_none() && !rule.force {
+                    return Err(format!(
+                        "[AMBIGUOUS_ENCODING; not_applied] Gate 3 refused cross-family ambiguous file ({}): {}",
+                        v.candidates.join("/"),
+                        validated.display()
+                    ));
+                }
+                if snap.eol == LineEndingKind::MIXED {
+                    return Err(format!(
+                        "[MIXED_EOL; not_applied] Refused to write {}: file contains mixed CRLF and LF line endings. Normalize via charset_fix(action='normalize_eol') first.",
+                        validated.display()
+                    ));
+                }
+                match v.kind {
+                    FileKind::Ascii => (target.clone(), bom_flag_for(&target, false, utf8_content), snap.eol),
+                    FileKind::Utf8 | FileKind::Utf8Bom => {
+                        let wants_other = target != "UTF-8";
+                        let may_convert = rule.force || !rule.protect_utf8;
+                        if wants_other && may_convert {
+                            reject_if_bom_into_gb(utf8_content, &target, rule.force)?;
+                            (target.clone(), false, snap.eol)
+                        } else {
+                            ("UTF-8".to_string(), v.kind == FileKind::Utf8Bom, snap.eol)
+                        }
+                    }
+                    FileKind::Utf16le | FileKind::Utf16be => {
+                        let keep = v.encoding.clone();
+                        let force_convert = rule.force && target != keep;
+                        let enc = if force_convert { target.clone() } else { keep };
+                        let bom = matches!(enc.as_str(), "UTF-16LE" | "UTF-16BE");
+                        (enc, bom, snap.eol)
+                    }
+                    FileKind::Cjk => {
+                        let detected = if rule.write_intent.is_none() { Some(v.encoding.clone()) } else { None };
+                        let enc = detected.clone().unwrap_or_else(|| target.clone());
+                        if !rule.force && !exact_round_trip(prev_raw.as_deref().unwrap_or(&[]), &enc) {
+                            return Err(format!(
+                                "[GATE3_REJECTED; not_applied] 拒写 {}：磁盘字节判定为 {}，目标写编码 {}{}无法无损表示原文件字节（逐字节回环不相等）。若需强制转换，请在该 pattern 上设置 \"force\": true。",
+                                validated.display(),
+                                v.encoding,
+                                enc,
+                                rule.matched_pattern.as_deref().map(|p| format!("（来自 override \"{p}\"）")).unwrap_or_default()
+                            ));
+                        }
+                        (enc, v.bom, snap.eol)
+                    }
+                    _ => (v.encoding.clone(), v.bom, snap.eol),
+                }
+            }
         };
 
-        // Gate 1: restore EOL & strict lossless encoding
+        // Gate 1: restore EOL & strict lossless encoding under the configured unmappable policy.
         let restored = match target_eol {
             LineEndingKind::CRLF => restore_line_endings(utf8_content, LineEndingKind::CRLF),
             LineEndingKind::LF => restore_line_endings(utf8_content, LineEndingKind::LF),
             _ => utf8_content.to_string(),
         };
-        let encoded = encode_strict(&restored, &target_enc, add_bom).map_err(|e| {
+        let (target_enc, encoded) = self.encode_with_policy(&restored, &target_enc, add_bom, &rule).map_err(|e| {
             format!("[UNMAPPABLE; not_applied] Gate 1 refused write to {} ({target_enc}): {e}", validated.display())
         })?;
 
@@ -1175,6 +1235,73 @@ impl CharsetStore {
         }
         Ok((fixed.len(), fixed))
     }
+}
+
+
+fn content_starts_with_bom(text: &str) -> bool {
+    text.chars().next() == Some('\u{feff}')
+}
+
+/// Mirrors `bomFlagFor` in src/resolve.ts.
+fn bom_flag_for(encoding: &str, had_bom: bool, content: &str) -> bool {
+    match encoding {
+        "UTF-16LE" | "UTF-16BE" => true,
+        "UTF-8" => had_bom || content_starts_with_bom(content),
+        _ => false,
+    }
+}
+
+/// Mirrors `rejectIfBomIntoGB`: a leading U+FEFF headed for a GB-family codec would become '?'.
+fn reject_if_bom_into_gb(content: &str, encoding: &str, force: bool) -> Result<(), String> {
+    if !content_starts_with_bom(content) || force || !matches!(encoding, "GBK" | "GB18030" | "GB2312") {
+        return Ok(());
+    }
+    Err(format!("[GATE3_REJECTED; not_applied] 拒写：内容含前导 U+FEFF（BOM），目标编码 {encoding} 会将其写成 '?'。请去掉 BOM 字符或设置 \"force\": true。"))
+}
+
+impl CharsetStore {
+    /// Gate 1 encoding under the configured unmappable policy, mirroring src/operations.ts::applyGate1.
+    fn encode_with_policy(&self, text: &str, encoding: &str, add_bom: bool, rule: &EffectiveRule) -> Result<(String, Vec<u8>), String> {
+        let enc = normalize_encoding(encoding).map_err(|e| e.to_string())?;
+        let attempt = |t: &str, e: &str| encode_strict(t, e, add_bom && e == enc).map(|b| (e.to_string(), b));
+        match attempt(text, enc) {
+            Ok(ok) => return Ok(ok),
+            Err(err @ EncodeError::ContainsNul) => return Err(err.to_string()),
+            Err(err @ EncodeError::UnsupportedEncoding(_)) => return Err(err.to_string()),
+            Err(EncodeError::Unmappable(_)) => {}
+        }
+        match rule.unmappable {
+            UnmappablePolicy::Escape => match escape_unmappable(text, enc) {
+                Ok(escaped) => attempt(&escaped, enc).map_err(|err| err.to_string()),
+                Err(e) => Err(e.to_string()),
+            },
+            UnmappablePolicy::DropToGb18030 if matches!(enc, "GBK" | "GB2312") => attempt(text, "GB18030").map_err(|err| err.to_string()),
+            _ => attempt(text, enc).map_err(|err| err.to_string()),
+        }
+    }
+}
+
+/// Replace code points the codec cannot represent with `\uXXXX` escapes (Node `escapeUnmappable`).
+fn escape_unmappable(text: &str, norm: &str) -> Result<String, EncodeError> {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        let mut probe = [0u8; 4];
+        let encodable = encode_strict(ch.encode_utf8(&mut probe), norm, false).is_ok();
+        if encodable {
+            out.push(ch);
+        } else {
+            // Node writes lowercase hex and UTF-16 surrogate pairs for astral code points.
+            let c = ch as u32;
+            if c > 0xFFFF {
+                let hi = 0xD800 + ((c - 0x10000) >> 10);
+                let lo = 0xDC00 + ((c - 0x10000) & 0x3FF);
+                out.push_str(&format!("\\u{hi:04x}\\u{lo:04x}"));
+            } else {
+                out.push_str(&format!("\\u{c:04x}"));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn sha1_hex(bytes: &[u8]) -> String {

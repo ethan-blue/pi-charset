@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 aho-corasick = "1"
 encoding_rs = "0.8"
+globset = "0.4"
 ignore = "0.4"
 memchr = "2"
 notify = { version = "6", default-features = false }

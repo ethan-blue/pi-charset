@@ -353,6 +353,7 @@ version = "0.2.1"
 dependencies = [
  "aho-corasick",
  "encoding_rs",
+ "globset",
  "ignore",
  "libc",
  "memchr",

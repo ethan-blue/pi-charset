@@ -96,8 +96,8 @@ fn mcp_tools_schema() -> Value {
                 "properties": {
                     "path": { "type": "string" },
                     "file_path": { "type": "string" },
-                    "edits": { "type": "array", "items": { "type": "object", "required": ["oldText", "newText"], "properties": { "oldText": { "type": "string" }, "newText": { "type": "string" } } } },
-                    "hashlines": { "type": "array", "items": { "type": "object", "required": ["op"], "properties": { "op": { "type": "string", "enum": ["replace", "delete", "insert_after", "insert_before"] }, "start": { "type": "string" }, "end": { "type": "string" }, "anchor": { "type": "string" }, "content": { "type": "string" } } } },
+                    "edits": { "type": "array", "x-single-object": true, "items": { "type": "object", "required": ["oldText", "newText"], "properties": { "oldText": { "type": "string" }, "newText": { "type": "string" } } } },
+                    "hashlines": { "type": "array", "x-single-object": true, "items": { "type": "object", "required": ["op"], "properties": { "op": { "type": "string", "enum": ["replace", "delete", "insert_after", "insert_before"] }, "start": { "type": "string" }, "end": { "type": "string" }, "anchor": { "type": "string" }, "content": { "type": "string" } } } },
                     "patch": { "type": "string" },
                     "wholeFile": { "type": "string" },
                     "expectedVersion": { "type": "string" },
@@ -214,6 +214,140 @@ fn arg_bool(args: &Value, key: &str) -> Option<bool> {
 
 fn arg_usize(args: &Value, key: &str) -> Option<usize> {
     args.get(key).and_then(|v| v.as_u64()).map(|n| n as usize)
+}
+
+/// Validate the arguments of one tool against the published inputSchema, mirroring src/mcp/validate.ts:
+/// types, required keys, enums, nested items, and unknown keys under additionalProperties:false.
+/// Runs on the main thread so an invalid call never reaches a pool, a lock, or a byte on disk.
+fn validate_tool_arguments(schema: &Value, args: &Value, path: &str) -> Result<(), String> {
+    validate_normalized(schema, args, path).map(|_| ())
+}
+
+/// Normalize the documented LLM coercions (an array may arrive as a JSON string; an array flagged
+/// x-single-object may arrive as one object), then validate. Returns the normalized value so the
+/// handlers only ever see arrays where the schema says array.
+fn validate_normalized(schema: &Value, args: &Value, path: &str) -> Result<Value, String> {
+    let invalid = |msg: String| format!("[INVALID_INPUT; not_applied] {msg}");
+    let mut normalized = args.clone();
+    if schema.get("type").and_then(|v| v.as_str()) == Some("array") {
+        let single = schema.get("x-single-object").and_then(|v| v.as_bool()).unwrap_or(false);
+        if let Some(text) = args.as_str() {
+            let parsed: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+            if parsed.is_array() {
+                normalized = parsed;
+            } else if single && parsed.is_object() {
+                normalized = Value::Array(vec![parsed]);
+            } else {
+                return Err(invalid(format!("\"{path}\" must be an array (received a string that is not a JSON array).")));
+            }
+        } else if single && args.is_object() {
+            normalized = Value::Array(vec![args.clone()]);
+        }
+        if let (Some(items), Some(arr)) = (schema.get("items"), normalized.as_array()) {
+            let mut out = Vec::with_capacity(arr.len());
+            for (i, item) in arr.iter().enumerate() {
+                out.push(validate_normalized(items, item, &format!("{path}[{i}]"))?);
+            }
+            normalized = Value::Array(out);
+        }
+    } else if let (Some(props), Some(obj)) = (schema.get("properties").and_then(|v| v.as_object()), args.as_object()) {
+        let mut out = obj.clone();
+        for (key, child) in obj {
+            if let Some(child_schema) = props.get(key) {
+                out.insert(key.clone(), validate_normalized(child_schema, child, &format!("{path}.{key}"))?);
+            }
+        }
+        normalized = Value::Object(out);
+    }
+    validate_shape(schema, &normalized, path, invalid)?;
+    Ok(normalized)
+}
+
+fn validate_shape(schema: &Value, args: &Value, path: &str, invalid: impl Fn(String) -> String) -> Result<(), String> {
+    let type_of = |v: &Value| match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let describe = |v: &Value| match v {
+        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")),
+        other => type_of(other).to_string(),
+    };
+    if let Some(ty) = schema.get("type").and_then(|v| v.as_str()) {
+        let ok = match ty {
+            "object" => args.is_object(),
+            "array" => args.is_array(),
+            "string" => args.is_string(),
+            "number" => args.is_number(),
+            "integer" => args.as_i64().is_some(),
+            "boolean" => args.is_boolean(),
+            _ => true,
+        };
+        if !ok {
+            return Err(invalid(format!("\"{path}\" must be a {ty} (received {}).", describe(args))));
+        }
+    }
+    if let Some(allowed) = schema.get("enum").and_then(|v| v.as_array()) {
+        if !allowed.contains(args) {
+            let list: Vec<String> = allowed.iter().map(describe).collect();
+            return Err(invalid(format!("\"{path}\" must be one of {} (received {}).", list.join(", "), describe(args))));
+        }
+    }
+    if let (Some(obj), Some(props)) = (args.as_object(), schema.get("properties").and_then(|v| v.as_object())) {
+        if let Some(required) = schema.get("required").and_then(|v| v.as_array()) {
+            for key in required.iter().filter_map(|k| k.as_str()) {
+                if !obj.contains_key(key) {
+                    return Err(invalid(format!("\"{key}\" is required.")));
+                }
+            }
+        }
+        let additional = schema.get("additionalProperties");
+        for (key, child) in obj {
+            let child_path = format!("{path}.{key}");
+            if let Some(child_schema) = props.get(key) {
+                validate_tool_arguments(child_schema, child, &child_path)?;
+            } else if additional == Some(&Value::Bool(false)) {
+                return Err(invalid(format!("Unknown argument \"{key}\".")));
+            } else if let Some(map_schema) = additional.and_then(|v| v.as_object()) {
+                let schema_value = Value::Object(map_schema.clone());
+                validate_tool_arguments(&schema_value, child, &child_path)?;
+            }
+        }
+    }
+    if let (Some(items), Some(arr)) = (schema.get("items"), args.as_array()) {
+        for (i, item) in arr.iter().enumerate() {
+            validate_tool_arguments(items, item, &format!("{path}[{i}]"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Outcome of the main-thread argument check: reject with an isError result, or pass normalized arguments on.
+pub enum ArgumentCheck {
+    Reject(Value),
+    Normalized(Value),
+}
+
+pub fn check_tool_arguments(tool_name: &str, args: &Value) -> ArgumentCheck {
+    let schemas = mcp_tools_schema();
+    let schema = match schemas
+        .as_array()
+        .and_then(|arr| arr.iter().find(|t| t.get("name").and_then(|v| v.as_str()) == Some(tool_name)))
+        .and_then(|t| t.get("inputSchema").cloned())
+    {
+        Some(s) => s,
+        None => return ArgumentCheck::Normalized(args.clone()),
+    };
+    if !args.is_object() {
+        return ArgumentCheck::Reject(tool_err("[INVALID_INPUT; not_applied] \"arguments\" must be an object.".to_string(), "INVALID_INPUT"));
+    }
+    match validate_normalized(&schema, args, "arguments") {
+        Ok(normalized) => ArgumentCheck::Normalized(normalized),
+        Err(msg) => ArgumentCheck::Reject(tool_err(msg, "INVALID_INPUT")),
+    }
 }
 
 fn tool_ok(text: String, structured: Value) -> Value {
@@ -789,9 +923,12 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value) -> Value {
                     let Some(p) = arg_path(args) else {
                         return tool_err("[INVALID_INPUT; not_applied] path is required for normalize_eol.".into(), "INVALID_INPUT");
                     };
-                    let target = match arg_str(args, "to").unwrap_or("LF").to_ascii_uppercase().as_str() {
-                        "CRLF" => LineEndingKind::CRLF,
-                        _ => LineEndingKind::LF,
+                    let target = match arg_str(args, "to").map(|t| t.trim().to_ascii_uppercase()).as_deref() {
+                        Some("CRLF") => LineEndingKind::CRLF,
+                        Some("LF") => LineEndingKind::LF,
+                        _ => {
+                            return tool_err("[INVALID_INPUT; not_applied] normalize_eol requires path and to='CRLF'|'LF'.".into(), "INVALID_INPUT");
+                        }
                     };
                     let abs = resolve_path(&base_cwd, p);
                     match state.store.normalize_eol(&abs, target, dry_run) {
@@ -1177,7 +1314,33 @@ fn spawn_ready_node(
                     write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
                 }
             } else if let Some(arr) = parsed.as_array() {
-                let responses: Vec<Value> = arr.iter().filter_map(|item| handle_jsonrpc(&state, item)).collect();
+                let responses: Vec<Value> = arr
+                    .iter()
+                    .map(|item| {
+                        let mut owned: Option<Value> = None;
+                        if item.get("method").and_then(|v| v.as_str()) == Some("tools/call") {
+                            let tool_name = item.get("params").and_then(|p| p.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+                            let args = item.get("params").and_then(|p| p.get("arguments")).cloned().unwrap_or(json!({}));
+                            match check_tool_arguments(tool_name, &args) {
+                                ArgumentCheck::Reject(result) => {
+                                    return Some(json!({ "jsonrpc": "2.0", "id": item.get("id").cloned().unwrap_or(Value::Null), "result": result }));
+                                }
+                                ArgumentCheck::Normalized(normalized) => {
+                                    owned = Some(normalized);
+                                }
+                            }
+                        }
+                        let owned = owned.map(|normalized| {
+                            let mut req = item.clone();
+                            if let Some(params) = req.get_mut("params").and_then(|p| p.as_object_mut()) {
+                                params.insert("arguments".to_string(), normalized);
+                            }
+                            req
+                        });
+                        handle_jsonrpc(&state, owned.as_ref().unwrap_or(item))
+                    })
+                    .flatten()
+                    .collect();
                 if !responses.is_empty() {
                     write_frame(&stdout, use_cl.load(Ordering::Relaxed), &Value::Array(responses));
                 }
@@ -1413,7 +1576,7 @@ fn main() {
             use_cl.store(true, Ordering::Relaxed);
         }
         let raw_len = raw.len();
-        let parsed: Value = match serde_json::from_str(&raw) {
+        let mut parsed: Value = match serde_json::from_str(&raw) {
             Ok(v) => v,
             Err(e) => {
                 write_frame(
@@ -1449,6 +1612,29 @@ fn main() {
                 write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
             }
             continue;
+        }
+
+        // Schema-validate tool calls before they can occupy a queue, a lock, or touch a byte.
+        if parsed.get("method").and_then(|v| v.as_str()) == Some("tools/call") && !parsed.is_array() {
+            let tool_name = parsed.get("params").and_then(|p| p.get("name")).and_then(|v| v.as_str()).unwrap_or("");
+            let args = parsed.get("params").and_then(|p| p.get("arguments")).cloned().unwrap_or(json!({}));
+            match check_tool_arguments(tool_name, &args) {
+                ArgumentCheck::Reject(result) => {
+                    write_frame(
+                        &stdout,
+                        use_cl.load(Ordering::Relaxed),
+                        &json!({ "jsonrpc": "2.0", "id": parsed.get("id").cloned().unwrap_or(Value::Null), "result": result }),
+                    );
+                    continue;
+                }
+                ArgumentCheck::Normalized(normalized) => {
+                    if let Some(obj) = parsed.as_object_mut() {
+                        if let Some(params) = obj.get_mut("params").and_then(|p| p.as_object_mut()) {
+                            params.insert("arguments".to_string(), normalized);
+                        }
+                    }
+                }
+            }
         }
 
         // Enforce strict admission control (64 members / 32 MiB raw queued bytes); 0 responses for overloaded notifications.

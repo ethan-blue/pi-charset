@@ -248,7 +248,8 @@ if (!skipPack) {
       const tgzPath = path.join(tmpSandbox, tgzName);
       const installedPkg = path.join(tmpSandbox, "node_modules", "pi-charset");
       fs.mkdirSync(installedPkg, { recursive: true });
-      execFileSync("tar", ["-xzf", tgzPath, "-C", installedPkg, "--strip-components=1"], { windowsHide: true });
+      // Run from the sandbox with a bare file name: GNU tar reads "C:\\..." as host:path and tries to connect.
+      execFileSync("tar", ["-xzf", tgzName, "-C", "node_modules/pi-charset", "--strip-components=1"], { cwd: tmpSandbox, windowsHide: true });
 
       // Copy ONLY declared direct runtime dependencies (and their transitive deps) — ZERO Pi peer packages.
       const runtimeDeps = new Set();

@@ -3,6 +3,7 @@
 // expectedVersion concurrency, atomic Windows retries, 4 edit modes, multi-file apply_patch, multi-encoding grep,
 // bounded outline/ranges/window views, controlled repair, and zero-side-effect dry-run undo).
 import { HeaderError, readFrames } from "./framing";
+import { validateToolArguments as validateToolArgumentsAgainstSchema } from "./validate";
 import { once } from "node:events";
 import * as path from "node:path";
 import { findNearestConfig, getRuntimeDefaults } from "../config";
@@ -285,7 +286,7 @@ export const MCP_TOOLS = [
       properties: {
         path: { type: "string" },
         file_path: { type: "string" },
-        edits: {
+        edits: { "x-single-object": true,
           type: "array",
           items: {
             type: "object",
@@ -294,7 +295,7 @@ export const MCP_TOOLS = [
             properties: { oldText: { type: "string" }, newText: { type: "string" } },
           },
         },
-        hashlines: { type: "array", items: HASHLINE_ITEM_SCHEMA },
+        hashlines: { type: "array", "x-single-object": true, items: HASHLINE_ITEM_SCHEMA },
         patch: { type: "string" },
         wholeFile: { type: "string" },
         expectedVersion: { type: "string" },
@@ -1127,8 +1128,14 @@ export function createMcpDispatcher(
       if (rawArgs !== undefined && (typeof rawArgs !== "object" || rawArgs === null || Array.isArray(rawArgs))) {
         return isNotification ? null : { jsonrpc: "2.0", id: id ?? null, error: { code: -32602, message: "Invalid params: arguments must be an object." } };
       }
-      const toolArgs = (rawArgs ?? {}) as Record<string, unknown>;
+      let toolArgs = (rawArgs ?? {}) as Record<string, unknown>;
       try {
+        // Published inputSchema is binding: wrong types, bad enums and unknown keys fail before any work.
+        try {
+          toolArgs = validateToolArgumentsAgainstSchema(MCP_TOOLS, toolName, toolArgs);
+        } catch (err) {
+          throw new InputValidationError((err as Error).message.replace(/^\[INVALID_INPUT; not_applied\] /, ""));
+        }
         const res = await callTool(toolName, toolArgs, signal);
         return isNotification
           ? null
