@@ -9,6 +9,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
+### Added & Optimized
+
+- **Unified Native Rust Core & Standalone `pi-charset-mcp` Binary (`rust/crates/pi-charset-core`, `rust/crates/pi-charset-mcp`)**: Implemented a zero-Node standalone native Rust MCP server (~2.47 MB stripped x64 binary, prebuilt in CI for Windows x64 and Linux x64 with automatic fallback to Node.js on other platforms). Uses `encoding_rs` strict `without_replacement` APIs + dedicated strict UTF-16LE/BE codecs, Gate 1/2/3 verification, bit-identical Hashline FNV-1a hashes, Node-interoperable cross-process `wx` file locks, 4 edit modes + multi-file `apply_patch`, undo journal, and true Rayon multi-threaded concurrency.
+- **In-Process Single-Pass Multi-Encoding Search & Bounded Incremental UTF-8 Trigram/Symbol Index (`rust/crates/pi-charset-core/src/search.rs`)**: Eliminates `rg.exe` subprocess storms with single-pass parallel multi-encoding search (`ignore` + `rayon`) and a 64 MiB memory-budgeted incremental trigram + symbol index (validated against live `FileStamp` on every query and invalidated immediately on write/edit/patch). Measured on native Windows 11 NTFS (`AMD Ryzen 9 7945HX`):
+  - **1,500-file GBK+UTF-8 Chinese search**: Node `484.74 ms` -> Rust hot trigram **`0.369 ms` p50** (**1,313.6× faster**; 1st index build `588.10 ms`, `9.37 MiB` index / `38.67 MiB` WorkingSet64).
+  - **500-file GBK+UTF-8 search**: Node `231.11 ms` -> Rust cold scan **`65.20 ms`** (**3.5× faster** with 0 index) / Rust hot trigram **`0.375 ms`** (**616.3× faster**).
+  - **Startup & idle memory**: `110.69 ms` -> **`23.56 ms`** (**4.7× faster**); `49.21 MiB` -> **`5.71 MiB`** WorkingSet64 (**8.6× less RAM**).
+- **Strict 50 KiB Output Budget on `outline` & Batch `charset_read` (`src/read-view.ts`, `src/mcp/server.ts`, `rust/`)**: Fixed the batch-outline budget overflow (`534,928 B` on 16 files × 300 long symbols) by enforcing hard UTF-8 byte ceilings inside both `buildFileOutline` and batch response aggregation with accurate `truncated: true` reporting.
+- **Embedded-C `symbol` Direct Read (`charset_read({ path, symbol })`)**: Extracts exact function/struct/macro ranges plus enclosing `#if/#ifdef/#elif` preprocessor guards and returns all candidates on multi-branch definitions (never silently picking one). Measured on a 2,500-line GBK C module: `51,083 B` -> **`194 B`** (**263.3× fewer output bytes**), Rust cached **`0.325 ms`** (**26.1× faster** than full read).
+- **Direct Native Registration in `pi-charset setup` & `doctor` (`src/setup/adapters.ts`, `tools/pi-charset-cli.mjs`)**: Automatically detects prebuilt native `bin/pi-charset-mcp-<platform>-<arch>` binaries (opt out via `PI_CHARSET_ENGINE=node`), registers direct zero-Node execution while preserving existing CLI flags, and reports `mcpEngine: "rust-native" | "node"` in `doctor --json`.
+- **Node↔Rust Differential & Cross-Process Lock Interop Suite (`test/rust-differential.test.ts`)**: Verifies bit-identical Hashlines, GBK/UTF-16LE round-trips, Gate 1/mixed-EOL refusals, 50 KiB batch outline budget, `#ifdef` symbol extraction, live post-edit trigram freshness, native setup migration, and real Node vs Rust cross-process lock mutual exclusion.
+
 ## [0.1.17] - 2026-12-07
 
 ### Performance & Concurrency

@@ -71,6 +71,8 @@ export interface SetupOptions {
   readonly stateDir?: string;
   readonly nodePath?: string;
   readonly mcpEntryPath?: string;
+  /** Optional standalone native Rust MCP binary path; when set, registers direct execution with zero Node overhead. */
+  readonly nativeBinPath?: string | null;
   readonly skipSmokeTest?: boolean;
 }
 
@@ -79,7 +81,30 @@ export interface SmokeTestResult {
   readonly latencyMs: number;
   readonly protocolVersion?: string;
   readonly toolCount?: number;
+  readonly engine?: "rust-native" | "node";
   readonly detail: string;
+}
+
+/**
+ * Locate the prebuilt or locally-compiled native Rust `pi-charset-mcp` executable for the current OS/arch.
+ * Respects `PI_CHARSET_ENGINE=node` to opt out cleanly to the Node.js implementation.
+ */
+export function resolveNativeMcpBinary(packageRoot?: string): string | null {
+  if ((process.env.PI_CHARSET_ENGINE ?? "").trim().toLowerCase() === "node") return null;
+  const root = packageRoot
+    ? path.resolve(packageRoot)
+    : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const candidates = [
+    path.join(root, "bin", `pi-charset-mcp-${process.platform}-${process.arch}${ext}`),
+    path.join(root, "rust", "target", "release", `pi-charset-mcp${ext}`),
+  ];
+  for (const cand of candidates) {
+    try {
+      if (fs.statSync(cand).isFile()) return cand;
+    } catch { /* absent */ }
+  }
+  return null;
 }
 
 export function checkNodeRequirement(versionStr = process.versions.node): { ok: boolean; current: string; required: string } {
@@ -155,18 +180,20 @@ function atomicWriteText(targetPath: string, content: string): void {
   }
 }
 
-function buildMcpArgs(mcpEntryPath: string, client: HostClientId, opts: SetupOptions, prevArgs?: readonly string[]): string[] {
-  const args = [mcpEntryPath, "--client", client];
+function buildMcpArgs(mcpEntryPath: string | null, client: HostClientId, opts: SetupOptions, prevArgs?: readonly string[]): string[] {
+  const args = mcpEntryPath ? [mcpEntryPath, "--client", client] : ["--client", client];
   // When repairing/updating an existing registration without explicit caller flag overrides, preserve existing encoding/project flags.
+  // Works seamlessly when migrating between Node (`[".../pi-charset-mcp.mjs", "--client", ...]`) and native (`["--client", ...]`) args.
   const preserved: string[] = [];
-  if (Array.isArray(prevArgs) && prevArgs.length > 1) {
+  if (Array.isArray(prevArgs) && prevArgs.length > 0) {
+    const startIdx = prevArgs[0] && !prevArgs[0].startsWith("-") ? 1 : 0;
     const hasExplicit =
       opts.encoding !== undefined ||
       opts.eol !== undefined ||
       opts.preferLegacy !== undefined ||
       opts.hashlines !== undefined ||
       opts.autoCommit !== undefined;
-    for (let i = 1; i < prevArgs.length; i++) {
+    for (let i = startIdx; i < prevArgs.length; i++) {
       const tok = prevArgs[i];
       if (tok === "--client") { i++; continue; }
       if (tok === "--cwd" && i + 1 < prevArgs.length) {
@@ -216,8 +243,17 @@ function sameStringArray(a: readonly string[] | undefined, b: readonly string[])
   return true;
 }
 
+function isNativeBinaryCommand(command: string): boolean {
+  const base = path.basename(command).toLowerCase();
+  return base.startsWith("pi-charset-mcp") && !base.endsWith(".mjs") && !base.endsWith(".js");
+}
+
 function isRunnableEntrypoint(command: string | undefined, args: readonly string[] | undefined): boolean {
-  if (!command || !Array.isArray(args) || args.length === 0) return false;
+  if (!command || !Array.isArray(args)) return false;
+  if (isNativeBinaryCommand(command)) {
+    return fs.existsSync(command);
+  }
+  if (args.length === 0) return false;
   const cmdOk = command === "node" || command === "npx" || fs.existsSync(command);
   const entry = args[0];
   const entryOk = command === "npx" ? true : typeof entry === "string" && fs.existsSync(entry);
@@ -1262,10 +1298,12 @@ export function inspectHostRules(opts: { homeDir?: string; skipCliProbe?: boolea
 }
 
 /** Run an isolated synthetic GBK+CRLF MCP stdio handshake + read/edit/undo smoke test in os.tmpdir(). */
-export function verifyMcpSmoke(nodePath: string, mcpEntryPath: string): SmokeTestResult {
+export function verifyMcpSmoke(commandPath: string, mcpEntryPath?: string | null): SmokeTestResult {
   const t0 = performance.now();
-  if (!fs.existsSync(mcpEntryPath)) {
-    return { ok: false, latencyMs: 0, detail: `MCP entrypoint missing: ${mcpEntryPath}` };
+  const useNative = !mcpEntryPath || isNativeBinaryCommand(commandPath);
+  const targetToCheck = useNative ? commandPath : mcpEntryPath!;
+  if (!fs.existsSync(targetToCheck)) {
+    return { ok: false, latencyMs: 0, detail: `MCP entrypoint missing: ${targetToCheck}` };
   }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pi-charset-setup-smoke-"));
   try {
@@ -1273,8 +1311,9 @@ export function verifyMcpSmoke(nodePath: string, mcpEntryPath: string): SmokeTes
     const origBytes = iconv.encode("// 电机编码自检\r\nint speed = 100;\r\n", "GBK");
     fs.writeFileSync(sample, origBytes);
 
+    const spawnArgs = useNative ? ["--cwd", tmp, "--client", "generic"] : [mcpEntryPath!, "--cwd", tmp, "--client", "generic"];
     const runRpc = (lines: unknown[]) =>
-      spawnSync(nodePath, [mcpEntryPath, "--cwd", tmp, "--client", "generic"], {
+      spawnSync(commandPath, spawnArgs, {
         input: lines.map((l) => JSON.stringify(l)).join("\n") + "\n",
         encoding: "utf8",
         windowsHide: true,
@@ -1298,6 +1337,7 @@ export function verifyMcpSmoke(nodePath: string, mcpEntryPath: string): SmokeTes
       return { ok: false, latencyMs, detail: `Expected 5 JSON-RPC replies, got ${replies.length}` };
     }
     const protocolVersion = replies[0]?.result?.protocolVersion;
+    const engine: "rust-native" | "node" = replies[0]?.result?.serverInfo?.engine === "rust-native" ? "rust-native" : "node";
     const toolCount = Array.isArray(replies[1]?.result?.tools) ? replies[1].result.tools.length : 0;
     const readText = replies[2]?.result?.content?.[0]?.text ?? "";
     if (!readText.includes("电机编码自检")) {
@@ -1314,7 +1354,8 @@ export function verifyMcpSmoke(nodePath: string, mcpEntryPath: string): SmokeTes
       latencyMs,
       protocolVersion,
       toolCount,
-      detail: `read/edit/undo GBK+CRLF round-trip verified (${latencyMs}ms, ${toolCount} tools)`,
+      engine,
+      detail: `read/edit/undo GBK+CRLF round-trip verified (${latencyMs}ms, ${toolCount} tools, ${engine})`,
     };
   } catch (e) {
     return { ok: false, latencyMs: Math.round(performance.now() - t0), detail: (e as Error).message };
@@ -1447,6 +1488,7 @@ export function runSetup(opts: SetupOptions = {}): {
   const backupRoot = defaultBackupRoot(home, opts.stateDir);
   const nodePath = opts.nodePath || process.execPath;
   const mcpEntryPath = opts.mcpEntryPath || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "tools", "pi-charset-mcp.mjs");
+  const nativeBinPath = opts.nativeBinPath && fs.existsSync(opts.nativeBinPath) ? opts.nativeBinPath : null;
   const dryRun = opts.dryRun === true;
   const manageRules = opts.rules !== false;
 
@@ -1507,7 +1549,11 @@ export function runSetup(opts: SetupOptions = {}): {
     }
 
     const existingArgs = inspections.find((c) => c.id === id)?.entrypoint?.args;
-    const desired = opts.uninstall ? null : { command: nodePath, args: buildMcpArgs(mcpEntryPath, id, opts, existingArgs) };
+    const desired = opts.uninstall
+      ? null
+      : nativeBinPath
+        ? { command: nativeBinPath, args: buildMcpArgs(null, id, opts, existingArgs) }
+        : { command: nodePath, args: buildMcpArgs(mcpEntryPath, id, opts, existingArgs) };
     const upd =
       id === "codex"
         ? updateCodexTomlConfig(info.configPath, backupRoot, desired, dryRun)
@@ -1532,7 +1578,7 @@ export function runSetup(opts: SetupOptions = {}): {
 
   let smoke: SmokeTestResult | null = null;
   if (!opts.uninstall && !opts.rollback && !dryRun && !opts.skipSmokeTest) {
-    smoke = verifyMcpSmoke(nodePath, mcpEntryPath);
+    smoke = nativeBinPath ? verifyMcpSmoke(nativeBinPath, null) : verifyMcpSmoke(nodePath, mcpEntryPath);
     if (smoke.ok) {
       for (let i = 0; i < results.length; i++) {
         if (results[i].status === "registered") {
@@ -1550,7 +1596,7 @@ export function runSetup(opts: SetupOptions = {}): {
 }
 
 /** Repair ONLY pi-charset-owned stale/degraded MCP registrations (never touches user source files or custom hooks). */
-export function repairDegradedRegistrations(opts: { homeDir?: string; stateDir?: string; nodePath?: string; mcpEntryPath?: string } = {}): SetupActionResult[] {
+export function repairDegradedRegistrations(opts: { homeDir?: string; stateDir?: string; nodePath?: string; mcpEntryPath?: string; nativeBinPath?: string | null } = {}): SetupActionResult[] {
   const inspections = inspectClients({ homeDir: opts.homeDir, skipCliProbe: Boolean(opts.homeDir) });
   const degraded = inspections.filter((c) => c.id !== "pi" && c.status === "degraded" && c.entrypoint !== undefined);
   if (degraded.length === 0) return [];
@@ -1560,6 +1606,7 @@ export function repairDegradedRegistrations(opts: { homeDir?: string; stateDir?:
     stateDir: opts.stateDir,
     nodePath: opts.nodePath,
     mcpEntryPath: opts.mcpEntryPath,
+    nativeBinPath: opts.nativeBinPath,
     rules: false,
     skipSmokeTest: true,
   });

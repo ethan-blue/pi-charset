@@ -787,6 +787,8 @@ export interface OutlineOptions {
   readonly limit?: number;
   /** Optional compact encoding/EOL label (e.g. "GBK CRLF") surfaced in the outline header. */
   readonly encodingLabel?: string;
+  /** Hard UTF-8 byte ceiling for the entire outline response (default 48 KiB). */
+  readonly maxBytes?: number;
 }
 
 interface OutlineHit {
@@ -794,22 +796,23 @@ interface OutlineHit {
   readonly hash: string;
   readonly display: string;
   endLine?: number;
+  readonly guards?: readonly string[];
 }
 
 /**
  * Produce a compact, deterministic structural outline with `<line>:<2-hex>|` Hashline anchors and exact `[..endLine]`
- * block ranges for multi-line declarations. Supports offset/limit pagination on huge files.
+ * block ranges for multi-line declarations. Strictly enforces `maxBytes` so outline never overflows shared budgets.
  */
 export function buildFileOutline(
   text: string,
   filePath: string,
   opts?: OutlineOptions,
-): { text: string; totalLines: number; symbols: number } {
+): { text: string; totalLines: number; symbols: number; truncated: boolean } {
   const clean = stripLeadingBom(text);
   const spans = new SourceLines(clean);
   const totalLines = spans.length;
   if (totalLines === 0) {
-    return { text: "[outline: 0 lines (empty file)]", totalLines: 0, symbols: 0 };
+    return { text: "[outline: 0 lines (empty file)]", totalLines: 0, symbols: 0, truncated: false };
   }
 
   const { family: lang, isHeader, isMarkupScript } = detectLang(filePath);
@@ -996,32 +999,299 @@ export function buildFileOutline(
   }
 
   const encTag = opts?.encodingLabel ? ` · ${opts.encodingLabel}` : "";
+  const maxBytes = opts?.maxBytes !== undefined ? Math.max(256, Math.floor(opts.maxBytes)) : DEFAULT_MAX_VIEW_BYTES;
   if (hits.length === 0) {
     if (minLine > 1 && totalMatched > 0) {
       return {
         text: `[outline: no symbols from L${minLine}..${totalLines} (${totalMatched} total symbols${encTag})]`,
         totalLines,
         symbols: totalMatched,
+        truncated: false,
       };
     }
-    // Fallback for plain data/prose files: emit first 10 lines with anchors so caller still gets orientation cheaply.
+    // Fallback for plain data/prose files: emit first 10 lines with anchors bounded by maxBytes.
     const headCount = Math.min(10, totalLines);
     const sample: string[] = [];
+    const sampleBudget = Math.max(128, maxBytes - NOTICE_RESERVE_BYTES);
+    let sampleBytes = 0;
+    let clippedSample = false;
     for (let i = 0; i < headCount; i++) {
       const sp = spans.at(i);
       const body = clean.slice(sp.start, sp.bodyEnd);
       const display = body.length > MAX_OUTLINE_LINE_LEN ? body.slice(0, MAX_OUTLINE_LINE_LEN - 1) + "…" : body;
-      sample.push(`${sp.line}:${lineHash(body)}|${display}`);
+      const row = `${sp.line}:${lineHash(body)}|${display}`;
+      const rowBytes = Buffer.byteLength(row, "utf8") + (sample.length > 0 ? 1 : 0);
+      if (sample.length > 0 && sampleBytes + rowBytes > sampleBudget) {
+        clippedSample = true;
+        break;
+      }
+      sample.push(row);
+      sampleBytes += rowBytes;
     }
-    const footer = totalLines > headCount ? `\n[outline: no symbols in ${totalLines} lines${encTag}; showing L1..${headCount}. Use ranges or offset/limit.]` : "";
-    return { text: sample.join("\n") + footer, totalLines, symbols: 0 };
+    const truncated = totalLines > sample.length || clippedSample;
+    const footer = truncated ? `\n[outline: no symbols in ${totalLines} lines${encTag}; showing L1..${sample.length}. Use ranges or offset/limit.]` : "";
+    return { text: sample.join("\n") + footer, totalLines, symbols: 0, truncated };
   }
 
-  const formatted = hits.map((h) => `${h.line}:${h.hash}|${h.display}${h.endLine ? `  [..${h.endLine}]` : ""}`);
-  const omitted = totalVisible - hits.length;
-  const nextOffset = omitted > 0 ? hits[hits.length - 1].line + 1 : 0;
-  const extra = omitted > 0 ? `\n... (${omitted} more symbols omitted; pass offset=${nextOffset})` : "";
   const rangeTag = minLine > 1 ? ` from L${minLine}` : "";
   const header = `[outline: ${totalLines} lines, ${totalMatched} symbols${rangeTag}${encTag}; use read(ranges) or edit(hashlines)]`;
-  return { text: `${header}\n${formatted.join("\n")}${extra}`, totalLines, symbols: totalMatched };
+  const headerBytes = Buffer.byteLength(header, "utf8");
+  const bodyBudget = Math.max(128, maxBytes - headerBytes - NOTICE_RESERVE_BYTES);
+
+  const formatted: string[] = [];
+  let usedBytes = 0;
+  let budgetClipped = false;
+  for (const h of hits) {
+    const row = `${h.line}:${h.hash}|${h.display}${h.endLine ? `  [..${h.endLine}]` : ""}`;
+    const rowBytes = Buffer.byteLength(row, "utf8") + 1;
+    if (formatted.length > 0 && usedBytes + rowBytes > bodyBudget) {
+      budgetClipped = true;
+      break;
+    }
+    if (formatted.length === 0 && rowBytes > bodyBudget) {
+      // Even a single very long symbol line must respect the byte budget.
+      const sliced = Buffer.from(row, "utf8").subarray(0, Math.max(48, bodyBudget - 4)).toString("utf8").replace(/\ufffd+$/, "") + "…";
+      formatted.push(sliced);
+      budgetClipped = true;
+      break;
+    }
+    formatted.push(row);
+    usedBytes += rowBytes;
+  }
+
+  const omitted = totalVisible - formatted.length;
+  const truncated = omitted > 0 || budgetClipped;
+  const nextOffset = omitted > 0 ? hits[formatted.length - 1].line + 1 : 0;
+  const extra = omitted > 0 ? `\n... (${omitted} more symbols omitted; pass offset=${nextOffset})` : "";
+  return { text: `${header}\n${formatted.join("\n")}${extra}`, totalLines, symbols: totalMatched, truncated };
+}
+
+export interface SymbolReadOptions {
+  readonly hashlines?: boolean;
+  readonly maxBytes?: number;
+  readonly encodingLabel?: string;
+}
+
+export interface SymbolCandidate {
+  readonly name: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly signature: string;
+  readonly guards: readonly string[];
+}
+
+export interface SymbolReadResult {
+  readonly text: string;
+  readonly found: boolean;
+  readonly candidates: readonly SymbolCandidate[];
+  readonly startLine?: number;
+  readonly endLine?: number;
+  readonly truncated: boolean;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractSymbolCandidates(clean: string, filePath: string, symbolName: string): SymbolCandidate[] {
+  const spans = new SourceLines(clean);
+  const totalLines = spans.length;
+  if (totalLines === 0) return [];
+
+  const { family: lang, isHeader, isMarkupScript } = detectLang(filePath);
+  const usesCStyleComments = C_STYLE_COMMENT_LANGS.has(lang);
+  const cState: CStyleState = {
+    commentDepth: 0,
+    braceDepth: 0,
+    multilineClose: null,
+    multilineEscape: false,
+    multilineDoubleQuoteEscape: false,
+    inMacroContinuation: false,
+    templateBraces: [],
+    typeScopeDepths: [],
+    pendingTypeScope: false,
+  };
+  let pyTriple: '"""' | "'''" | null = null;
+  const guardStack: string[] = [];
+  const allHits: OutlineHit[] = [];
+  const openBraces: { hit: OutlineHit; targetDepth: number; opened: boolean }[] = [];
+  const openPyBlocks: { hit: OutlineHit; indent: number }[] = [];
+
+  for (let i = 0; i < totalLines; i++) {
+    const sp = spans.at(i);
+    const body = clean.slice(sp.start, sp.bodyEnd);
+    const trimmed = body.trimStart();
+
+    if (lang === "c" && trimmed.startsWith("#")) {
+      if (/^#\s*(?:if|ifdef|ifndef)\b/.test(trimmed)) {
+        guardStack.push(`L${sp.line}: ${trimmed.slice(0, 120)}`);
+      } else if (/^#\s*(?:elif|else)\b/.test(trimmed)) {
+        if (guardStack.length > 0) guardStack[guardStack.length - 1] = `L${sp.line}: ${trimmed.slice(0, 120)}`;
+      } else if (/^#\s*endif\b/.test(trimmed)) {
+        guardStack.pop();
+      }
+    }
+
+    if (lang === "py" && trimmed && !trimmed.startsWith("#") && pyTriple === null && openPyBlocks.length > 0) {
+      const indent = body.length - trimmed.length;
+      while (openPyBlocks.length > 0 && indent <= openPyBlocks[openPyBlocks.length - 1].indent) {
+        const closed = openPyBlocks.pop()!;
+        let endLn = sp.line - 1;
+        while (endLn > closed.hit.line && spans.body(endLn - 1).trim() === "") endLn--;
+        if (endLn > closed.hit.line) closed.hit.endLine = endLn;
+      }
+    }
+
+    let braceBefore = 0;
+    let inTypeScope = false;
+    if (usesCStyleComments) {
+      const scan = scanCStyleLine(body, trimmed, cState, lang);
+      braceBefore = scan.braceBefore;
+      inTypeScope = scan.inTypeScope;
+      for (let k = openBraces.length - 1; k >= 0; k--) {
+        const ob = openBraces[k];
+        if (!ob.opened && cState.braceDepth > ob.targetDepth) {
+          ob.opened = true;
+        } else if (!ob.opened && cState.braceDepth === ob.targetDepth && trimmed.includes(";")) {
+          openBraces.splice(k, 1);
+          continue;
+        }
+        if (ob.opened && cState.braceDepth <= ob.targetDepth) {
+          if (sp.line > ob.hit.line) ob.hit.endLine = sp.line;
+          openBraces.splice(k, 1);
+        }
+      }
+      if (scan.startedInBlock || !scan.hasCode) continue;
+    }
+
+    if (lang === "py") {
+      const scan = scanPythonLine(body, pyTriple);
+      pyTriple = scan.nextTriple;
+      if (scan.startedInTriple) continue;
+    }
+
+    if (!trimmed || body.length > 400) continue;
+
+    let matched = false;
+    switch (lang) {
+      case "c": matched = matchCLine(clean, spans, i, body, trimmed, braceBefore, inTypeScope, isHeader); break;
+      case "js": matched = matchJsLine(clean, spans, i, body, trimmed, braceBefore, isMarkupScript, isHeader); break;
+      case "py": matched = PY_DECL_RE.test(body); break;
+      case "java": matched = matchJavaLine(clean, spans, i, body, trimmed); break;
+      case "go": matched = GO_DECL_RE.test(body); break;
+      case "rust": matched = RUST_DECL_RE.test(body); break;
+      default: matched = /^(?:export\s+)?(?:async\s+)?(?:function|class|def|func|fn|struct|interface|type)\s+\w+/.test(trimmed); break;
+    }
+
+    if (matched) {
+      const display = body.length > MAX_OUTLINE_LINE_LEN ? body.slice(0, MAX_OUTLINE_LINE_LEN - 1) + "…" : body;
+      const hit: OutlineHit = {
+        line: sp.line,
+        hash: lineHash(body),
+        display,
+        guards: guardStack.length > 0 ? [...guardStack] : undefined,
+      };
+      allHits.push(hit);
+      if (usesCStyleComments) {
+        const openedOnLine = cState.braceDepth > braceBefore;
+        const hasSingleLineBody = !openedOnLine && body.includes("{") && body.includes("}");
+        if (!hasSingleLineBody && !trimmed.startsWith("#")) {
+          openBraces.push({ hit, targetDepth: braceBefore, opened: openedOnLine });
+        }
+      } else if (lang === "py") {
+        openPyBlocks.push({ hit, indent: body.length - trimmed.length });
+      }
+    }
+  }
+
+  if (lang === "py" && openPyBlocks.length > 0) {
+    let lastNonEmpty = totalLines;
+    while (lastNonEmpty > 1 && spans.body(lastNonEmpty - 1).trim() === "") lastNonEmpty--;
+    for (const ob of openPyBlocks) {
+      if (lastNonEmpty > ob.hit.line) ob.hit.endLine = lastNonEmpty;
+    }
+  }
+
+  const identRe = new RegExp(`(?<![\\w$])${escapeRegExp(symbolName)}(?![\\w$])`);
+  const candidates: SymbolCandidate[] = [];
+  for (const h of allHits) {
+    // Match exact identifier in the declaration header (excluding trailing arguments when possible).
+    const declHead = h.display.includes("(") ? h.display.slice(0, h.display.indexOf("(")) : h.display;
+    const matchTarget = h.display.trimStart().startsWith("#define") ? h.display : declHead;
+    if (identRe.test(matchTarget)) {
+      candidates.push({
+        name: symbolName,
+        startLine: h.line,
+        endLine: h.endLine ?? h.line,
+        signature: h.display.trim(),
+        guards: h.guards ?? [],
+      });
+    }
+  }
+  return candidates;
+}
+
+/**
+ * Extract an exact symbol definition (with enclosing `#if/#ifdef` preprocessor guards for embedded C/C++).
+ * Returns ALL candidates when overloaded or defined across multiple `#ifdef` branches — never silently picks one.
+ */
+export function extractSymbolView(
+  text: string,
+  filePath: string,
+  symbolName: string,
+  opts?: SymbolReadOptions,
+): SymbolReadResult {
+  const clean = stripLeadingBom(text);
+  const maxBytes = opts?.maxBytes !== undefined ? Math.max(256, Math.floor(opts.maxBytes)) : DEFAULT_MAX_VIEW_BYTES;
+  const candidates = extractSymbolCandidates(clean, filePath, symbolName);
+  const encTag = opts?.encodingLabel ? ` · ${opts.encodingLabel}` : "";
+
+  if (candidates.length === 0) {
+    return {
+      text: `[symbol: "${symbolName}" not found${encTag}. Use outline=true or charset_grep to locate it.]`,
+      found: false,
+      candidates: [],
+      truncated: false,
+    };
+  }
+
+  if (candidates.length > 1) {
+    const header = `[symbol: "${symbolName}" has ${candidates.length} candidates${encTag}; pass ranges=[[start,end]] to read a specific branch]`;
+    const budget = Math.max(128, maxBytes - Buffer.byteLength(header, "utf8") - NOTICE_RESERVE_BYTES);
+    const rows: string[] = [];
+    let used = 0;
+    let truncated = false;
+    for (const c of candidates) {
+      const guardStr = c.guards.length > 0 ? `  [guards: ${c.guards.join(" > ")}]` : "";
+      const row = `L${c.startLine}..L${c.endLine}: ${c.signature}${guardStr}`;
+      const b = Buffer.byteLength(row, "utf8") + 1;
+      if (rows.length > 0 && used + b > budget) {
+        truncated = true;
+        break;
+      }
+      rows.push(row);
+      used += b;
+    }
+    const extra = truncated ? `\n... (${candidates.length - rows.length} more candidates omitted)` : "";
+    return {
+      text: `${header}\n${rows.join("\n")}${extra}`,
+      found: true,
+      candidates,
+      truncated,
+    };
+  }
+
+  const c = candidates[0];
+  const guardPrefix = c.guards.length > 0 ? `[guards: ${c.guards.join(" > ")}]\n` : "";
+  const header = `[symbol: ${symbolName} L${c.startLine}..L${c.endLine}${encTag}]\n${guardPrefix}`;
+  const rangeBudget = Math.max(256, maxBytes - Buffer.byteLength(header, "utf8"));
+  const sliced = formatLineRanges(clean, [[c.startLine, c.endLine]], opts?.hashlines === true, rangeBudget);
+  return {
+    text: `${header}${sliced.text}`,
+    found: true,
+    candidates,
+    startLine: c.startLine,
+    endLine: c.endLine,
+    truncated: sliced.truncated,
+  };
 }

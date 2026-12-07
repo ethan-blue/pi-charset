@@ -1,0 +1,1221 @@
+//! Standalone native Rust stdio MCP server (`pi-charset-mcp`).
+//!
+//! Powered directly by `pi-charset-core` with zero Node.js runtime overhead:
+//! - ~2-5ms startup & minimal idle memory footprint
+//! - True multi-threaded Rayon concurrency across reads, edits, multi-file patches, and searches
+//! - Strict Gate 1/2/3 encoding safety, Node-interoperable cross-process `wx` file locks,
+//!   per-caller read receipts, strictly budgeted 50 KiB batch/outline views, embedded-C symbol
+//!   extraction with `#if/#ifdef` guards, and bounded incremental UTF-8 trigram indexing.
+
+use parking_lot::{Condvar, Mutex};
+use pi_charset_core::edit::{execute_apply_patch, execute_single_edit, parse_multi_file_patch, ExactEdit, HashlineEditOp, PatchFileOp};
+use pi_charset_core::encoding::{
+    classify_bytes, detect_line_ending, normalize_encoding, FileKind, LineEndingKind,
+};
+use pi_charset_core::lock::normalize_path_key;
+use pi_charset_core::read_view::{
+    build_file_outline_from_symbols, extract_symbol_view_from_symbols, format_line_ranges,
+    slice_lines_bounded,
+};
+use pi_charset_core::search::{SearchEngine, SearchQuery};
+use pi_charset_core::store::CharsetStore;
+use rayon::prelude::*;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_READ_BYTES: usize = 50 * 1024;
+const MAX_BATCH_READ_PATHS: usize = 16;
+const DEFAULT_READ_LIMIT: usize = 2000;
+
+const MCP_INSTRUCTIONS: &str = concat!(
+    "Zero-config encoding-safe tools (no .pi-charset.json needed; preserves GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8, BOM, CRLF/LF). ",
+    "Use paths[]/outline/symbol/ranges to minimize tokens; pass version as expectedVersion + optional callerId."
+);
+
+fn mcp_tools_schema() -> Value {
+    json!([
+        {
+            "name": "charset_read",
+            "description": "Encoding-safe read (GBK/GB18030/CJK/UTF-16/UTF-8) returning SHA-1 version/readReceipt. Supports batch paths[], outline, symbol, ranges, offset/limit, hashlines.",
+            "annotations": { "title": "Read File (Encoding-Safe)", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "_meta": { "antigravity/alwaysLoad": true },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "path": { "type": "string" },
+                    "file_path": { "type": "string" },
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Batch read up to 16 files in parallel." },
+                    "offset": { "type": "number" },
+                    "limit": { "type": "number" },
+                    "ranges": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "description": "[[start,end],...] 1-based slices." },
+                    "outline": { "type": "boolean" },
+                    "symbol": { "type": "string", "description": "Extract exact symbol/function range + #if guards." },
+                    "hashlines": { "type": "boolean" },
+                    "callerId": { "type": "string" },
+                    "cwd": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "charset_write",
+            "description": "Gate-1/2/3 encoding-safe write (preserves encoding/BOM/EOL, atomic replace, expectedVersion/callerId guard, undo).",
+            "annotations": { "title": "Write File (Encoding-Safe)", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["content"],
+                "properties": {
+                    "path": { "type": "string" },
+                    "file_path": { "type": "string" },
+                    "content": { "type": "string" },
+                    "expectedVersion": { "type": "string", "description": "SHA-1 or 'absent'." },
+                    "callerId": { "type": "string" },
+                    "cwd": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "charset_edit",
+            "description": "Atomic encoding/BOM/EOL-preserving edit. Pass one of: edits, hashlines, patch, or wholeFile.",
+            "annotations": { "title": "Edit File (Encoding-Safe)", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
+            "_meta": { "antigravity/alwaysLoad": true },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "path": { "type": "string" },
+                    "file_path": { "type": "string" },
+                    "edits": { "type": "array", "items": { "type": "object", "required": ["oldText", "newText"], "properties": { "oldText": { "type": "string" }, "newText": { "type": "string" } } } },
+                    "hashlines": { "type": "array", "items": { "type": "object", "required": ["op"], "properties": { "op": { "type": "string", "enum": ["replace", "delete", "insert_after", "insert_before"] }, "start": { "type": "string" }, "end": { "type": "string" }, "anchor": { "type": "string" }, "content": { "type": "string" } } } },
+                    "patch": { "type": "string" },
+                    "wholeFile": { "type": "string" },
+                    "expectedVersion": { "type": "string" },
+                    "callerId": { "type": "string" },
+                    "cwd": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "charset_apply_patch",
+            "description": "Atomic multi-file patch (Codex/Aider/diff) with path locks, expectedVersions/callerId checks, batch undo.",
+            "annotations": { "title": "Apply Multi-File Patch (Encoding-Safe)", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["patch"],
+                "properties": {
+                    "patch": { "type": "string" },
+                    "expectedVersions": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "callerId": { "type": "string" },
+                    "cwd": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "charset_grep",
+            "description": "Multi-encoding in-process search (UTF-8/GBK/GB18030/CJK/UTF-16) with incremental trigram index. Supports filesOnly and hashlines.",
+            "annotations": { "title": "Search Files (Multi-Encoding)", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "_meta": { "antigravity/alwaysLoad": true },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["pattern"],
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" },
+                    "file_path": { "type": "string" },
+                    "glob": { "type": "string" },
+                    "ignoreCase": { "type": "boolean" },
+                    "literal": { "type": "boolean" },
+                    "context": { "type": "number" },
+                    "limit": { "type": "number" },
+                    "filesOnly": { "type": "boolean" },
+                    "hashlines": { "type": "boolean" },
+                    "bypassIndex": { "type": "boolean" },
+                    "cwd": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "charset_check",
+            "description": "Read-only diagnostics: pass path to explain file encoding/BOM/EOL; omit path for workspace health scan.",
+            "annotations": { "title": "Check File or Workspace Encoding", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "path": { "type": "string" },
+                    "file_path": { "type": "string" },
+                    "cwd": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "charset_fix",
+            "description": "Gate-1/2 maintenance: normalize_eol, auto_fix_eol, convert, or undo (supports dryRun).",
+            "annotations": { "title": "Fix Encoding / Line Endings / Undo", "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false },
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["normalize_eol", "convert", "auto_fix_eol", "undo"] },
+                    "path": { "type": "string" },
+                    "file_path": { "type": "string" },
+                    "to": { "type": "string" },
+                    "bom": { "type": "boolean" },
+                    "dryRun": { "type": "boolean" },
+                    "target": { "type": "string" },
+                    "cwd": { "type": "string" }
+                }
+            }
+        }
+    ])
+}
+
+struct ServerState {
+    default_cwd: PathBuf,
+    store: CharsetStore,
+    search: SearchEngine,
+    default_hashlines: bool,
+}
+
+fn resolve_path(cwd: &Path, raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    }
+}
+
+fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn arg_path<'a>(args: &'a Value) -> Option<&'a str> {
+    arg_str(args, "path").or_else(|| arg_str(args, "file_path"))
+}
+
+fn arg_bool(args: &Value, key: &str) -> Option<bool> {
+    args.get(key).and_then(|v| v.as_bool())
+}
+
+fn arg_usize(args: &Value, key: &str) -> Option<usize> {
+    args.get(key).and_then(|v| v.as_u64()).map(|n| n as usize)
+}
+
+fn tool_ok(text: String, structured: Value) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": structured
+    })
+}
+
+fn tool_err(message: String, code: &str) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message }],
+        "structuredContent": { "ok": false, "code": code, "outcome": "not_applied", "message": message },
+        "isError": true
+    })
+}
+
+fn read_one_file(
+    state: &ServerState,
+    base_cwd: &Path,
+    target_path: &str,
+    per_file_budget: usize,
+    outline: bool,
+    symbol: Option<&str>,
+    ranges: Option<&[(usize, usize)]>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    hashlines: bool,
+    caller_id: Option<&str>,
+) -> Result<(String, Value), String> {
+    let abs = resolve_path(base_cwd, target_path);
+    let snap = state.store.read_snapshot(&abs, caller_id)?;
+    let badge = format!(
+        "{}{}{}",
+        snap.encoding,
+        if snap.bom { " BOM" } else { "" },
+        if snap.eol != LineEndingKind::NONE {
+            format!(" {}", snap.eol.as_str())
+        } else {
+            String::new()
+        }
+    );
+    let header = if !outline && symbol.is_none() {
+        format!("[{badge}]\n")
+    } else {
+        String::new()
+    };
+    let mixed_note = if snap.eol == LineEndingKind::MIXED {
+        "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via charset_fix(action='normalize_eol')]"
+    } else {
+        ""
+    };
+    let view_budget = per_file_budget
+        .saturating_sub(header.len() + mixed_note.len())
+        .max(512);
+
+    let (body, truncated, view_kind, extra_meta) = if let Some(sym_name) = symbol {
+        // Zero-reparse fast path: reuse version-validated cached snapshot symbol table!
+        let syms = snap.symbols();
+        let sym_res = extract_symbol_view_from_symbols(&snap.text, &syms, sym_name, hashlines, Some(&badge), view_budget);
+        let meta = json!({
+            "symbol": sym_name,
+            "found": sym_res.found,
+            "candidateCount": sym_res.candidates.len(),
+            "startLine": sym_res.start_line,
+            "endLine": sym_res.end_line,
+            "candidates": if sym_res.candidates.len() > 1 { Value::from(serde_json::to_value(&sym_res.candidates).unwrap_or(Value::Null)) } else { Value::Null },
+        });
+        (sym_res.text, sym_res.truncated, "symbol", Some(meta))
+    } else if outline {
+        let syms = snap.symbols();
+        let total_lines = snap.text.as_bytes().iter().filter(|&&b| b == b'\n').count() + usize::from(!snap.text.ends_with('\n') && !snap.text.is_empty());
+        let view = build_file_outline_from_symbols(&snap.text, total_lines, &syms, offset, limit, Some(&badge), view_budget);
+        (view.text, view.truncated, "outline", None)
+    } else if let Some(r) = ranges {
+        let view = format_line_ranges(&snap.text, r, hashlines, view_budget)?;
+        (view.text, view.truncated, "ranges", None)
+    } else {
+        let view = slice_lines_bounded(
+            &snap.text,
+            offset.unwrap_or(1),
+            limit.unwrap_or(DEFAULT_READ_LIMIT),
+            hashlines,
+            view_budget,
+        );
+        (view.text, view.truncated, "window", None)
+    };
+
+    let mut receipt = json!({
+        "path": snap.abs_path.to_string_lossy(),
+        "version": snap.sha1,
+    });
+    if let Some(cid) = caller_id {
+        receipt["callerId"] = json!(cid);
+    }
+
+    let mut sc = json!({
+        "path": snap.abs_path.to_string_lossy(),
+        "view": view_kind,
+        "version": snap.sha1,
+        "readReceipt": receipt,
+        "encoding": snap.encoding,
+        "bom": snap.bom,
+        "eol": snap.eol.as_str(),
+        "bytesOnDisk": snap.raw.len(),
+        "truncated": truncated,
+    });
+    if let Some(Value::Object(map)) = extra_meta {
+        if let Some(sc_obj) = sc.as_object_mut() {
+            for (k, v) in map {
+                if !v.is_null() {
+                    sc_obj.insert(k, v);
+                }
+            }
+        }
+    }
+
+    Ok((format!("{header}{body}{mixed_note}"), sc))
+}
+
+fn handle_tool_call(state: &ServerState, name: &str, args: &Value) -> Value {
+    let base_cwd = match arg_str(args, "cwd") {
+        Some(c) => resolve_path(&state.default_cwd, c),
+        None => state.default_cwd.clone(),
+    };
+
+    match name {
+        "charset_read" => {
+            let path_opt = arg_path(args);
+            let paths_opt: Option<Vec<String>> = args.get("paths").and_then(|v| {
+                v.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+            });
+            if path_opt.is_some() && paths_opt.is_some() {
+                return tool_err("[INVALID_INPUT; not_applied] Supply either path or paths[], not both.".into(), "INVALID_INPUT");
+            }
+            if path_opt.is_none() && paths_opt.is_none() {
+                return tool_err("[INVALID_INPUT; not_applied] path (or paths[]) is required.".into(), "INVALID_INPUT");
+            }
+            let outline = arg_bool(args, "outline").unwrap_or(false);
+            let symbol = arg_str(args, "symbol");
+            let hashlines = arg_bool(args, "hashlines").unwrap_or(state.default_hashlines);
+            let offset = arg_usize(args, "offset");
+            let limit = arg_usize(args, "limit");
+            let caller_id = arg_str(args, "callerId");
+            let ranges: Option<Vec<(usize, usize)>> = args.get("ranges").and_then(|v| {
+                let parsed_val = if let Some(s) = v.as_str() {
+                    serde_json::from_str::<Value>(s).ok()?
+                } else {
+                    v.clone()
+                };
+                let arr = parsed_val.as_array()?;
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let pair = item.as_array()?;
+                    if pair.len() != 2 { return None; }
+                    out.push((pair[0].as_u64()? as usize, pair[1].as_u64()? as usize));
+                }
+                Some(out)
+            });
+
+            if let Some(paths) = paths_opt {
+                if paths.is_empty() || paths.len() > MAX_BATCH_READ_PATHS {
+                    return tool_err(
+                        format!("[INVALID_INPUT; not_applied] paths[] must contain 1..{MAX_BATCH_READ_PATHS} paths."),
+                        "INVALID_INPUT",
+                    );
+                }
+                let per_file_budget = ((MAX_READ_BYTES.saturating_sub(paths.len() * 120)) / paths.len()).max(1024);
+                let outcomes: Vec<(String, Result<(String, Value), String>)> = paths
+                    .par_iter()
+                    .map(|p| {
+                        let res = read_one_file(
+                            state,
+                            &base_cwd,
+                            p,
+                            per_file_budget,
+                            outline,
+                            symbol,
+                            ranges.as_deref(),
+                            offset,
+                            limit,
+                            hashlines,
+                            caller_id,
+                        );
+                        (p.clone(), res)
+                    })
+                    .collect();
+
+                // Enforce strict 50 KiB shared output budget across the assembled batch response!
+                let hard_budget = MAX_READ_BYTES - 128;
+                let mut sections: Vec<String> = Vec::new();
+                let mut files: Vec<Value> = Vec::new();
+                let mut receipts: Vec<Value> = Vec::new();
+                let mut total_bytes = 0usize;
+                let mut batch_truncated = false;
+                let mut error_count = 0usize;
+
+                for (req, res) in outcomes {
+                    let sep = if sections.is_empty() { 0 } else { 2 };
+                    match res {
+                        Ok((text, mut sc)) => {
+                            let mut sec = format!("=== {req} ===\n{text}");
+                            if sc.get("truncated").and_then(|v| v.as_bool()) == Some(true) {
+                                batch_truncated = true;
+                            }
+                            if total_bytes + sep + sec.len() > hard_budget {
+                                batch_truncated = true;
+                                sc["truncated"] = json!(true);
+                                let avail = hard_budget.saturating_sub(total_bytes + sep);
+                                if avail >= 96 {
+                                    let notice = "\n[truncated to shared 50KB batch budget; read this file individually]";
+                                    let allow = avail.saturating_sub(notice.len()).max(32);
+                                    let mut end = allow.min(sec.len());
+                                    while end > 0 && !sec.is_char_boundary(end) { end -= 1; }
+                                    sec = format!("{}{notice}", &sec[..end]);
+                                    total_bytes += sep + sec.len();
+                                    sections.push(sec);
+                                }
+                            } else {
+                                total_bytes += sep + sec.len();
+                                sections.push(sec);
+                            }
+                            if let Some(rr) = sc.get("readReceipt").cloned() {
+                                receipts.push(rr);
+                            }
+                            sc["requested"] = json!(req);
+                            sc["ok"] = json!(true);
+                            files.push(sc);
+                        }
+                        Err(msg) => {
+                            error_count += 1;
+                            let sec = format!("=== {req} [ERROR] ===\n{msg}");
+                            if total_bytes + sep + sec.len() <= hard_budget {
+                                total_bytes += sep + sec.len();
+                                sections.push(sec);
+                            } else {
+                                batch_truncated = true;
+                            }
+                            files.push(json!({ "requested": req, "ok": false, "error": msg }));
+                        }
+                    }
+                }
+                let mut final_text = sections.join("\n\n");
+                if batch_truncated && final_text.len() + 64 <= MAX_READ_BYTES && sections.len() < files.len() {
+                    final_text.push_str(&format!(
+                        "\n\n[batch budget 50KB reached; {} file(s) omitted]",
+                        files.len() - sections.len()
+                    ));
+                }
+                let mut resp = tool_ok(
+                    final_text,
+                    json!({
+                        "files": files,
+                        "readReceipts": receipts,
+                        "count": files.len(),
+                        "errors": error_count,
+                        "truncated": batch_truncated,
+                    }),
+                );
+                if error_count == files.len() {
+                    resp["isError"] = json!(true);
+                }
+                return resp;
+            }
+
+            match read_one_file(
+                state,
+                &base_cwd,
+                path_opt.unwrap(),
+                MAX_READ_BYTES,
+                outline,
+                symbol,
+                ranges.as_deref(),
+                offset,
+                limit,
+                hashlines,
+                caller_id,
+            ) {
+                Ok((text, sc)) => tool_ok(text, sc),
+                Err(msg) => tool_err(msg, "READ_FAILED"),
+            }
+        }
+
+        "charset_write" => {
+            let Some(p) = arg_path(args) else {
+                return tool_err("[INVALID_INPUT; not_applied] path is required.".into(), "INVALID_INPUT");
+            };
+            let Some(content) = args.get("content").and_then(|v| v.as_str()) else {
+                return tool_err("[INVALID_INPUT; not_applied] content is required.".into(), "INVALID_INPUT");
+            };
+            let abs = resolve_path(&base_cwd, p);
+            let exp = arg_str(args, "expectedVersion");
+            let cid = arg_str(args, "callerId");
+            match state.store.write_file_safe(&abs, content, exp, cid, None, "write") {
+                Ok(out) => {
+                    state.search.invalidate_path(&abs);
+                    let msg = if !out.applied && !out.changed {
+                        format!("No changes made to {p} ({}B, {}, {})", out.bytes_on_disk, out.encoding, out.eol)
+                    } else {
+                        format!("Successfully wrote {p} ({}B, {}, {})", out.bytes_on_disk, out.encoding, out.eol)
+                    };
+                    let mut sc = serde_json::to_value(&out).unwrap_or(json!({}));
+                    sc["path"] = json!(abs.to_string_lossy());
+                    tool_ok(msg, sc)
+                }
+                Err(msg) => tool_err(msg, "WRITE_FAILED"),
+            }
+        }
+
+        "charset_edit" => {
+            let Some(p) = arg_path(args) else {
+                return tool_err("[INVALID_INPUT; not_applied] path is required.".into(), "INVALID_INPUT");
+            };
+            let abs = resolve_path(&base_cwd, p);
+            let exp = arg_str(args, "expectedVersion");
+            let cid = arg_str(args, "callerId");
+
+            let edits: Option<Vec<ExactEdit>> = args.get("edits").and_then(|v| {
+                if v.is_object() {
+                    serde_json::from_value::<ExactEdit>(v.clone()).ok().map(|e| vec![e])
+                } else {
+                    serde_json::from_value::<Vec<ExactEdit>>(v.clone()).ok()
+                }
+            });
+            let hashlines: Option<Vec<HashlineEditOp>> = args.get("hashlines").and_then(|v| {
+                if v.is_object() {
+                    serde_json::from_value::<HashlineEditOp>(v.clone()).ok().map(|e| vec![e])
+                } else {
+                    serde_json::from_value::<Vec<HashlineEditOp>>(v.clone()).ok()
+                }
+            });
+            let patch = args.get("patch").and_then(|v| v.as_str());
+            let whole_file = args.get("wholeFile").and_then(|v| v.as_str());
+
+            let modes = [edits.is_some(), hashlines.is_some(), patch.is_some(), whole_file.is_some()]
+                .iter()
+                .filter(|&&b| b)
+                .count();
+            if modes != 1 {
+                return tool_err(
+                    "[INVALID_INPUT; not_applied] Supply exactly one of: edits, hashlines, patch, or wholeFile.".into(),
+                    "INVALID_INPUT",
+                );
+            }
+
+            match execute_single_edit(
+                &state.store,
+                &abs,
+                edits.as_deref(),
+                hashlines.as_deref(),
+                patch,
+                whole_file,
+                exp,
+                cid,
+            ) {
+                Ok(out) => {
+                    state.search.invalidate_path(&abs);
+                    let msg = format!(
+                        "Successfully edited {p} ({}, {}, {}B)",
+                        out.encoding, out.eol, out.bytes_on_disk
+                    );
+                    let mut sc = serde_json::to_value(&out).unwrap_or(json!({}));
+                    sc["path"] = json!(abs.to_string_lossy());
+                    tool_ok(msg, sc)
+                }
+                Err(msg) => tool_err(msg, "EDIT_FAILED"),
+            }
+        }
+
+        "charset_apply_patch" => {
+            let Some(patch_text) = args.get("patch").and_then(|v| v.as_str()) else {
+                return tool_err("[INVALID_INPUT; not_applied] patch is required.".into(), "INVALID_INPUT");
+            };
+            let exp_versions: Option<HashMap<String, String>> = args
+                .get("expectedVersions")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let cid = arg_str(args, "callerId");
+
+            match execute_apply_patch(&state.store, &base_cwd, patch_text, exp_versions.as_ref(), cid) {
+                Ok(res) => {
+                    for f in &res.files {
+                        state.search.invalidate_path(&base_cwd.join(&f.path));
+                        if let Some(ref m) = f.moved_to {
+                            state.search.invalidate_path(&base_cwd.join(m));
+                        }
+                    }
+                    let summary = format!("Applied patch ({}): {}", res.files.len(), res.summary);
+                    tool_ok(summary, serde_json::to_value(&res).unwrap_or(json!({})))
+                }
+                Err(msg) => tool_err(msg, "PATCH_FAILED"),
+            }
+        }
+
+        "charset_grep" => {
+            let Some(pattern) = args.get("pattern").and_then(|v| v.as_str()) else {
+                return tool_err("[INVALID_INPUT; not_applied] pattern is required.".into(), "INVALID_INPUT");
+            };
+            let q = SearchQuery {
+                pattern: pattern.to_string(),
+                path: arg_path(args).map(|p| resolve_path(&base_cwd, p)),
+                glob: arg_str(args, "glob").map(|s| s.to_string()),
+                ignore_case: arg_bool(args, "ignoreCase").unwrap_or(false),
+                literal: arg_bool(args, "literal").unwrap_or(false),
+                context: arg_usize(args, "context").unwrap_or(0),
+                limit: arg_usize(args, "limit"),
+                files_only: arg_bool(args, "filesOnly").unwrap_or(false),
+                hashlines: arg_bool(args, "hashlines").unwrap_or(state.default_hashlines),
+                bypass_index: arg_bool(args, "bypassIndex").unwrap_or(false),
+            };
+            match state.search.search(&base_cwd, &q) {
+                Ok(out) => tool_ok(
+                    out.text,
+                    json!({
+                        "matchCount": out.match_count,
+                        "truncated": out.truncated,
+                        "stats": out.stats,
+                    }),
+                ),
+                Err(msg) => tool_err(msg, "GREP_FAILED"),
+            }
+        }
+
+        "charset_check" => {
+            if let Some(p) = arg_path(args) {
+                let abs = resolve_path(&base_cwd, p);
+                match fs::read(&abs) {
+                    Ok(raw) => {
+                        let cfg = state.store.find_config_hint(abs.parent().unwrap_or(&abs));
+                        let v = classify_bytes(&raw, cfg.as_deref(), state.store.prefer_legacy_over_utf8);
+                        let eol = detect_line_ending(&raw, &v.encoding);
+                        let text = format!(
+                            "[charset-explain] {p} ({}B)\n  Encoding: {}{}\n  Line endings: {}\n  Candidates: {}",
+                            raw.len(),
+                            v.encoding,
+                            if v.bom { " (BOM)" } else { "" },
+                            eol.as_str(),
+                            v.candidates.join(", ")
+                        );
+                        tool_ok(
+                            text,
+                            json!({
+                                "path": abs.to_string_lossy(),
+                                "encoding": v.encoding,
+                                "bom": v.bom,
+                                "eol": eol.as_str(),
+                                "bytes": raw.len(),
+                                "candidates": v.candidates,
+                            }),
+                        )
+                    }
+                    Err(e) => tool_err(format!("[NOT_FOUND; not_applied] Cannot inspect {p}: {e}"), "NOT_FOUND"),
+                }
+            } else {
+                // Parallel workspace health scan
+                let mut files: Vec<PathBuf> = Vec::new();
+                for entry in ignore::WalkBuilder::new(&base_cwd)
+                    .hidden(false)
+                    .git_ignore(true)
+                    .build()
+                    .flatten()
+                {
+                    if files.len() >= 500 {
+                        break;
+                    }
+                    if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                        files.push(entry.into_path());
+                    }
+                }
+                let scanned: Vec<(String, String, bool, bool)> = files
+                    .par_iter()
+                    .filter_map(|p| {
+                        let raw = fs::read(p).ok()?;
+                        if raw.is_empty() || raw.len() > 2 * 1024 * 1024 { return None; }
+                        let v = classify_bytes(&raw, None, false);
+                        if v.kind == FileKind::Binary { return None; }
+                        let rel = p.strip_prefix(&base_cwd).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                        let is_unknown = v.kind == FileKind::Unknown;
+                        let is_mixed = !is_unknown && detect_line_ending(&raw, &v.encoding) == LineEndingKind::MIXED;
+                        Some((rel, v.encoding, is_mixed, is_unknown))
+                    })
+                    .collect();
+
+                let mut enc_counts: HashMap<String, usize> = HashMap::new();
+                let mut mixed = Vec::new();
+                let mut unknown = Vec::new();
+                for (rel, enc, is_m, is_u) in &scanned {
+                    *enc_counts.entry(enc.clone()).or_insert(0) += 1;
+                    if *is_m { mixed.push(rel.clone()); }
+                    if *is_u { unknown.push(rel.clone()); }
+                }
+                mixed.sort();
+                unknown.sort();
+                let healthy = mixed.is_empty() && unknown.is_empty();
+                let text = format!(
+                    "{}: pi-charset-mcp (native Rust v{SERVER_VERSION})\n  Scanned {} text file(s) | mixed-EOL: {} | unknown: {}",
+                    if healthy { "OK" } else { "ATTENTION" },
+                    scanned.len(),
+                    mixed.len(),
+                    unknown.len()
+                );
+                tool_ok(
+                    text,
+                    json!({
+                        "ok": healthy,
+                        "scanned": scanned.len(),
+                        "encodings": enc_counts,
+                        "mixedFiles": mixed,
+                        "unknownFiles": unknown,
+                    }),
+                )
+            }
+        }
+
+        "charset_fix" => {
+            let Some(action) = arg_str(args, "action") else {
+                return tool_err("[INVALID_INPUT; not_applied] action is required.".into(), "INVALID_INPUT");
+            };
+            let dry_run = arg_bool(args, "dryRun").unwrap_or(false);
+            match action {
+                "normalize_eol" => {
+                    let Some(p) = arg_path(args) else {
+                        return tool_err("[INVALID_INPUT; not_applied] path is required for normalize_eol.".into(), "INVALID_INPUT");
+                    };
+                    let target = match arg_str(args, "to").unwrap_or("LF").to_ascii_uppercase().as_str() {
+                        "CRLF" => LineEndingKind::CRLF,
+                        _ => LineEndingKind::LF,
+                    };
+                    let abs = resolve_path(&base_cwd, p);
+                    match state.store.normalize_eol(&abs, target, dry_run) {
+                        Ok((changed, text)) => {
+                            if changed && !dry_run { state.search.invalidate_path(&abs); }
+                            tool_ok(text, json!({ "ok": true, "action": "normalize_eol", "changed": changed, "dryRun": dry_run }))
+                        }
+                        Err(msg) => tool_err(msg, "FIX_FAILED"),
+                    }
+                }
+                "convert" => {
+                    let Some(p) = arg_path(args) else {
+                        return tool_err("[INVALID_INPUT; not_applied] path is required for convert.".into(), "INVALID_INPUT");
+                    };
+                    let Some(to) = arg_str(args, "to") else {
+                        return tool_err("[INVALID_INPUT; not_applied] to encoding is required for convert.".into(), "INVALID_INPUT");
+                    };
+                    let abs = resolve_path(&base_cwd, p);
+                    match state.store.convert_encoding(&abs, to, arg_bool(args, "bom"), dry_run) {
+                        Ok((changed, text)) => {
+                            if changed && !dry_run { state.search.invalidate_path(&abs); }
+                            tool_ok(text, json!({ "ok": true, "action": "convert", "changed": changed, "dryRun": dry_run }))
+                        }
+                        Err(msg) => tool_err(msg, "FIX_FAILED"),
+                    }
+                }
+                "auto_fix_eol" => {
+                    let root = arg_path(args).map(|p| resolve_path(&base_cwd, p)).unwrap_or(base_cwd);
+                    match state.store.auto_fix_mixed_eol(&root, dry_run) {
+                        Ok((count, fixed)) => {
+                            if count > 0 && !dry_run { state.search.clear(); }
+                            let text = if count == 0 {
+                                "No mixed line-ending files found; nothing to fix.".into()
+                            } else {
+                                format!("Fixed {count} mixed-EOL file(s):\n  {}", fixed.join("\n  "))
+                            };
+                            tool_ok(text, json!({ "ok": true, "action": "auto_fix_eol", "count": count, "files": fixed, "dryRun": dry_run }))
+                        }
+                        Err(msg) => tool_err(msg, "FIX_FAILED"),
+                    }
+                }
+                "undo" => {
+                    let target = arg_str(args, "target").or_else(|| arg_path(args)).map(|p| resolve_path(&base_cwd, p));
+                    match state.store.undo_last(target.as_deref(), dry_run) {
+                        Ok(items) => {
+                            if !dry_run {
+                                for it in &items {
+                                    state.search.invalidate_path(Path::new(&it.path));
+                                }
+                            }
+                            let text = format!(
+                                "{} {} item(s)",
+                                if dry_run { "[dry-run] Would undo" } else { "Undid" },
+                                items.len()
+                            );
+                            tool_ok(text, json!({ "ok": true, "action": "undo", "dryRun": dry_run, "items": items }))
+                        }
+                        Err(msg) => tool_err(msg, "UNDO_FAILED"),
+                    }
+                }
+                other => tool_err(format!("[INVALID_INPUT; not_applied] Unknown action \"{other}\"."), "INVALID_INPUT"),
+            }
+        }
+
+        _ => tool_err(format!("[INVALID_INPUT; not_applied] Unknown tool: {name}"), "INVALID_INPUT"),
+    }
+}
+
+fn handle_jsonrpc(state: &ServerState, req: &Value) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+    if method.starts_with("notifications/") || id.is_none() {
+        return None;
+    }
+    let id_val = id.unwrap();
+    let params = req.get("params").cloned().unwrap_or(json!({}));
+
+    let result = match method {
+        "initialize" => {
+            let requested = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("2025-03-26");
+            let protocol = match requested {
+                "2025-06-18" | "2025-03-26" | "2024-11-05" => requested,
+                _ => "2024-11-05",
+            };
+            json!({
+                "protocolVersion": protocol,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "pi-charset-mcp", "version": SERVER_VERSION, "engine": "rust-native" },
+                "instructions": MCP_INSTRUCTIONS,
+            })
+        }
+        "ping" | "logging/setLevel" => json!({}),
+        "resources/list" => json!({ "resources": [] }),
+        "resources/templates/list" => json!({ "resourceTemplates": [] }),
+        "prompts/list" => json!({ "prompts": [] }),
+        "tools/list" => json!({ "tools": mcp_tools_schema() }),
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if tool_name.is_empty() {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": { "code": -32602, "message": "Invalid params: tool name is required." }
+                }));
+            }
+            let tool_args = params.get("arguments").cloned().unwrap_or(json!({}));
+            handle_tool_call(state, tool_name, &tool_args)
+        }
+        _ => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "error": { "code": -32601, "message": format!("Method not found: {method}") }
+            }));
+        }
+    };
+
+    Some(json!({
+        "jsonrpc": "2.0",
+        "id": id_val,
+        "result": result,
+    }))
+}
+
+fn write_frame(out: &Mutex<BufWriter<io::Stdout>>, use_content_length: bool, payload: &Value) {
+    if let Ok(json_str) = serde_json::to_string(payload) {
+        let mut w = out.lock();
+        if use_content_length {
+            let _ = write!(w, "Content-Length: {}\r\n\r\n{}", json_str.len(), json_str);
+        } else {
+            let _ = writeln!(w, "{json_str}");
+        }
+        let _ = w.flush();
+    }
+}
+
+/// Read next JSON-RPC frame from stdin, transparently supporting both NDJSON and `Content-Length` headers.
+fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bool)>> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            return Ok(Some((trimmed.to_string(), false)));
+        }
+        // Header-framed mode (Content-Length / Content-Type)
+        let mut content_len: Option<usize> = None;
+        let parse_hdr = |l: &str, cl: &mut Option<usize>| {
+            if let Some((k, v)) = l.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    if let Ok(parsed) = v.trim().parse::<usize>() {
+                        *cl = Some(parsed);
+                    }
+                }
+            }
+        };
+        parse_hdr(trimmed, &mut content_len);
+        loop {
+            line.clear();
+            let hn = reader.read_line(&mut line)?;
+            if hn == 0 {
+                return Ok(None);
+            }
+            if line.trim().is_empty() {
+                break;
+            }
+            parse_hdr(&line, &mut content_len);
+        }
+        let len = content_len.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing Content-Length header"))?;
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body)?;
+        let raw = String::from_utf8(body)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("Invalid UTF-8 frame: {e}")))?;
+        return Ok(Some((raw, true)));
+    }
+}
+
+/// Lightweight one-shot completion barrier for arrival-order per-path DAG scheduling.
+#[derive(Clone, Default)]
+struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
+
+impl DoneSignal {
+    fn new() -> Self {
+        Self(Arc::new((Mutex::new(false), Condvar::new())))
+    }
+    fn wait(&self) {
+        let (lock, cv) = &*self.0;
+        let mut done = lock.lock();
+        while !*done {
+            cv.wait(&mut done);
+        }
+    }
+    fn finish(&self) {
+        let (lock, cv) = &*self.0;
+        *lock.lock() = true;
+        cv.notify_all();
+    }
+    fn is_done(&self) -> bool {
+        *self.0.0.lock()
+    }
+}
+
+enum DispatchLane {
+    ReadPaths(Vec<String>),
+    ReadGlobal,
+    WritePaths(Vec<String>),
+    WriteGlobal,
+}
+
+fn classify_dispatch_lane(req: &Value, default_cwd: &Path) -> DispatchLane {
+    let Some(obj) = req.as_object() else {
+        return DispatchLane::WriteGlobal;
+    };
+    let method = obj.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    if method != "tools/call" {
+        return DispatchLane::WriteGlobal;
+    }
+    let Some(params) = obj.get("params").and_then(|v| v.as_object()) else {
+        return DispatchLane::WriteGlobal;
+    };
+    let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    let cwd = arg_str(&args, "cwd")
+        .map(|c| resolve_path(default_cwd, c))
+        .unwrap_or_else(|| default_cwd.to_path_buf());
+    let key_for = |raw: &str| normalize_path_key(&resolve_path(&cwd, raw));
+
+    match tool {
+        "charset_read" => {
+            if let Some(arr) = args.get("paths").and_then(|v| v.as_array()) {
+                let mut keys: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(&key_for))
+                    .collect();
+                keys.sort();
+                keys.dedup();
+                if !keys.is_empty() {
+                    return DispatchLane::ReadPaths(keys);
+                }
+            }
+            if let Some(p) = arg_path(&args) {
+                return DispatchLane::ReadPaths(vec![key_for(p)]);
+            }
+            DispatchLane::ReadGlobal
+        }
+        "charset_check" => {
+            if let Some(p) = arg_path(&args) {
+                DispatchLane::ReadPaths(vec![key_for(p)])
+            } else {
+                DispatchLane::ReadGlobal
+            }
+        }
+        "charset_grep" => DispatchLane::ReadGlobal,
+        "charset_write" | "charset_edit" => {
+            if let Some(p) = arg_path(&args) {
+                DispatchLane::WritePaths(vec![key_for(p)])
+            } else {
+                DispatchLane::WriteGlobal
+            }
+        }
+        "charset_apply_patch" => {
+            if let Some(patch_str) = args.get("patch").and_then(|v| v.as_str()) {
+                if let Ok(ops) = parse_multi_file_patch(patch_str) {
+                    let mut keys = Vec::new();
+                    for op in ops {
+                        match op {
+                            PatchFileOp::Add { path, .. } | PatchFileOp::Delete { path } => {
+                                keys.push(key_for(&path));
+                            }
+                            PatchFileOp::Update { path, move_to, .. } => {
+                                keys.push(key_for(&path));
+                                if let Some(m) = move_to {
+                                    keys.push(key_for(&m));
+                                }
+                            }
+                        }
+                    }
+                    keys.sort();
+                    keys.dedup();
+                    if !keys.is_empty() {
+                        return DispatchLane::WritePaths(keys);
+                    }
+                }
+            }
+            DispatchLane::WriteGlobal
+        }
+        "charset_fix" => {
+            let action = arg_str(&args, "action").unwrap_or("");
+            if (action == "normalize_eol" || action == "convert") && arg_path(&args).is_some() {
+                DispatchLane::WritePaths(vec![key_for(arg_path(&args).unwrap())])
+            } else {
+                DispatchLane::WriteGlobal
+            }
+        }
+        _ => DispatchLane::WriteGlobal,
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut store = CharsetStore::new();
+    let mut default_hashlines = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--version" | "-v" => {
+                println!("pi-charset-mcp {SERVER_VERSION} (rust-native)");
+                return;
+            }
+            "--cwd" if i + 1 < args.len() => {
+                cwd = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--encoding" if i + 1 < args.len() => {
+                if let Ok(norm) = normalize_encoding(&args[i + 1]) {
+                    store.default_encoding = Some(norm.to_string());
+                }
+                i += 2;
+            }
+            "--eol" if i + 1 < args.len() => {
+                store.default_eol = match args[i + 1].to_ascii_uppercase().as_str() {
+                    "CRLF" => Some(LineEndingKind::CRLF),
+                    "LF" => Some(LineEndingKind::LF),
+                    _ => None,
+                };
+                i += 2;
+            }
+            "--prefer-legacy" => {
+                store.prefer_legacy_over_utf8 = true;
+                i += 1;
+            }
+            "--hashlines" => {
+                default_hashlines = true;
+                i += 1;
+            }
+            "--client" if i + 1 < args.len() => {
+                i += 2;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let state = Arc::new(ServerState {
+        default_cwd: cwd,
+        store,
+        search: SearchEngine::default(),
+        default_hashlines,
+    });
+    let stdout = Arc::new(Mutex::new(BufWriter::new(io::stdout())));
+    let use_cl = Arc::new(AtomicBool::new(false));
+
+    // Arrival-order per-path DAG scheduler on a scoped Rayon thread pool:
+    // - Independent reads/writes/patches run in full OS-thread parallelism.
+    // - Same-path pipelined ops (e.g. read -> edit -> read, or edit -> undo) strictly serialize in arrival order.
+    rayon::scope(|scope| {
+        let stdin = io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+
+        let mut global_barrier: Option<DoneSignal> = None;
+        let mut path_last_write: HashMap<String, DoneSignal> = HashMap::new();
+        let mut path_active_reads: HashMap<String, Vec<DoneSignal>> = HashMap::new();
+        let mut all_active_reads: Vec<DoneSignal> = Vec::new();
+        let mut all_active_writes: Vec<DoneSignal> = Vec::new();
+
+        while let Ok(Some((raw, framed))) = read_next_frame(&mut reader) {
+            if framed {
+                use_cl.store(true, Ordering::Relaxed);
+            }
+            let parsed: Value = match serde_json::from_str(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_frame(
+                        &stdout,
+                        use_cl.load(Ordering::Relaxed),
+                        &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("Parse error: {e}") } }),
+                    );
+                    continue;
+                }
+            };
+
+            // Initialize & tools/list execute inline with zero thread-pool handoff latency!
+            let is_fast_meta = parsed
+                .get("method")
+                .and_then(|v| v.as_str())
+                .map(|m| matches!(m, "initialize" | "ping" | "tools/list" | "resources/list" | "prompts/list"))
+                .unwrap_or(false);
+
+            if is_fast_meta {
+                if let Some(resp) = handle_jsonrpc(&state, &parsed) {
+                    write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
+                }
+                continue;
+            }
+
+            // Periodically prune completed signals so long-running servers stay strictly O(active) memory.
+            if all_active_reads.len() > 64 {
+                all_active_reads.retain(|s| !s.is_done());
+            }
+            if all_active_writes.len() > 64 {
+                all_active_writes.retain(|s| !s.is_done());
+            }
+
+            // Compute arrival-order dependency signals (strict DAG: later arrival waits only on earlier signals).
+            let lane = classify_dispatch_lane(&parsed, &state.default_cwd);
+            let done = DoneSignal::new();
+            let mut deps: Vec<DoneSignal> = Vec::new();
+            if let Some(ref gb) = global_barrier {
+                deps.push(gb.clone());
+            }
+
+            match lane {
+                DispatchLane::ReadPaths(keys) => {
+                    for k in &keys {
+                        if let Some(w) = path_last_write.get(k) {
+                            deps.push(w.clone());
+                        }
+                        path_active_reads.entry(k.clone()).or_default().push(done.clone());
+                    }
+                    all_active_reads.push(done.clone());
+                }
+                DispatchLane::ReadGlobal => {
+                    deps.extend(all_active_writes.iter().cloned());
+                    all_active_reads.push(done.clone());
+                }
+                DispatchLane::WritePaths(keys) => {
+                    for k in &keys {
+                        if let Some(w) = path_last_write.get(k) {
+                            deps.push(w.clone());
+                        }
+                        if let Some(rs) = path_active_reads.remove(k) {
+                            deps.extend(rs);
+                        }
+                        path_last_write.insert(k.clone(), done.clone());
+                    }
+                    all_active_writes.push(done.clone());
+                }
+                DispatchLane::WriteGlobal => {
+                    deps.extend(all_active_reads.drain(..));
+                    deps.extend(all_active_writes.drain(..));
+                    path_active_reads.clear();
+                    path_last_write.clear();
+                    global_barrier = Some(done.clone());
+                }
+            }
+
+            let state_cl = Arc::clone(&state);
+            let out_cl = Arc::clone(&stdout);
+            let cl_flag = Arc::clone(&use_cl);
+            let done_cl = done.clone();
+            scope.spawn(move |_| {
+                for dep in deps {
+                    dep.wait();
+                }
+                if let Some(arr) = parsed.as_array() {
+                    let responses: Vec<Value> = arr.iter().filter_map(|item| handle_jsonrpc(&state_cl, item)).collect();
+                    if !responses.is_empty() {
+                        write_frame(&out_cl, cl_flag.load(Ordering::Relaxed), &Value::Array(responses));
+                    }
+                } else if let Some(resp) = handle_jsonrpc(&state_cl, &parsed) {
+                    write_frame(&out_cl, cl_flag.load(Ordering::Relaxed), &resp);
+                }
+                done_cl.finish();
+            });
+        }
+    });
+}

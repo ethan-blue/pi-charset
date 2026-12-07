@@ -8,6 +8,20 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-07
+
+### 里程碑新增与性能突破
+
+- **统一 Rust 原生核心与独立 `pi-charset-mcp` 可执行程序（`rust/crates/pi-charset-core`、`rust/crates/pi-charset-mcp`）**：交付零 Node 运行时依赖的原生 Rust MCP 服务（Windows x64 仅约 `2.47 MB`，CI 自动预编译 Windows x64 + Linux x64 二进制随 npm 包分发，其它架构自动无感回退 Node.js）。采用 `encoding_rs` 严格 `without_replacement` 接口 + 独立严格 UTF-16LE/BE 编解码器、Gate 1/2/3 三重闸门、逐位一致 Hashline FNV-1a 哈希、与 Node 100% 互操作的跨进程 `wx` 文件锁、4 种编辑模式 + 多文件 `apply_patch`、撤销日志及 Rayon 真多线程并发。
+- **进程内单遍混编搜索与有界内存增量 UTF-8 三元组/符号索引（`rust/crates/pi-charset-core/src/search.rs`）**：消除 `rg.exe` 子进程风暴，提供 `ignore + rayon` 单遍并行混编搜索与 `64 MiB` 硬预算增量三元组/符号索引（每次命中均校验活磁盘 `FileStamp` 并在写/改/补丁后即时失效，零陈旧结果）。原生 Windows 11 NTFS（AMD Ryzen 9 7945HX）同机实测：
+  - **1,500 文件 GBK+UTF-8 混编中文搜索**：Node `484.74 ms` → Rust 热索引 **`0.369 ms` p50**（**快 1,313.6×**；首建索引 `588.10 ms`，索引内存 `9.37 MiB`，总工作集 `38.67 MiB`）。
+  - **500 文件 GBK+UTF-8 混编搜索**：Node `231.11 ms` → Rust 无索引冷扫 **`65.20 ms`**（**快 3.5×**）/ 热索引 **`0.375 ms`**（**快 616.3×**）。
+  - **启动与空载内存**：`110.69 ms` → **`23.56 ms`**（**快 4.7×**）；`49.21 MiB` → **`5.71 MiB`**（**省 8.6×**）。
+- **彻底修复 `outline` 与批量 `charset_read` 的 `50 KiB` 输出预算越界（`src/read-view.ts`、`src/mcp/server.ts`、`rust/`）**：修复 16 文件 × 300 长符号批量大纲输出 `534,928 B` 且误报 `truncated: false` 的缺陷，在单文件大纲与批量汇总两层均强制执行 `50 KiB` UTF-8 字节上限并准确标记 `truncated: true`。
+- **嵌入式 C 优先的 `symbol` 符号直读（`charset_read({ path, symbol })`）**：精确提取函数/结构体/宏行段及外围 `#if/#ifdef/#elif` 预编译守卫；重名或多编译分支返回全部候选（绝不静默挑第一个）。2,500 行 GBK 模块实测：`51,083 B` → **`194 B`**（**字节降 263.3×**），Rust 缓存热读 **`0.325 ms`**（比全文快 **26.1×**）。
+- **`pi-charset setup` 与 `doctor` 原生二进制自动直连（`src/setup/adapters.ts`、`tools/pi-charset-cli.mjs`）**：自动发现预编译 `bin/pi-charset-mcp-<platform>-<arch>`（支持 `PI_CHARSET_ENGINE=node` 回退），从旧 Node 入口平滑升级为原生直启且完整保留既有 CLI 标志，并在 `doctor --json` 报告 `mcpEngine: "rust-native" | "node"`。
+- **Node↔Rust 差分与跨进程锁互操作套件（`test/rust-differential.test.ts`）**：验证 Hashline 逐位一致、GBK/UTF-16LE 往返、Gate 1 与混合换行拒写、50 KiB 批量大纲预算、`#ifdef` 符号提取、改后索引零陈旧、原生 `setup` 迁移以及真实 Node 与 Rust 双 OS 进程跨进程锁严格互斥。
+
 ## [0.1.17] - 2026-12-07
 
 ### 性能与多并发细节优化

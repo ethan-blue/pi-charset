@@ -330,4 +330,104 @@ describe("Per-path concurrent stdio MCP scheduling", () => {
     expect(asyncHints[0]?.source).toBe(".editorconfig");
     expect(asyncHints[0]?.encoding).toBe("GBK");
   });
+
+  it("strictly enforces the 50 KiB shared output budget on batch outline=true (16 files x 300 long symbols) and marks truncated accurately", async () => {
+    const names: string[] = [];
+    for (let f = 0; f < 16; f++) {
+      const lines = ["// Synthetic motor-control declarations for output-budget validation."];
+      for (let s = 0; s < 300; s++) {
+        lines.push(
+          `static int Motor_Module_${f}_Position_Loop_Encoder_Feedback_Configuration_Parameter_Diagnostics_Function_${s}(int value)`,
+          "{",
+          `    return value + ${s};`,
+          "}",
+          "",
+        );
+      }
+      const name = `module-${f}.c`;
+      names.push(name);
+      writeFileSync(path.join(dir, name), iconv.encode(lines.join("\r\n"), "GBK"));
+    }
+
+    const { handleRequest } = createMcpDispatcher(dir);
+    const res = await handleRequest({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "charset_read", arguments: { paths: names, outline: true } },
+    });
+    const result = res?.result as {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+      structuredContent: { truncated: boolean; files: Array<{ truncated: boolean }> };
+    };
+    expect(result.isError).toBeUndefined();
+    const responseBytes = Buffer.byteLength(result.content[0].text, "utf8");
+    expect(responseBytes).toBeLessThanOrEqual(50 * 1024);
+    expect(result.structuredContent.truncated).toBe(true);
+    expect(result.structuredContent.files.some((f) => f.truncated === true)).toBe(true);
+  });
+
+  it("extracts exact embedded-C symbol ranges with #ifdef guards and returns all candidates on multi-branch definitions", async () => {
+    const cSrc = [
+      "// 伺服控制核心模块",
+      "#ifdef MOTOR_BOARD_REV2",
+      "int Motor_PosLoop(int target, int fb) {",
+      "  return target - fb; // 二代板位置环",
+      "}",
+      "#endif",
+      "",
+      "#ifdef USE_FAST_PWM",
+      "int Pwm_Update(int duty) {",
+      "  return duty * 2;",
+      "}",
+      "#else",
+      "int Pwm_Update(int duty) {",
+      "  return duty;",
+      "}",
+      "#endif",
+      "",
+    ].join("\r\n");
+    writeFileSync(path.join(dir, "servo.c"), iconv.encode(cSrc, "GBK"));
+
+    const { handleRequest } = createMcpDispatcher(dir);
+    // Single exact symbol -> returns body + enclosing #ifdef guard + exact version/readReceipt.
+    const singleRes = await handleRequest({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "charset_read", arguments: { path: "servo.c", symbol: "Motor_PosLoop", callerId: "c-agent" } },
+    });
+    const single = singleRes?.result as {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+      structuredContent: { view: string; found: boolean; startLine: number; endLine: number; version: string };
+    };
+    expect(single.isError).toBeUndefined();
+    expect(single.structuredContent.view).toBe("symbol");
+    expect(single.structuredContent.found).toBe(true);
+    expect(single.structuredContent.startLine).toBe(3);
+    expect(single.structuredContent.endLine).toBe(5);
+    expect(single.structuredContent.version).toMatch(/^[0-9a-f]{40}$/);
+    expect(single.content[0].text).toContain("MOTOR_BOARD_REV2");
+    expect(single.content[0].text).toContain("二代板位置环");
+
+    // Multi-branch #ifdef/#else symbol -> returns ALL candidates (never silently picks first).
+    const multiRes = await handleRequest({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "charset_read", arguments: { path: "servo.c", symbol: "Pwm_Update" } },
+    });
+    const multi = multiRes?.result as {
+      isError?: boolean;
+      content: Array<{ text: string }>;
+      structuredContent: { found: boolean; candidateCount: number; candidates: Array<{ startLine: number; guards: string[] }> };
+    };
+    expect(multi.isError).toBeUndefined();
+    expect(multi.structuredContent.found).toBe(true);
+    expect(multi.structuredContent.candidateCount).toBe(2);
+    expect(multi.content[0].text).toContain("USE_FAST_PWM");
+    expect(multi.content[0].text).toContain("#else");
+  });
 });

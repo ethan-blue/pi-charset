@@ -622,6 +622,7 @@ async function runSetupCmd(args, core) {
   }
 
   const mcpEntryPath = path.join(HERE, "pi-charset-mcp.mjs");
+  const nativeBinPath = core.resolveNativeMcpBinary(ROOT);
   const out = core.runSetup({
     clients,
     dryRun,
@@ -634,6 +635,7 @@ async function runSetupCmd(args, core) {
     hashlines,
     autoCommit,
     mcpEntryPath,
+    nativeBinPath,
   });
 
   if (jsonOut) {
@@ -851,16 +853,17 @@ async function runDoctor(args, core) {
   const targetDir = path.resolve(process.cwd(), targetArg);
   const nodeReq = core.checkNodeRequirement();
   const mcpEntryPath = path.join(HERE, "pi-charset-mcp.mjs");
+  const nativeBinPath = core.resolveNativeMcpBinary(ROOT);
   let repaired = [];
   if (fix) {
-    repaired = core.repairDegradedRegistrations({ mcpEntryPath });
+    repaired = core.repairDegradedRegistrations({ mcpEntryPath, nativeBinPath });
   }
   const found = await core.findNearestConfig(targetDir);
   const rg = await core.findRgAsync();
   const hints = core.detectProjectHints(found?.configDir ?? targetDir);
   const clients = core.inspectClients();
   const hostRules = core.inspectHostRules();
-  const smoke = core.verifyMcpSmoke(process.execPath, mcpEntryPath);
+  const smoke = nativeBinPath ? core.verifyMcpSmoke(nativeBinPath, null) : core.verifyMcpSmoke(process.execPath, mcpEntryPath);
   const recorder = core.getIncidentRecorder("generic");
   const incidents = await recorder.list();
 
@@ -896,6 +899,8 @@ async function runDoctor(args, core) {
     node: nodeReq.current,
     nodeSupported: nodeReq.ok,
     runtimeMode: core.runtimeMode,
+    mcpEngine: nativeBinPath ? "rust-native" : "node",
+    nativeBinary: nativeBinPath,
     workspace: targetDir,
     config: found ? (found.configPath ?? path.join(found.configDir, CONFIG_NAME)) : null,
     ripgrep: rg,

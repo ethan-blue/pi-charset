@@ -9,3 +9,7 @@ test/fixtures/out/
 # Model-task evaluation: third-party corpus and generated variants are never committed (see test/eval/corpus.json)
 test/eval/cand/
 test/eval/variants/
+
+# Rust build artifacts & CI-generated prebuilt native binaries
+rust/target/
+bin/

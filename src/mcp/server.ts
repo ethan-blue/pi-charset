@@ -38,7 +38,7 @@ import {
   type ReadScope,
 } from "../operations";
 import { normalizePathKey } from "../path-key";
-import { buildFileOutline, formatLineRanges, sliceLinesBounded, type LineRange } from "../read-view";
+import { buildFileOutline, extractSymbolView, formatLineRanges, sliceLinesBounded, type LineRange } from "../read-view";
 import { PLUGIN_VERSION } from "../version";
 
 const SUPPORTED_PROTOCOLS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
@@ -237,6 +237,7 @@ export const MCP_TOOLS = [
           description: "[[start,end],...] 1-based slices.",
         },
         outline: { type: "boolean" },
+        symbol: { type: "string", description: "Extract exact symbol/function range + #if guards." },
         hashlines: { type: "boolean" },
         callerId: { type: "string" },
         cwd: { type: "string" },
@@ -488,6 +489,7 @@ export function createMcpDispatcher(
         );
       }
       const outlineArg = coerceOptionalBoolean(args, "outline") ?? false;
+      const symbolArg = coerceOptionalString(args, "symbol")?.trim() || undefined;
       const hashlinesOpt = coerceOptionalBoolean(args, "hashlines");
       const offsetArg = coerceNumberArg(args, "offset");
       const limitArg = coerceNumberArg(args, "limit");
@@ -537,7 +539,7 @@ export function createMcpDispatcher(
             : ((await findNearestConfig(path.dirname(absPath)))?.config.hashlines ?? getRuntimeDefaults()?.hashlines) === true;
         const decoded = buf.toString("utf8");
         const badge = formatBadge(meta);
-        const header = badge && !outlineArg ? `[${badge}]\n` : "";
+        const header = badge && !outlineArg && !symbolArg ? `[${badge}]\n` : "";
         const mixedNote = meta?.lineEnding === "MIXED"
           ? "\n[EOL: MIXED (CRLF+LF) — edits/writes refused until normalized via charset_fix(action='normalize_eol')]"
           : "";
@@ -547,13 +549,36 @@ export function createMcpDispatcher(
 
         let body: string;
         let truncated = false;
-        if (outlineArg) {
-          body = buildFileOutline(decoded, absPath, {
+        let viewKind: "outline" | "symbol" | "ranges" | "window" = "window";
+        let symbolMeta: Record<string, unknown> | undefined;
+        if (symbolArg) {
+          viewKind = "symbol";
+          const view = extractSymbolView(decoded, absPath, symbolArg, {
+            hashlines: cfgHashlines,
+            maxBytes: viewBudget,
+            encodingLabel: badge,
+          });
+          body = view.text;
+          truncated = view.truncated;
+          symbolMeta = {
+            symbol: symbolArg,
+            found: view.found,
+            candidateCount: view.candidates.length,
+            ...(view.startLine !== undefined ? { startLine: view.startLine, endLine: view.endLine } : {}),
+            ...(view.candidates.length > 1 ? { candidates: view.candidates } : {}),
+          };
+        } else if (outlineArg) {
+          viewKind = "outline";
+          const view = buildFileOutline(decoded, absPath, {
             offset: offsetArg,
             limit: limitArg,
             encodingLabel: badge,
-          }).text;
+            maxBytes: viewBudget,
+          });
+          body = view.text;
+          truncated = view.truncated;
         } else if (rangesArg !== undefined) {
+          viewKind = "ranges";
           const view = formatLineRanges(decoded, rangesArg, cfgHashlines, viewBudget);
           body = view.text;
           truncated = view.truncated;
@@ -573,6 +598,8 @@ export function createMcpDispatcher(
           text: `${header}${body}${suffix}`,
           structuredContent: {
             path: absPath,
+            view: viewKind,
+            ...(symbolMeta ? symbolMeta : {}),
             ...(observed
               ? {
                   version: observed.version,
@@ -641,24 +668,56 @@ export function createMcpDispatcher(
         const files: Record<string, unknown>[] = [];
         const readReceipts: Record<string, unknown>[] = [];
         let errorCount = 0;
+        let batchTruncated = false;
+        let totalTextBytes = 0;
+        const FINAL_BATCH_RESERVE = 128;
+        const batchHardBudget = MAX_READ_BYTES - FINAL_BATCH_RESERVE;
+
         for (const { requested, outcome } of outcomes) {
+          const sepBytes = sections.length > 0 ? 2 : 0;
+          const sc = outcome.structuredContent ? { ...outcome.structuredContent } : {};
+          let sectionText = outcome.isError
+            ? `=== ${requested} [ERROR] ===\n${outcome.text}`
+            : `=== ${requested} ===\n${outcome.text}`;
+          const sectionBytes = Buffer.byteLength(sectionText, "utf8");
+
+          if (totalTextBytes + sepBytes + sectionBytes > batchHardBudget) {
+            const avail = Math.max(0, batchHardBudget - totalTextBytes - sepBytes);
+            batchTruncated = true;
+            sc.truncated = true;
+            if (avail >= 96) {
+              const clipNotice = "\n[truncated to shared 50KB batch budget; read this file individually]";
+              const bodyAllow = Math.max(32, avail - Buffer.byteLength(clipNotice, "utf8"));
+              sectionText =
+                Buffer.from(sectionText, "utf8").subarray(0, bodyAllow).toString("utf8").replace(/\ufffd+$/, "") +
+                clipNotice;
+              sections.push(sectionText);
+              totalTextBytes += sepBytes + Buffer.byteLength(sectionText, "utf8");
+            }
+          } else {
+            if (sc.truncated === true) batchTruncated = true;
+            sections.push(sectionText);
+            totalTextBytes += sepBytes + sectionBytes;
+          }
+
           if (outcome.isError) {
             errorCount++;
-            sections.push(`=== ${requested} [ERROR] ===\n${outcome.text}`);
-            files.push({ requested, ok: false, ...(outcome.structuredContent ?? {}) });
+            files.push({ requested, ok: false, ...sc });
           } else {
-            const sc = outcome.structuredContent ?? {};
-            sections.push(`=== ${requested} ===\n${outcome.text}`);
             files.push({ requested, ok: true, ...sc });
             if (sc.readReceipt && typeof sc.readReceipt === "object") {
               readReceipts.push(sc.readReceipt as Record<string, unknown>);
             }
           }
         }
+        let finalText = sections.join("\n\n");
+        if (batchTruncated && Buffer.byteLength(finalText, "utf8") + 64 <= MAX_READ_BYTES && sections.length < outcomes.length) {
+          finalText += `\n\n[batch budget 50KB reached; ${outcomes.length - sections.length} file(s) omitted]`;
+        }
         return {
-          text: sections.join("\n\n"),
+          text: finalText,
           ...(errorCount === outcomes.length ? { isError: true } : {}),
-          structuredContent: { files, readReceipts, count: outcomes.length, errors: errorCount },
+          structuredContent: { files, readReceipts, count: outcomes.length, errors: errorCount, truncated: batchTruncated },
         };
       }
 
