@@ -155,7 +155,7 @@ async function acquireOsLockClaim(
   const token = randomBytes(12).toString("hex");
   const timeoutMs = getLockTimeoutMs(timeoutMsOverride);
   const deadline = Date.now() + timeoutMs;
-  let backoff = 5;
+  let backoff = 2;
 
   for (;;) {
     if (signal?.aborted) {
@@ -223,10 +223,10 @@ async function acquireOsLockClaim(
           },
         );
       }
-      const jitter = Math.floor(Math.random() * 6);
+      const jitter = Math.floor(Math.random() * 4);
       const waitMs = Math.min(backoff + jitter, Math.max(1, deadline - Date.now()));
       await sleep(waitMs);
-      backoff = Math.min(50, Math.round(backoff * 1.6));
+      backoff = Math.min(40, Math.round(backoff * 1.6));
     }
   }
 }

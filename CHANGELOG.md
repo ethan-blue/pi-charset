@@ -9,6 +9,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-07
+
+### Performance & Concurrency
+
+- **Per-Path Concurrent `charset_apply_patch` (`src/mcp/server.ts`)**: Upgraded `write_path` to a deadlock-free arrival-order DAG `write_paths` lane that parses target paths (`path` + `moveTo`) in-memory via `parseMultiFilePatch`. Multi-file patches now serialize strictly against overlapping reads/writes while running in full parallel with reads, edits, and disjoint patches on unrelated files.
+- **Parallel Ancestor Config Discovery & Zero-Sync Async Hot Paths (`src/config.ts`, `src/maintenance.ts`)**: Replaced sequential parent-directory `stat` walks in `findNearestConfig` with parallel `Promise.all` probing plus in-flight per-directory coalescing (`inFlightDirLoads`), and added non-blocking `detectProjectHintsAsync` / `inferFromProjectFilesAsync` so async read/write/edit/check hot paths avoid synchronous filesystem stalls.
+- **Overlapped Cold Read/Write `realpath` & Faster Cross-Process Lock Wakeup (`src/operations.ts`, `src/file-lock.ts`)**: Overlapped `readFile` and `baselineKey` (`realpath`) in parallel via `Promise.all` on cold reads and pre-write checks, and tightened initial cross-process lock retry backoff from `5–10 ms` to `2–5 ms` (`max 40 ms`).
+- **Expanded Concurrency Regression Tests (`test/concurrency-and-token-perf.test.ts`)**: Added end-to-end tests covering concurrent disjoint `charset_apply_patch` + overlapping follow-up `charset_edit` + concurrent reads over one stdio MCP process, as well as 16-way coalesced `findNearestConfig` and `detectProjectHintsAsync` parity.
+
 ## [0.1.16] - 2026-12-07
 
 ### Fixed

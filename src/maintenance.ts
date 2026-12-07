@@ -3,7 +3,7 @@
 import { constants } from "node:fs";
 import { access, lstat, readdir, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
-import { detectProjectHints, findNearestConfig, resolveLocale, CONFIG_FILENAME, type ProjectHint, type ResolvedConfig } from "./config";
+import { detectProjectHints, detectProjectHintsAsync, findNearestConfig, resolveLocale, CONFIG_FILENAME, type ProjectHint, type ResolvedConfig } from "./config";
 import { classifyBuffer, describeVerdict, type Verdict } from "./encoding/classify";
 import {
   canEncodeAll,
@@ -65,7 +65,7 @@ export async function explainFileEncoding(absPath: string, cwd: string): Promise
   const readPlan = await resolveReadPlan(absPath, raw, true);
   const writePlan = await resolveWritePlan(absPath, "", raw);
   const eol = raw ? detectLineEndingKind(raw, readPlan.verdict.encoding) : (readPlan.rule.newFileLineEnding ?? "default");
-  const hints = detectProjectHints(found?.configDir ?? cwd);
+  const hints = await detectProjectHintsAsync(found?.configDir ?? cwd);
 
   const lines = [
     `[charset-explain] ${rel} (${statDesc})`,
@@ -262,7 +262,7 @@ async function forEachWorkspaceTextFileAsync(
 export async function runQuickCharsetCheck(cwd: string, signal?: AbortSignal): Promise<MaintenanceResult> {
   const found = await findNearestConfig(cwd);
   const isEn = resolveLocale(found?.config.locale) === "en";
-  const hints = detectProjectHints(found?.configDir ?? cwd);
+  const hints = await detectProjectHintsAsync(found?.configDir ?? cwd);
   const files: string[] = [];
   await collectWorkspaceFilesAsync(cwd, files);
 

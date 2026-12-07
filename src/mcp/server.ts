@@ -13,7 +13,7 @@ import { compactRangeDiff, executeApplyPatch } from "../edit/apply-patch-core";
 import { EditError } from "../edit/diagnostics";
 import { CharsetFault, isCharsetFault, REPORTABLE_FAULT_CODES, toMcpErrorEnvelope, type FaultMetadata } from "../faults";
 import { formatUpdatedHashlines, planHashlineEdits, type HashlineOp } from "../edit/hashline";
-import { planPatchEdits } from "../edit/patch";
+import { parseMultiFilePatch, planPatchEdits } from "../edit/patch";
 import { resolveEditPath, resolveReadPathCompat } from "../edit/paths";
 import { planEdits, planWholeFile, type EditReplacement, type PlannedText } from "../edit/plan";
 import { searchFiles } from "../grep-core";
@@ -1113,7 +1113,7 @@ export function createMcpDispatcher(
 type DispatchLane =
   | { readonly kind: "read_paths"; readonly pathKeys: readonly string[] }
   | { readonly kind: "read_global" }
-  | { readonly kind: "write_path"; readonly pathKey: string }
+  | { readonly kind: "write_paths"; readonly pathKeys: readonly string[] }
   | { readonly kind: "write_global" };
 
 function classifyDispatchLane(parsed: unknown, defaultCwd: string): DispatchLane {
@@ -1166,13 +1166,33 @@ function classifyDispatchLane(parsed: unknown, defaultCwd: string): DispatchLane
   }
   if (toolName === "charset_write" || toolName === "charset_edit") {
     const k = rawPath ? tryKey(rawPath) : null;
-    if (k) return { kind: "write_path", pathKey: k };
+    if (k) return { kind: "write_paths", pathKeys: [k] };
+  }
+  if (toolName === "charset_apply_patch" && typeof args.patch === "string" && args.patch.trim()) {
+    try {
+      const ops = parseMultiFilePatch(args.patch);
+      if (ops.length > 0) {
+        const keys = new Set<string>();
+        let allValid = true;
+        for (const op of ops) {
+          const k = tryKey(op.path);
+          if (!k) { allValid = false; break; }
+          keys.add(k);
+          if (op.type === "update" && op.moveTo) {
+            const mk = tryKey(op.moveTo);
+            if (!mk) { allValid = false; break; }
+            keys.add(mk);
+          }
+        }
+        if (allValid && keys.size > 0) return { kind: "write_paths", pathKeys: [...keys] };
+      }
+    } catch { /* malformed patch falls back safely to write_global */ }
   }
   if (toolName === "charset_fix") {
     const action = typeof args.action === "string" ? args.action : "";
     if ((action === "normalize_eol" || action === "convert") && rawPath) {
       const k = tryKey(rawPath);
-      if (k) return { kind: "write_path", pathKey: k };
+      if (k) return { kind: "write_paths", pathKeys: [k] };
     }
   }
   return { kind: "write_global" };
@@ -1533,15 +1553,25 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
       return;
     }
 
-    // 3. Single-file mutation (`charset_edit`, `charset_write`, single-file `charset_fix`):
-    // serializes strictly against same-file reads/writes while running in parallel with other files!
-    if (lane.kind === "write_path") {
+    // 3. Path-scoped mutation (`charset_edit`, `charset_write`, `charset_apply_patch`, single-file `charset_fix`):
+    // serializes strictly against earlier reads/writes targeting overlapping paths (strict arrival-order DAG,
+    // deadlock-free) while running in full parallel with reads and writes on all unrelated files!
+    if (lane.kind === "write_paths") {
       const waitGlobal = globalBarrier;
-      const prevPathChain = pathMutatingChains.get(lane.pathKey) ?? Promise.resolve();
-      const waitSamePathReads = [...(pathActiveReads.get(lane.pathKey) ?? [])];
-      const task = prevPathChain.then(async () => {
+      const waitPrevChains: Promise<void>[] = [];
+      const waitSamePathReads: Promise<void>[] = [];
+      for (const k of lane.pathKeys) {
+        const prev = pathMutatingChains.get(k);
+        if (prev) waitPrevChains.push(prev);
+        const active = pathActiveReads.get(k);
+        if (active) {
+          for (const p of active) waitSamePathReads.push(p);
+        }
+      }
+      const task = (async () => {
         try {
           await waitGlobal;
+          if (waitPrevChains.length > 0) await Promise.allSettled(waitPrevChains);
           if (waitSamePathReads.length > 0) await Promise.allSettled(waitSamePathReads);
           const res = await runSingle(parsed, preReg);
           if (res) await send(res);
@@ -1552,18 +1582,20 @@ export function startMcpStdioServer(defaultCwd = process.cwd(), opts?: { client?
           pendingCount--;
           pendingBytes -= rawBytes;
         }
-      });
-      pathMutatingChains.set(lane.pathKey, task);
+      })();
+      for (const k of lane.pathKeys) pathMutatingChains.set(k, task);
       allActiveMutations.add(task);
       void task.finally(() => {
-        if (pathMutatingChains.get(lane.pathKey) === task) pathMutatingChains.delete(lane.pathKey);
+        for (const k of lane.pathKeys) {
+          if (pathMutatingChains.get(k) === task) pathMutatingChains.delete(k);
+        }
         allActiveMutations.delete(task);
       });
       void trackTask(task);
       return;
     }
 
-    // 4. Global / multi-file mutation (`initialize`, `charset_apply_patch`, `auto_fix_eol`, `undo`):
+    // 4. Global mutation (`initialize`, malformed/unscoped `charset_apply_patch`, `auto_fix_eol`, `undo`):
     // linearizes cleanly across the whole server without starving subsequent per-path concurrency.
     const waitForReads = [...allActiveReads];
     const waitForMutations = [...allActiveMutations];

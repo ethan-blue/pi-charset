@@ -1,6 +1,6 @@
 // Configuration loader, validator, and zero-config sibling inference (.pi-charset.json).
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { access, readdir, readFile, stat } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import micromatch from "micromatch";
@@ -171,6 +171,7 @@ const BINARY_SKIP_EXT = new Set([
 ]);
 
 const dirCache = new Map<string, CacheEntry | null>();
+const inFlightDirLoads = new Map<string, Promise<CacheEntry | null>>();
 const MAX_DIR_CACHE = 2000;
 let _configGen = 0;
 
@@ -258,6 +259,7 @@ export function configGeneration(): number {
 
 export function clearConfigCache(): void {
   dirCache.clear();
+  inFlightDirLoads.clear();
   siblingInference.clear();
   projectHintsCache.clear();
   _configGen++;
@@ -384,6 +386,10 @@ function hasGitRoot(dir: string): boolean {
   try { return existsSync(path.join(dir, ".git")); } catch { return false; }
 }
 
+async function hasGitRootAsync(dir: string): Promise<boolean> {
+  try { await access(path.join(dir, ".git")); return true; } catch { return false; }
+}
+
 export interface ProjectHint {
   readonly source: string;
   readonly encoding?: string;
@@ -393,6 +399,63 @@ export interface ProjectHint {
 
 const HINT_FILES = [".editorconfig", ".gitattributes", "pom.xml", "CMakeLists.txt"] as const;
 const projectHintsCache = new Map<string, { sig: string; hints: ProjectHint[] }>();
+
+function parseProjectHints(texts: readonly (string | null)[]): ProjectHint[] {
+  const normSupported = (raw: string | undefined): string | undefined => {
+    if (!raw) return undefined;
+    const clean = raw.toLowerCase() === "utf-8-bom" ? "UTF-8" : raw;
+    return isSupportedEncoding(clean) ? normalizeEncoding(clean) : undefined;
+  };
+
+  const hints: ProjectHint[] = [];
+  const ec = texts[0];
+  if (ec) {
+    const cm = /^\s*charset\s*=\s*([^\s#;]+)/im.exec(ec);
+    const em = /^\s*end_of_line\s*=\s*(crlf|lf)\b/im.exec(ec);
+    if (cm || em) {
+      const rawCharset = cm?.[1]?.trim();
+      const encoding = normSupported(rawCharset);
+      const lineEnding = em ? (em[1].toUpperCase() as LineEndingStyle) : undefined;
+      hints.push({
+        source: ".editorconfig",
+        ...(encoding ? { encoding } : {}),
+        ...(lineEnding ? { lineEnding } : {}),
+        detail: [rawCharset ? `charset=${rawCharset}` : "", lineEnding ? `end_of_line=${lineEnding.toLowerCase()}` : ""].filter(Boolean).join(", "),
+      });
+    }
+  }
+
+  const ga = texts[1];
+  if (ga) {
+    const wm = /working-tree-encoding=([^\s#]+)/i.exec(ga);
+    const em = /\beol=(crlf|lf)\b/i.exec(ga);
+    if (wm || em) {
+      const encoding = normSupported(wm?.[1]);
+      const lineEnding = em ? (em[1].toUpperCase() as LineEndingStyle) : undefined;
+      hints.push({
+        source: ".gitattributes",
+        ...(encoding ? { encoding } : {}),
+        ...(lineEnding ? { lineEnding } : {}),
+        detail: [wm ? `working-tree-encoding=${wm[1]}` : "", em ? `eol=${em[1].toLowerCase()}` : ""].filter(Boolean).join(", "),
+      });
+    }
+  }
+
+  const pom = texts[2];
+  const pm = pom && /<project\.build\.sourceEncoding>\s*([^<\s]+)\s*<\/project\.build\.sourceEncoding>/i.exec(pom);
+  if (pm) {
+    const encoding = normSupported(pm[1]);
+    if (encoding) hints.push({ source: "pom.xml", encoding, detail: `project.build.sourceEncoding=${pm[1]}` });
+  }
+
+  const cmk = texts[3];
+  const cm = cmk && /(?:\/source-charset:|-finput-charset=)([A-Za-z0-9._-]+)/i.exec(cmk);
+  if (cm) {
+    const encoding = normSupported(cm[1]);
+    if (encoding) hints.push({ source: "CMakeLists.txt", encoding, detail: cm[0] });
+  }
+  return hints;
+}
 
 /**
  * Inspect .editorconfig, .gitattributes, pom.xml, and CMakeLists.txt in `dir` for declared encoding/EOL conventions.
@@ -413,64 +476,36 @@ export function detectProjectHints(dir: string): ProjectHint[] {
   const cached = projectHintsCache.get(key);
   if (cached && cached.sig === sig) return cached.hints;
 
-  const readHint = (idx: number): string | null => {
+  const texts = HINT_FILES.map((name, idx) => {
     if (!stamps[idx]) return null;
-    try { return readFileSync(path.join(absDir, HINT_FILES[idx]), "utf8"); } catch { return null; }
-  };
-  const normSupported = (raw: string | undefined): string | undefined => {
-    if (!raw) return undefined;
-    const clean = raw.toLowerCase() === "utf-8-bom" ? "UTF-8" : raw;
-    return isSupportedEncoding(clean) ? normalizeEncoding(clean) : undefined;
-  };
+    try { return readFileSync(path.join(absDir, name), "utf8"); } catch { return null; }
+  });
+  const hints = parseProjectHints(texts);
+  if (projectHintsCache.size > MAX_DIR_CACHE) projectHintsCache.clear();
+  projectHintsCache.set(key, { sig, hints });
+  return hints;
+}
 
-  const hints: ProjectHint[] = [];
-  const ec = readHint(0);
-  if (ec) {
-    const cm = /^\s*charset\s*=\s*([^\s#;]+)/im.exec(ec);
-    const em = /^\s*end_of_line\s*=\s*(crlf|lf)\b/im.exec(ec);
-    if (cm || em) {
-      const rawCharset = cm?.[1]?.trim();
-      const encoding = normSupported(rawCharset);
-      const lineEnding = em ? (em[1].toUpperCase() as LineEndingStyle) : undefined;
-      hints.push({
-        source: ".editorconfig",
-        ...(encoding ? { encoding } : {}),
-        ...(lineEnding ? { lineEnding } : {}),
-        detail: [rawCharset ? `charset=${rawCharset}` : "", lineEnding ? `end_of_line=${lineEnding.toLowerCase()}` : ""].filter(Boolean).join(", "),
-      });
-    }
-  }
+/** Non-blocking counterpart to `detectProjectHints` used on async hot paths. */
+export async function detectProjectHintsAsync(dir: string): Promise<ProjectHint[]> {
+  const absDir = path.resolve(dir);
+  const key = normalizePathKey(absDir);
+  const stamps = await Promise.all(
+    HINT_FILES.map(async (name): Promise<FileStamp | null> => {
+      const st = await stat(path.join(absDir, name), { bigint: true }).catch(() => null);
+      return st && st.isFile() && st.size <= 256n * 1024n ? stampFromStat(st) : null;
+    }),
+  );
+  const sig = stamps.map((s) => (s ? fileStampKey(s) : "-")).join("|");
+  const cached = projectHintsCache.get(key);
+  if (cached && cached.sig === sig) return cached.hints;
 
-  const ga = readHint(1);
-  if (ga) {
-    const wm = /working-tree-encoding=([^\s#]+)/i.exec(ga);
-    const em = /\beol=(crlf|lf)\b/i.exec(ga);
-    if (wm || em) {
-      const encoding = normSupported(wm?.[1]);
-      const lineEnding = em ? (em[1].toUpperCase() as LineEndingStyle) : undefined;
-      hints.push({
-        source: ".gitattributes",
-        ...(encoding ? { encoding } : {}),
-        ...(lineEnding ? { lineEnding } : {}),
-        detail: [wm ? `working-tree-encoding=${wm[1]}` : "", em ? `eol=${em[1].toLowerCase()}` : ""].filter(Boolean).join(", "),
-      });
-    }
-  }
-
-  const pom = readHint(2);
-  const pm = pom && /<project\.build\.sourceEncoding>\s*([^<\s]+)\s*<\/project\.build\.sourceEncoding>/i.exec(pom);
-  if (pm) {
-    const encoding = normSupported(pm[1]);
-    if (encoding) hints.push({ source: "pom.xml", encoding, detail: `project.build.sourceEncoding=${pm[1]}` });
-  }
-
-  const cmk = readHint(3);
-  const cm = cmk && /(?:\/source-charset:|-finput-charset=)([A-Za-z0-9._-]+)/i.exec(cmk);
-  if (cm) {
-    const encoding = normSupported(cm[1]);
-    if (encoding) hints.push({ source: "CMakeLists.txt", encoding, detail: cm[0] });
-  }
-
+  const texts = await Promise.all(
+    HINT_FILES.map((name, idx) =>
+      stamps[idx] ? readFile(path.join(absDir, name), "utf8").catch(() => null) : Promise.resolve(null),
+    ),
+  );
+  const hints = parseProjectHints(texts);
   if (projectHintsCache.size > MAX_DIR_CACHE) projectHintsCache.clear();
   projectHintsCache.set(key, { sig, hints });
   return hints;
@@ -499,6 +534,25 @@ function inferFromProjectFiles(dir: string): { encoding: string; eol: NewFileLin
   return null;
 }
 
+async function inferFromProjectFilesAsync(dir: string): Promise<{ encoding: string; eol: NewFileLineEnding | null } | null> {
+  let cur = path.resolve(dir);
+  for (let depth = 0; depth <= MAX_PARENT_SIBLING_DEPTH; depth++) {
+    if (depth > 0 && isBoundaryDir(cur)) break;
+    let enc: string | null = null;
+    let eol: NewFileLineEnding | null = null;
+    for (const h of await detectProjectHintsAsync(cur)) {
+      if (!enc && h.encoding && !isSingleByteEncoding(h.encoding) && !isStatefulEncoding(h.encoding)) enc = h.encoding;
+      if (!eol && h.lineEnding) eol = h.lineEnding;
+    }
+    if (enc || eol) return { encoding: enc ?? "UTF-8", eol };
+    if (await hasGitRootAsync(cur)) break;
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
 function finalizeSiblingBuffers(
   cacheKey: string,
   signature: string,
@@ -509,6 +563,20 @@ function finalizeSiblingBuffers(
   const resolved = result.hasSignal
     ? { encoding: result.encoding, eol: result.eol }
     : (inferFromProjectFiles(origDir) ?? { encoding: "UTF-8", eol: null });
+  storeSiblingInference(cacheKey, signature, resolved);
+  return resolved;
+}
+
+async function finalizeSiblingBuffersAsync(
+  cacheKey: string,
+  signature: string,
+  buffers: readonly Buffer[],
+  origDir: string,
+): Promise<{ encoding: string; eol: NewFileLineEnding | null }> {
+  const result = scoreSiblingBuffers(buffers);
+  const resolved = result.hasSignal
+    ? { encoding: result.encoding, eol: result.eol }
+    : ((await inferFromProjectFilesAsync(origDir)) ?? { encoding: "UTF-8", eol: null });
   storeSiblingInference(cacheKey, signature, resolved);
   return resolved;
 }
@@ -526,6 +594,12 @@ function siblingCacheLookup(cur: string, targetExt: string, excludeBase: string,
 
 function nextParentDir(cur: string): string | null {
   if (hasGitRoot(cur)) return null;
+  const parent = path.dirname(cur);
+  return parent === cur ? null : parent;
+}
+
+async function nextParentDirAsync(cur: string): Promise<string | null> {
+  if (await hasGitRootAsync(cur)) return null;
   const parent = path.dirname(cur);
   return parent === cur ? null : parent;
 }
@@ -598,12 +672,12 @@ async function inferFromSiblingsAsync(dir: string, targetExt: string, excludeBas
         const { cacheKey, signature, hit } = siblingCacheLookup(cur, targetExt, excl, selected);
         if (hit) return hit;
         const buffers = (await Promise.all(selected.map((s) => readFile(s.abs).catch(() => null)))).filter((b) => b !== null);
-        return finalizeSiblingBuffers(cacheKey, signature, buffers, dir);
+        return finalizeSiblingBuffersAsync(cacheKey, signature, buffers, dir);
       }
     }
-    cur = nextParentDir(cur);
+    cur = await nextParentDirAsync(cur);
   }
-  return inferFromProjectFiles(dir) ?? { encoding: "UTF-8", eol: null };
+  return (await inferFromProjectFilesAsync(dir)) ?? { encoding: "UTF-8", eol: null };
 }
 
 // The verdict behind an adaptive rule, keyed by the very buffer it classified, so the read plan that
@@ -908,35 +982,55 @@ function validateConfig(parsed: Record<string, unknown>, where: string): { confi
 
 async function loadConfigInDir(dir: string, fresh = false): Promise<CacheEntry | null> {
   const cKey = normalizePathKey(dir);
-  const cached = dirCache.get(cKey);
-  const found = await resolveConfigPath(dir);
-  if (!found) {
-    setDirCache(cKey, null);
-    return null;
+  if (!fresh) {
+    const inflight = inFlightDirLoads.get(cKey);
+    if (inflight) return inflight;
   }
-  const { path: p, stamp } = found;
-  if (!fresh && cached && cached.configPath === p && sameFileStamp(cached.stamp, stamp)) return cached;
-  try {
-    return parseAndCacheConfig(cKey, p, stamp, await readFile(p, "utf-8"));
-  } catch {
-    setDirCache(cKey, null);
-    return null;
+  const task = (async (): Promise<CacheEntry | null> => {
+    const cached = dirCache.get(cKey);
+    const found = await resolveConfigPath(dir);
+    if (!found) {
+      setDirCache(cKey, null);
+      return null;
+    }
+    const { path: p, stamp } = found;
+    if (!fresh && cached && cached.configPath === p && sameFileStamp(cached.stamp, stamp)) return cached;
+    try {
+      return parseAndCacheConfig(cKey, p, stamp, await readFile(p, "utf-8"));
+    } catch {
+      setDirCache(cKey, null);
+      return null;
+    }
+  })();
+  if (!fresh) {
+    inFlightDirLoads.set(cKey, task);
+    void task.finally(() => {
+      if (inFlightDirLoads.get(cKey) === task) inFlightDirLoads.delete(cKey);
+    });
   }
+  return task;
 }
 
 export async function findNearestConfig(startDir: string, fresh = false): Promise<FoundConfig | null> {
+  const dirs: string[] = [];
   let cur = path.resolve(startDir);
-  const warnings: string[] = [];
   while (true) {
-    const entry = await loadConfigInDir(cur, fresh);
-    if (entry) {
-      if (entry.warnings.length) warnings.push(...entry.warnings);
-      return { config: entry.config, configDir: cur, configPath: entry.configPath, warnings };
-    }
+    dirs.push(cur);
     const parent = path.dirname(cur);
-    if (parent === cur) return runtimeFoundConfig(startDir);
+    if (parent === cur) break;
     cur = parent;
   }
+  // Probe all ancestor directories in parallel (coalescing concurrent in-flight stats on the same directory)
+  // so zero-config lookups avoid N sequential stat round-trips up to the filesystem root.
+  const entries = await Promise.all(dirs.map((d) => loadConfigInDir(d, fresh)));
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry) {
+      const warnings = entry.warnings.length ? [...entry.warnings] : [];
+      return { config: entry.config, configDir: dirs[i], configPath: entry.configPath, warnings };
+    }
+  }
+  return runtimeFoundConfig(startDir);
 }
 
 function scoreSpecificity(pattern: string): number {

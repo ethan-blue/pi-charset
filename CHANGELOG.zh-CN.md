@@ -8,6 +8,15 @@
 
 ## [Unreleased]
 
+## [0.1.17] - 2026-12-07
+
+### 性能与多并发细节优化
+
+- **多文件 `charset_apply_patch` 按路径并发调度（`src/mcp/server.ts`）**：将 `write_path` 升级为按到达顺序构图的无死锁 DAG `write_paths` 车道，纯内存解析 `parseMultiFilePatch` 目标路径（含 `moveTo`）。多文件补丁仅与重叠路径的读写严格串行，与无关文件的读、写和其它不相交补丁完全并行，彻底消除全局写屏障阻塞。
+- **并行祖先目录配置探测与异步热路径零同步阻塞（`src/config.ts`、`src/maintenance.ts`）**：将 `findNearestConfig` 从逐级串行 `stat` 改为全祖先 `Promise.all` 并行探测并叠加按目录在途请求合并（`inFlightDirLoads`）；新增全异步 `detectProjectHintsAsync` / `inferFromProjectFilesAsync`，彻底移除异步读写/体检热路径上的同步磁盘 I/O。
+- **冷读写 `realpath` 并行重叠与更低延迟的跨进程锁退避（`src/operations.ts`、`src/file-lock.ts`）**：在冷读与写前读取阶段用 `Promise.all` 并行执行 `readFile` 与 `baselineKey`（`realpath`）；将跨进程文件锁初次重试退避从 `5–10 ms` 收紧至 `2–5 ms`（上限 `40 ms`），降低多进程竞争尾延迟。
+- **并发回归测试扩展（`test/concurrency-and-token-perf.test.ts`）**：新增单 stdio MCP 进程下多路不相交 `charset_apply_patch` + 重叠路径追加 `charset_edit` + 并行读验证，以及 16 路合并 `findNearestConfig` 与 `detectProjectHintsAsync` 一致性回归测试。
+
 ## [0.1.16] - 2026-12-07
 
 ### 修复

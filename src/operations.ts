@@ -298,7 +298,7 @@ async function readAsUtf8Buffer(
   let pending = inflightKey ? inFlightReads.get(inflightKey) : undefined;
   if (!pending) {
     const loadPromise = (async (): Promise<ColdReadPayload> => {
-      const raw = await readFile(absPath);
+      const [raw, key] = await Promise.all([readFile(absPath), baselineKey(absPath)]);
       if (detectSupportedImageMimeType(raw)) {
         return { utf8Buf: raw, isBinaryOrImage: true, warnings: [], note: null };
       }
@@ -306,7 +306,6 @@ async function readAsUtf8Buffer(
       if (plan.verdict.kind === "binary") {
         return { utf8Buf: raw, isBinaryOrImage: true, warnings: plan.warnings, note: plan.note };
       }
-      const key = await baselineKey(absPath);
       const rawSha1 = sha1(raw);
       const utf8Buf =
         plan.encoding === "UTF-8" || plan.encoding === "BINARY" || plan.encoding === "UNKNOWN"
@@ -768,9 +767,8 @@ async function writeEncodedLocked(
   } catch (e) {
     if (!isNotFound(e)) throw e;
   }
-  // Single pre-write disk read shared across plan resolution, line-ending detection, and SHA-1 baseline check.
-  const prevRaw = await readExistingOrNull(absPath);
-  const key = await baselineKey(absPath);
+  // Overlap pre-write disk read and canonical baseline key resolution in parallel.
+  const [prevRaw, key] = await Promise.all([readExistingOrNull(absPath), baselineKey(absPath)]);
   // Check explicit request-level expectedVersion BEFORE plan/Gate checks so stale multi-agent writers
   // always receive a deterministic STALE_VERSION rejection.
   if (expectedVersion !== undefined) {

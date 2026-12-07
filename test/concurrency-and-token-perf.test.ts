@@ -1,12 +1,12 @@
 // Concurrency, sound grep alternation pruning, cold-read coalescing, batch charset_read, and MCP schema budget tests.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import iconv from "iconv-lite";
-import { clearConfigCache } from "../src/config";
+import { clearConfigCache, detectProjectHints, detectProjectHintsAsync, findNearestConfig } from "../src/config";
 import { clearClassifyCache } from "../src/encoding/classify";
 import { buildEncodingPasses, searchFiles } from "../src/grep-core";
 import { clearJournal } from "../src/journal";
@@ -217,5 +217,117 @@ describe("Per-path concurrent stdio MCP scheduling", () => {
         setTimeout(() => { proc.kill(); resolve(); }, 3000);
       });
     }
+  });
+
+  it("schedules multi-file charset_apply_patch on per-path write_paths lanes with strict overlapping FIFO and disjoint parallelism", async () => {
+    for (let i = 0; i < 8; i++) {
+      writeFileSync(path.join(dir, `p_${i}.c`), iconv.encode(`// 补丁文件 ${i}\r\nint k_${i} = ${i};\r\n`, "GBK"));
+    }
+
+    const proc = spawn(process.execPath, [MCP_BIN, "--cwd", dir], {
+      cwd: dir,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    const waiters = new Map<number, (msg: any) => void>();
+    let buf = "";
+    proc.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      buf += chunk;
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        const w = waiters.get(msg.id);
+        if (w) { waiters.delete(msg.id); w(msg); }
+      }
+    });
+    const send = (id: number, method: string, params?: Record<string, unknown>) =>
+      new Promise<any>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`timeout id=${id}`)), 15_000);
+        waiters.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+        proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) })}\n`);
+      });
+
+    try {
+      await send(1, "initialize", { protocolVersion: "2025-03-26", capabilities: {} });
+
+      const patchA = [
+        "*** Begin Patch",
+        "*** Update File: p_0.c",
+        "@@",
+        "-int k_0 = 0;",
+        "+int k_0 = 10; // 补丁A0",
+        "*** Update File: p_1.c",
+        "@@",
+        "-int k_1 = 1;",
+        "+int k_1 = 11; // 补丁A1",
+        "*** End Patch",
+      ].join("\n");
+      const patchB = [
+        "*** Begin Patch",
+        "*** Update File: p_2.c",
+        "@@",
+        "-int k_2 = 2;",
+        "+int k_2 = 22; // 补丁B2",
+        "*** Update File: p_3.c",
+        "@@",
+        "-int k_3 = 3;",
+        "+int k_3 = 23; // 补丁B3",
+        "*** End Patch",
+      ].join("\n");
+
+      // Fire 2 disjoint multi-file patches + 1 overlapping follow-up edit on p_0.c + 4 concurrent reads on p_4..p_7.
+      const tasks = [
+        send(10, "tools/call", { name: "charset_apply_patch", arguments: { patch: patchA } }),
+        send(11, "tools/call", { name: "charset_apply_patch", arguments: { patch: patchB } }),
+        send(12, "tools/call", {
+          name: "charset_edit",
+          arguments: { path: "p_0.c", edits: [{ oldText: "k_0 = 10; // 补丁A0", newText: "k_0 = 100; // 顺序追加" }] },
+        }),
+        send(13, "tools/call", { name: "charset_read", arguments: { path: "p_4.c" } }),
+        send(14, "tools/call", { name: "charset_read", arguments: { path: "p_5.c" } }),
+        send(15, "tools/call", { name: "charset_read", arguments: { path: "p_6.c" } }),
+        send(16, "tools/call", { name: "charset_read", arguments: { path: "p_7.c" } }),
+      ];
+      const settled = await Promise.all(tasks);
+      for (const r of settled) {
+        expect(r.error).toBeUndefined();
+        expect(r.result?.isError).toBeUndefined();
+      }
+      expect(iconv.decode(readFileSync(path.join(dir, "p_0.c")), "GBK")).toContain("k_0 = 100; // 顺序追加\r\n");
+      expect(iconv.decode(readFileSync(path.join(dir, "p_1.c")), "GBK")).toContain("k_1 = 11; // 补丁A1\r\n");
+      expect(iconv.decode(readFileSync(path.join(dir, "p_2.c")), "GBK")).toContain("k_2 = 22; // 补丁B2\r\n");
+      expect(iconv.decode(readFileSync(path.join(dir, "p_3.c")), "GBK")).toContain("k_3 = 23; // 补丁B3\r\n");
+    } finally {
+      proc.stdin.end();
+      await new Promise<void>((resolve) => {
+        if (proc.exitCode !== null) return resolve();
+        proc.once("exit", () => resolve());
+        setTimeout(() => { proc.kill(); resolve(); }, 3000);
+      });
+    }
+  });
+
+  it("coalesces concurrent ancestor config discovery and matches sync project hints asynchronously", async () => {
+    const deepDir = path.join(dir, "a", "b", "c", "d");
+    mkdirSync(deepDir, { recursive: true });
+    writeFileSync(path.join(dir, ".editorconfig"), "[*]\ncharset = gbk\nend_of_line = crlf\n");
+    writeFileSync(path.join(dir, ".pi-charset.json"), JSON.stringify({ sourceEncoding: "GBK" }));
+
+    clearConfigCache();
+    const results = await Promise.all(Array.from({ length: 16 }, () => findNearestConfig(deepDir)));
+    for (const r of results) {
+      expect(r?.config.sourceEncoding).toBe("GBK");
+      expect(r?.configDir).toBe(dir);
+    }
+
+    clearConfigCache();
+    const asyncHints = await detectProjectHintsAsync(dir);
+    const syncHints = detectProjectHints(dir);
+    expect(asyncHints).toEqual(syncHints);
+    expect(asyncHints[0]?.source).toBe(".editorconfig");
+    expect(asyncHints[0]?.encoding).toBe("GBK");
   });
 });
