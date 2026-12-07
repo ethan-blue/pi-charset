@@ -563,6 +563,7 @@ async function runSetupCmd(args, core) {
   let dryRun = false;
   let uninstall = false;
   let rollback = false;
+  let rules = true;
   let jsonOut = false;
   let preferLegacy = false;
   let hashlines = false;
@@ -578,12 +579,13 @@ async function runSetupCmd(args, core) {
       console.log(
         [
           "Usage: pi-charset setup [options]",
-          "Idempotently register permanent absolute node + pi-charset-mcp entrypoints across detected clients (Codex, Antigravity, Claude, Cursor).",
+          "Idempotently register permanent absolute node + pi-charset-mcp entrypoints and managed routing rules across detected clients (Codex, Antigravity, Claude, Cursor).",
           "Options:",
           "  --clients <list>     Comma-separated clients (codex,agy,claude,cursor,pi)",
           "  --dry-run            Preview planned changes without writing any files",
-          "  --uninstall          Remove ONLY pi-charset entries (preserves third-party MCPs & settings)",
-          "  --rollback           Restore prior pi-charset config snapshot from local backup",
+          "  --no-rules           Skip installing/updating managed host routing rules (AGENTS.md/CLAUDE.md/GEMINI.md)",
+          "  --uninstall          Remove ONLY pi-charset entries & managed rules (preserves third-party MCPs & user rules)",
+          "  --rollback           Restore prior pi-charset config & rule snapshots from local backup",
           "  --encoding <enc>     Optional default encoding flag for registered MCP servers",
           "  --eol <CRLF|LF>      Optional default new-file EOL flag",
           "  --prefer-legacy      Pass --prefer-legacy to registered MCP servers",
@@ -594,6 +596,7 @@ async function runSetupCmd(args, core) {
       );
       process.exit(0);
     } else if (a === "--dry-run") dryRun = true;
+    else if (a === "--no-rules") rules = false;
     else if (a === "--uninstall") uninstall = true;
     else if (a === "--rollback") rollback = true;
     else if (a === "--json") jsonOut = true;
@@ -624,6 +627,7 @@ async function runSetupCmd(args, core) {
     dryRun,
     uninstall,
     rollback,
+    rules,
     encoding,
     eol,
     preferLegacy,
@@ -646,10 +650,15 @@ async function runSetupCmd(args, core) {
       console.log(`  ${r.label.padEnd(18)} ${r.status.padEnd(19)} (${r.action}) — ${r.detail}`);
     }
   }
+  if (Array.isArray(out.ruleResults) && out.ruleResults.length > 0) {
+    for (const rr of out.ruleResults) {
+      console.log(`  ${`Rules (${rr.client})`.padEnd(18)} ${rr.action.padEnd(19)} — ${rr.detail}`);
+    }
+  }
   if (out.smoke) {
     console.log(`  ${"GBK self-test".padEnd(18)} ${out.smoke.ok ? "verified" : "FAILED"} — ${out.smoke.detail}`);
   }
-  console.log(`  ${"Protection".padEnd(18)} MCP guarded; native tool calls require host rules/hooks or pre-commit gate`);
+  console.log(`  ${"Protection".padEnd(18)} MCP + managed host routing rules; hard enforcement requires host hooks or pre-commit gate`);
   console.log(`  ${"Diagnostics".padEnd(18)} local only; no upload`);
   process.exit(out.ok ? 0 : 1);
 }
@@ -850,6 +859,7 @@ async function runDoctor(args, core) {
   const rg = await core.findRgAsync();
   const hints = core.detectProjectHints(found?.configDir ?? targetDir);
   const clients = core.inspectClients();
+  const hostRules = core.inspectHostRules();
   const smoke = core.verifyMcpSmoke(process.execPath, mcpEntryPath);
   const recorder = core.getIncidentRecorder("generic");
   const incidents = await recorder.list();
@@ -866,14 +876,19 @@ async function runDoctor(args, core) {
 
   const projectShadowing = detectProjectMcpShadowing(targetDir);
   const registeredClients = clients.filter((c) => c.status === "registered").map((c) => c.id);
+  const applicableRules = hostRules.filter((r) => r.status !== "not_applicable" && r.status !== "native");
+  const missingRuleClients = [...new Set(applicableRules.filter((r) => r.status !== "installed").map((r) => r.client))];
+  const hostRulesInstalled = applicableRules.length > 0 ? missingRuleClients.length === 0 : hostRules.some((r) => r.status === "native");
   const protectionLayers = {
     mcpRegistered: registeredClients.length > 0,
     mcpRegisteredClients: registeredClients,
     mcpHandshakeVerified: smoke.ok,
+    hostRulesInstalled,
+    hostRulesMissingClients: missingRuleClients,
     gitPreCommitEnforced: gitHook.preCommitState === "enforced_managed",
     nativeToolGuard: "not_enforced_by_mcp",
     nativeToolGuardNote:
-      "MCP registration and isolated handshake verification do not intercept host native read/edit/write/shell tools; use host hooks (`pi-charset hook-config --client <codex|claude|agy>`) and/or `pi-charset install-hook`.",
+      "MCP registration, handshake verification, and host routing rules guide agents to pi-charset but do not hard-intercept host native tools; use host hooks (`pi-charset hook-config --client <codex|claude|agy>`) and/or `pi-charset install-hook`.",
   };
 
   const payload = {
@@ -887,6 +902,7 @@ async function runDoctor(args, core) {
     gitHook,
     projectHints: hints,
     projectShadowing,
+    hostRules,
     mcpSmoke: smoke,
     clients: clients.map((c) => ({
       ...c,
@@ -902,8 +918,12 @@ async function runDoctor(args, core) {
     protectionLayers,
     protectionSummary:
       gitHook.preCommitState === "enforced_managed"
-        ? "MCP registered + Git pre-commit staged-blob gate active (native host tools still require host hooks)"
-        : "MCP only (native host tools are NOT intercepted by MCP; use `pi-charset hook-config` and/or `pi-charset install-hook`)",
+        ? (hostRulesInstalled
+            ? "MCP registered + host routing rules installed + Git pre-commit staged-blob gate active"
+            : `MCP registered + Git pre-commit active, but host routing rules missing for [${missingRuleClients.join(", ")}] (run \`pi-charset setup\`)`)
+        : (hostRulesInstalled
+            ? "MCP + host routing rules installed (native host tools still require host hooks or `pi-charset install-hook`)"
+            : `MCP only — host routing rules missing for [${missingRuleClients.join(", ")}] (run \`pi-charset setup\` so Codex/Claude/AGY route file ops to pi-charset)`),
   };
 
   if (jsonOut) {
@@ -927,9 +947,15 @@ async function runDoctor(args, core) {
         : []),
       `Clients:`,
       ...payload.clients.map((c) => `  - ${c.label.padEnd(16)} ${c.status.padEnd(19)} ${c.detail}`),
+      ...(hostRules.length
+        ? [
+            `Host rules:`,
+            ...hostRules.map((r) => `  - ${r.client.padEnd(16)} ${r.status.padEnd(19)} ${r.path} (${r.detail})`),
+          ]
+        : []),
       ...(repaired.length ? [`Repaired:`, ...repaired.map((r) => `  - ${r.label}: ${r.action} (${r.detail})`)] : []),
       `Diagnostics: ${payload.diagnostics.enabled ? `local only (${payload.diagnostics.incidentCount} record(s) at ${payload.diagnostics.stateRoot})` : "disabled"}`,
-      `Layers:      mcpRegistered=${protectionLayers.mcpRegistered} | mcpHandshake=${protectionLayers.mcpHandshakeVerified} | gitPreCommit=${protectionLayers.gitPreCommitEnforced} | nativeToolGuard=${protectionLayers.nativeToolGuard}`,
+      `Layers:      mcpRegistered=${protectionLayers.mcpRegistered} | mcpHandshake=${protectionLayers.mcpHandshakeVerified} | hostRules=${protectionLayers.hostRulesInstalled} | gitPreCommit=${protectionLayers.gitPreCommitEnforced} | nativeToolGuard=${protectionLayers.nativeToolGuard}`,
       `Protection:  ${payload.protectionSummary}`,
       `Hints:       ${hints.length ? hints.map((h) => `${h.source}(${h.detail})`).join("; ") : "none"}`,
     ].join("\n"),
@@ -985,7 +1011,7 @@ if (!cmd || cmd === "--help" || cmd === "-h") {
   console.log([
     `pi-charset v${readPackageVersion()} — encoding governance, one-command setup, pre-commit hook, doctor & local diagnostics`,
     "Usage:",
-    "  pi-charset setup [--clients codex,agy,claude,cursor] [--dry-run] [--uninstall] [--rollback] [--json]",
+    "  pi-charset setup [--clients codex,agy,claude,cursor] [--no-rules] [--dry-run] [--uninstall] [--rollback] [--json]",
     "  pi-charset doctor [dir] [--json] [--fix]",
     "  pi-charset check [--staged | --diff <ref> | <paths...>] [--encoding <enc>] [--eol CRLF|LF] [--prefer-legacy] [--strict-eol] [--json]",
     "  pi-charset install-hook [--encoding <enc>] [--eol CRLF|LF] [--prefer-legacy] [--strict-eol] [--force]",

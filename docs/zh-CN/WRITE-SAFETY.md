@@ -48,4 +48,5 @@ POSIX 与 NTFS 均不提供跨多个文件的硬件级原子事务。当 `apply_
 - **宿主安装器（`src/setup/adapters.ts`）**：
   - JSON 配置合并仅更新 `command`/`args`，完整保留未知字段（`env`/`cwd`/`timeout`/权限/附加参数），拒绝畸形或远程 URL 配置项。
   - Codex TOML 外科式更新仅修改 `command`/`args`，默认继承宿主审批策略（不再自动注入 `default_tools_approval_mode = "approve"`），正确跳过三引号多行字符串并尊重 `CODEX_HOME`，拒绝重复/内联/点号键/远程 URL 写法。
-  - 回滚前校验安装后指纹（JSON 条目 SHA-256 / Codex 文件 SHA-256），若安装后文件被人工修改则拒绝覆盖。
+  - **托管宿主路由规则（`src/setup/adapters.ts`）**：`pi-charset setup` 默认向已检测到的宿主指令文件（`~/.codex*/AGENTS.md`、`~/.claude/CLAUDE.md`、`~/.gemini/GEMINI.md`，可用 `--no-rules` 跳过）幂等写入带起止标记的规则块（`<!-- pi-charset:rules:start/end -->`），完整保留用户既有规则、原 CRLF/LF 换行与多 `.codex_*` 符号链接；遇到畸形半残标记拒绝修改，`--uninstall` 仅移除受管块，`--rollback` 校验安装后 SHA-256 绝不覆盖人工修改。`pi-charset doctor` 同步输出 `hostRules` 与 `protectionLayers.hostRulesInstalled` / `hostRulesMissingClients`。
+  - 回滚前校验安装后指纹（JSON 条目 SHA-256 / Codex 文件 SHA-256 / 规则文件 SHA-256），若安装后文件被人工修改则拒绝覆盖。

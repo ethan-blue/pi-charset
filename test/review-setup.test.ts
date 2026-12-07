@@ -6,12 +6,21 @@
 // - doctor --fix preserving caller flags (--encoding/--eol/--prefer-legacy/--hashlines/--auto-commit)
 // - verified rollback refusing externally modified JSON/TOML configs while restoring untouched ones cleanly
 // - spaces and Chinese characters in default mcpEntryPath resolution via fileURLToPath
+import { spawnSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { inspectClients, repairDegradedRegistrations, runSetup } from "../src/setup/adapters";
+import {
+  HOST_RULES_END,
+  HOST_RULES_START,
+  inspectClients,
+  inspectHostRules,
+  repairDegradedRegistrations,
+  runSetup,
+} from "../src/setup/adapters";
 
+const CLI_BIN = path.resolve(process.cwd(), "tools", "pi-charset-cli.mjs");
 const MCP_ENTRY = path.resolve(process.cwd(), "tools", "pi-charset-mcp.mjs");
 
 describe("Installer & host adapter hardening matrix", () => {
@@ -209,5 +218,168 @@ describe("Installer & host adapter hardening matrix", () => {
     const defaultSetup = runSetup({ clients: ["cursor"], homeDir: dir, stateDir, dryRun: true });
     expect(defaultSetup.ok).toBe(true);
     expect(existsSync(MCP_ENTRY)).toBe(true);
+  });
+
+  it("installs, deduplicates across .codex* profiles, uninstalls, rolls back, and inspects managed host routing rules", () => {
+    const codexDir = path.join(dir, ".codex");
+    const codexAltDir = path.join(dir, ".codex_ethan");
+    const claudeDir = path.join(dir, ".claude");
+    const geminiDir = path.join(dir, ".gemini", "config");
+    mkdirSync(codexDir, { recursive: true });
+    mkdirSync(codexAltDir, { recursive: true });
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(geminiDir, { recursive: true });
+
+    const codexAgents = path.join(codexDir, "AGENTS.md");
+    const codexAltAgents = path.join(codexAltDir, "AGENTS.md");
+    const claudeMd = path.join(claudeDir, "CLAUDE.md");
+    const geminiMd = path.join(dir, ".gemini", "GEMINI.md");
+
+    // Seed pre-existing CRLF user rules in ~/.codex/AGENTS.md and LF user rules in ~/.claude/CLAUDE.md.
+    writeFileSync(codexAgents, "# My Codex Rules\r\nKeep commits small.\r\n", "utf8");
+    writeFileSync(claudeMd, "# My Claude Rules\nBe concise.\n", "utf8");
+
+    // Before setup, inspectHostRules reports missing rules for detected clients.
+    const beforeInsp = inspectHostRules({ homeDir: dir, skipCliProbe: true });
+    expect(beforeInsp.some((r) => r.client === "codex" && r.status === "missing")).toBe(true);
+    expect(beforeInsp.some((r) => r.client === "claude" && r.status === "missing")).toBe(true);
+    expect(beforeInsp.some((r) => r.client === "agy" && r.status === "missing")).toBe(true);
+
+    // 1. --no-rules (`rules: false`) skips modifying any rule files, and doctor reports missing hostRules accurately.
+    const noRules = runSetup({
+      clients: ["codex", "claude", "agy"],
+      homeDir: dir,
+      stateDir,
+      mcpEntryPath: MCP_ENTRY,
+      rules: false,
+      skipSmokeTest: true,
+    });
+    expect(noRules.ok).toBe(true);
+    expect(noRules.ruleResults).toHaveLength(0);
+    expect(readFileSync(codexAgents, "utf8")).not.toContain(HOST_RULES_START);
+    expect(existsSync(geminiMd)).toBe(false);
+
+    const env = { ...process.env, PI_CHARSET_HOME: dir, PI_CHARSET_DIAGNOSTICS_DIR: path.join(dir, "diag") };
+    const docMissing = spawnSync(process.execPath, [CLI_BIN, "doctor", dir, "--json"], {
+      cwd: dir,
+      env,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    expect(docMissing.status).toBe(0);
+    const docMissingJson = JSON.parse(docMissing.stdout);
+    expect(docMissingJson.protectionLayers.hostRulesInstalled).toBe(false);
+    expect(docMissingJson.protectionLayers.hostRulesMissingClients).toEqual(expect.arrayContaining(["codex", "claude", "agy"]));
+
+    // Optional symlink preservation check when the host OS permits symlinks (Linux/macOS/Windows Dev Mode).
+    const codexSymDir = path.join(dir, ".codex_sym");
+    const codexSymAgents = path.join(codexSymDir, "AGENTS.md");
+    let createdSym = false;
+    mkdirSync(codexSymDir, { recursive: true });
+    try {
+      symlinkSync(codexAgents, codexSymAgents, "file");
+      createdSym = true;
+    } catch {
+      rmSync(codexSymDir, { recursive: true, force: true });
+    }
+
+    // 2. Default setup installs managed rules into .codex, .codex_ethan, .claude, and .gemini preserving user content & EOL.
+    const installed = runSetup({
+      clients: ["codex", "claude", "agy"],
+      homeDir: dir,
+      stateDir,
+      mcpEntryPath: MCP_ENTRY,
+      skipSmokeTest: true,
+    });
+    expect(installed.ok).toBe(true);
+    expect(installed.ruleResults.every((r) => r.action === "installed")).toBe(true);
+
+    const codexAfter = readFileSync(codexAgents, "utf8");
+    expect(codexAfter).toContain("# My Codex Rules\r\nKeep commits small.\r\n");
+    expect(codexAfter).toContain(HOST_RULES_START + "\r\n");
+    expect(codexAfter).toContain(HOST_RULES_END);
+    expect(readFileSync(codexAltAgents, "utf8")).toContain(HOST_RULES_START);
+    expect(readFileSync(claudeMd, "utf8")).toContain("# My Claude Rules\nBe concise.\n");
+    expect(readFileSync(claudeMd, "utf8")).toContain(HOST_RULES_START + "\n");
+    expect(readFileSync(geminiMd, "utf8")).toContain(HOST_RULES_START);
+    if (createdSym) {
+      expect(lstatSync(codexSymAgents).isSymbolicLink()).toBe(true);
+      expect(readFileSync(codexSymAgents, "utf8")).toContain(HOST_RULES_START);
+    }
+
+    // 3. Re-running setup is strictly idempotent (`action: "unchanged"`).
+    const rerun = runSetup({
+      clients: ["codex", "claude", "agy"],
+      homeDir: dir,
+      stateDir,
+      mcpEntryPath: MCP_ENTRY,
+      skipSmokeTest: true,
+    });
+    expect(rerun.ok).toBe(true);
+    expect(rerun.ruleResults.every((r) => r.action === "unchanged")).toBe(true);
+
+    // 4. Doctor JSON reports hostRulesInstalled=true and empty hostRulesMissingClients.
+    const doc = spawnSync(process.execPath, [CLI_BIN, "doctor", dir, "--json"], {
+      cwd: dir,
+      env,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    expect(doc.status).toBe(0);
+    const docJson = JSON.parse(doc.stdout);
+    expect(docJson.protectionLayers.hostRulesInstalled).toBe(true);
+    expect(docJson.protectionLayers.hostRulesMissingClients).toEqual([]);
+    expect(docJson.hostRules.filter((r: { status: string }) => r.status === "installed").length).toBeGreaterThanOrEqual(4);
+
+    // 5. Uninstall removes ONLY managed rule blocks, preserving user rules and removing pi-charset-created empty files.
+    const uninst = runSetup({
+      clients: ["codex", "claude", "agy"],
+      homeDir: dir,
+      stateDir,
+      mcpEntryPath: MCP_ENTRY,
+      uninstall: true,
+    });
+    expect(uninst.ok).toBe(true);
+    expect(readFileSync(codexAgents, "utf8")).toBe("# My Codex Rules\r\nKeep commits small.\r\n");
+    expect(readFileSync(claudeMd, "utf8")).toBe("# My Claude Rules\nBe concise.\n");
+    expect(existsSync(geminiMd)).toBe(false);
+    expect(existsSync(codexAltAgents)).toBe(false);
+
+    // 6. Rollback restores the pre-uninstall rule files cleanly.
+    const rb = runSetup({
+      clients: ["codex", "claude", "agy"],
+      homeDir: dir,
+      stateDir,
+      mcpEntryPath: MCP_ENTRY,
+      rollback: true,
+    });
+    expect(rb.ok).toBe(true);
+    expect(readFileSync(codexAgents, "utf8")).toContain(HOST_RULES_START);
+    expect(existsSync(geminiMd)).toBe(true);
+
+    // 7. Rollback refuses to overwrite externally modified rule files.
+    const freshHome = path.join(dir, "tamper-home");
+    const freshState = path.join(dir, "tamper-state");
+    mkdirSync(path.join(freshHome, ".claude"), { recursive: true });
+    const freshClaude = path.join(freshHome, ".claude", "CLAUDE.md");
+    writeFileSync(freshClaude, "# Initial\n", "utf8");
+    const s1 = runSetup({ clients: ["claude"], homeDir: freshHome, stateDir: freshState, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true });
+    expect(s1.ok).toBe(true);
+    writeFileSync(freshClaude, readFileSync(freshClaude, "utf8") + "\n# User edit after setup\n", "utf8");
+    const rbFail = runSetup({ clients: ["claude"], homeDir: freshHome, stateDir: freshState, rollback: true });
+    expect(rbFail.ok).toBe(false);
+    expect(rbFail.ruleResults[0].action).toBe("failed");
+    expect(readFileSync(freshClaude, "utf8")).toContain("# User edit after setup");
+
+    // 8. Malformed partial marker refuses modification without corrupting file.
+    const badHome = path.join(dir, "bad-marker-home");
+    const badState = path.join(dir, "bad-marker-state");
+    mkdirSync(path.join(badHome, ".claude"), { recursive: true });
+    const badClaude = path.join(badHome, ".claude", "CLAUDE.md");
+    writeFileSync(badClaude, `# Broken\n${HOST_RULES_START}\nmissing end\n`, "utf8");
+    const badRes = runSetup({ clients: ["claude"], homeDir: badHome, stateDir: badState, mcpEntryPath: MCP_ENTRY, skipSmokeTest: true });
+    expect(badRes.ok).toBe(false);
+    expect(badRes.ruleResults[0].action).toBe("failed");
+    expect(readFileSync(badClaude, "utf8")).toBe(`# Broken\n${HOST_RULES_START}\nmissing end\n`);
   });
 });

@@ -39,11 +39,29 @@ export interface SetupActionResult {
   readonly detail: string;
 }
 
+export interface HostRuleInspection {
+  readonly client: HostClientId;
+  readonly path: string;
+  readonly aliases?: readonly string[];
+  readonly status: "installed" | "missing" | "native" | "not_applicable" | "malformed";
+  readonly detail: string;
+}
+
+export interface HostRuleActionResult {
+  readonly client: HostClientId;
+  readonly path: string;
+  readonly aliases?: readonly string[];
+  readonly action: "installed" | "updated" | "unchanged" | "uninstalled" | "rolled_back" | "skipped" | "failed";
+  readonly detail: string;
+}
+
 export interface SetupOptions {
   readonly clients?: readonly HostClientId[];
   readonly dryRun?: boolean;
   readonly uninstall?: boolean;
   readonly rollback?: boolean;
+  /** Install/update/remove managed host routing rules (AGENTS.md / CLAUDE.md / GEMINI.md). Defaults to true. */
+  readonly rules?: boolean;
   readonly encoding?: string;
   readonly eol?: "CRLF" | "LF";
   readonly preferLegacy?: boolean;
@@ -818,6 +836,431 @@ function adapterPaths(home: string, explicitHome = false): Record<HostClientId, 
   };
 }
 
+// --- Managed Host Routing Rules (AGENTS.md / CLAUDE.md / GEMINI.md) ---
+// Ensures MCP hosts (especially Codex, Claude Code, and Antigravity CLI) route source-file read/grep/edit/write
+// operations through `pi-charset` MCP tools instead of falling back to raw PowerShell/rg/Python.
+
+export const HOST_RULES_START = "<!-- pi-charset:rules:start -->";
+export const HOST_RULES_END = "<!-- pi-charset:rules:end -->";
+export const HOST_RULES_BLOCK = [
+  HOST_RULES_START,
+  "## Encoding-Safe File Operations (`pi-charset` MCP)",
+  "",
+  "When `pi-charset` MCP tools (`charset_read`, `charset_grep`, `charset_edit`, `charset_apply_patch`, `charset_write`, `charset_check`, `charset_fix`) are available:",
+  "",
+  "- **Search**: Use `charset_grep` instead of raw `rg`/`Select-String`/`grep` whenever searching non-ASCII text (e.g., Chinese comments/identifiers) or repositories containing GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16 files — raw `rg` silently misses GBK Chinese matches.",
+  "- **Read**: Use `charset_read` instead of `Get-Content`/`cat`/Python to inspect source, header, or config text files (especially `.c`, `.h`, `.cpp`, `.md`, `.txt`, `.xml`, `.uvprojx`), and record the returned `version` (SHA-1).",
+  "- **Edit / Write**: Use `charset_edit`, `charset_apply_patch`, or `charset_write` instead of PowerShell `Set-Content`/`Out-File`, `sed -i`, or Python scripts when modifying source/text files, so exact file encoding (GBK/UTF-8/UTF-16), BOM, and CRLF/LF line endings are preserved atomically. Pass `expectedVersion` (or `expectedVersions`) from `charset_read` when multiple agents share a workspace.",
+  "- **Shell is still fine** for `git`, compilers/Keil/Make/CMake, directory listings, and binary build artifacts — never use shell/Python to read/search/rewrite text source files when `charset_*` tools are available.",
+  HOST_RULES_END,
+].join("\n");
+
+interface ResolvedRuleTarget {
+  readonly client: HostClientId;
+  /** Canonical writable path (follows valid symlinks so sibling profile symlinks stay intact). */
+  readonly targetPath: string;
+  readonly aliases: string[];
+  readonly brokenSymlink?: string;
+}
+
+interface RuleBackupRecord {
+  readonly kind: "rules";
+  readonly path: string;
+  readonly savedAt: string;
+  readonly existedBefore: boolean;
+  readonly rawBeforeBase64?: string;
+  readonly postFileSha256: string | null;
+}
+
+function ruleBackupKey(targetPath: string): string {
+  const norm = process.platform === "win32" ? path.resolve(targetPath).toLowerCase() : path.resolve(targetPath);
+  return `rules-${sha256Text(norm).slice(0, 16)}`;
+}
+
+function saveRuleBackup(backupRoot: string, record: RuleBackupRecord): void {
+  fs.mkdirSync(backupRoot, { recursive: true, mode: 0o700 });
+  const file = path.join(backupRoot, `${ruleBackupKey(record.path)}.json`);
+  atomicWriteText(file, JSON.stringify(record, null, 2) + "\n");
+}
+
+function readRuleBackup(backupRoot: string, targetPath: string): { found: boolean; record?: RuleBackupRecord } {
+  const file = path.join(backupRoot, `${ruleBackupKey(targetPath)}.json`);
+  if (!fs.existsSync(file)) return { found: false };
+  try {
+    return { found: true, record: JSON.parse(fs.readFileSync(file, "utf8")) as RuleBackupRecord };
+  } catch {
+    return { found: false };
+  }
+}
+
+function discoverCodexProfileDirs(home: string, primaryCodexDir: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const add = (dir: string) => {
+    const abs = path.resolve(dir);
+    const key = process.platform === "win32" ? abs.toLowerCase() : abs;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(abs);
+  };
+  add(primaryCodexDir);
+  try {
+    for (const entry of fs.readdirSync(home, { withFileTypes: true })) {
+      if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+      if (!/^\.codex(?:_.+)?$/i.test(entry.name)) continue;
+      const candidate = path.join(home, entry.name);
+      try {
+        if (fs.statSync(candidate).isDirectory()) add(candidate);
+      } catch { /* broken symlink */ }
+    }
+  } catch { /* home unreadable */ }
+  return out;
+}
+
+function resolveRuleTargetsForClient(home: string, explicitHome: boolean, client: HostClientId): ResolvedRuleTarget[] {
+  const paths = adapterPaths(home, explicitHome);
+  const rawCandidates: string[] = [];
+  if (client === "codex") {
+    for (const dir of discoverCodexProfileDirs(home, paths.codex.dirHint)) {
+      rawCandidates.push(path.join(dir, "AGENTS.md"));
+    }
+  } else if (client === "claude") {
+    rawCandidates.push(path.join(paths.claude.dirHint, "CLAUDE.md"));
+  } else if (client === "agy") {
+    rawCandidates.push(path.join(paths.agy.dirHint, "GEMINI.md"));
+  } else {
+    return [];
+  }
+
+  const byReal = new Map<string, ResolvedRuleTarget>();
+  const broken: ResolvedRuleTarget[] = [];
+
+  for (const candidate of rawCandidates) {
+    let targetPath = path.resolve(candidate);
+    let isAlias = false;
+    try {
+      const lst = fs.lstatSync(candidate);
+      if (lst.isSymbolicLink()) {
+        try {
+          const real = fs.realpathSync(candidate);
+          targetPath = path.resolve(real);
+          isAlias = true;
+        } catch {
+          broken.push({ client, targetPath: path.resolve(candidate), aliases: [], brokenSymlink: path.resolve(candidate) });
+          continue;
+        }
+      }
+    } catch { /* file does not exist yet */ }
+
+    const key = process.platform === "win32" ? targetPath.toLowerCase() : targetPath;
+    const existing = byReal.get(key);
+    if (existing) {
+      if (path.resolve(candidate).toLowerCase() !== existing.targetPath.toLowerCase()) {
+        existing.aliases.push(path.resolve(candidate));
+      }
+    } else {
+      const aliases = isAlias && path.resolve(candidate).toLowerCase() !== targetPath.toLowerCase() ? [path.resolve(candidate)] : [];
+      byReal.set(key, { client, targetPath, aliases });
+    }
+  }
+
+  return [...byReal.values(), ...broken];
+}
+
+function updateHostRuleFile(
+  target: ResolvedRuleTarget,
+  backupRoot: string,
+  desired: boolean,
+  dryRun: boolean,
+): HostRuleActionResult {
+  const aliases = target.aliases.length ? target.aliases : undefined;
+  if (target.brokenSymlink) {
+    return {
+      client: target.client,
+      path: target.targetPath,
+      ...(aliases ? { aliases } : {}),
+      action: "failed",
+      detail: `Refused to modify broken symlink: ${target.brokenSymlink}`,
+    };
+  }
+  const existed = fs.existsSync(target.targetPath);
+  const rawBuf = existed ? fs.readFileSync(target.targetPath) : null;
+  const raw = rawBuf ? rawBuf.toString("utf8") : "";
+  const hasBom = raw.startsWith("\uFEFF");
+  const body = hasBom ? raw.slice(1) : raw;
+  const eol = body.includes("\r\n") ? "\r\n" : "\n";
+  const blockNorm = eol === "\r\n" ? HOST_RULES_BLOCK.replace(/\n/g, "\r\n") : HOST_RULES_BLOCK;
+
+  const sIdx = body.indexOf(HOST_RULES_START);
+  const eIdx = body.indexOf(HOST_RULES_END);
+  if ((sIdx !== -1) !== (eIdx !== -1) || (sIdx !== -1 && eIdx < sIdx)) {
+    return {
+      client: target.client,
+      path: target.targetPath,
+      ...(aliases ? { aliases } : {}),
+      action: "failed",
+      detail: `Malformed pi-charset rule markers in ${target.targetPath}; fix manually before running setup.`,
+    };
+  }
+
+  if (!desired) {
+    if (sIdx === -1) {
+      return {
+        client: target.client,
+        path: target.targetPath,
+        ...(aliases ? { aliases } : {}),
+        action: "unchanged",
+        detail: `No managed pi-charset rules block in ${target.targetPath}`,
+      };
+    }
+    if (dryRun) {
+      return {
+        client: target.client,
+        path: target.targetPath,
+        ...(aliases ? { aliases } : {}),
+        action: "uninstalled",
+        detail: `[dry-run] Would remove managed pi-charset rules from ${target.targetPath}`,
+      };
+    }
+    const before = body.slice(0, sIdx).replace(/[ \t]*(\r?\n)*$/, "");
+    const after = body.slice(eIdx + HOST_RULES_END.length).replace(/^(\r?\n)+/, "");
+    const merged = before && after ? `${before}${eol}${eol}${after}` : before || after;
+    const finalBody = merged ? (merged.endsWith(eol) ? merged : merged + eol) : "";
+    const finalText = (hasBom ? "\uFEFF" : "") + finalBody;
+    const prevBak = readRuleBackup(backupRoot, target.targetPath);
+    if (!finalBody && prevBak.found && prevBak.record?.existedBefore === false) {
+      try { fs.unlinkSync(target.targetPath); } catch { /* absent */ }
+      saveRuleBackup(backupRoot, {
+        kind: "rules",
+        path: target.targetPath,
+        savedAt: new Date().toISOString(),
+        existedBefore: true,
+        ...(rawBuf ? { rawBeforeBase64: rawBuf.toString("base64") } : {}),
+        postFileSha256: null,
+      });
+      return {
+        client: target.client,
+        path: target.targetPath,
+        ...(aliases ? { aliases } : {}),
+        action: "uninstalled",
+        detail: `Removed pi-charset-created rules file ${target.targetPath}`,
+      };
+    }
+    atomicWriteText(target.targetPath, finalText);
+    saveRuleBackup(backupRoot, {
+      kind: "rules",
+      path: target.targetPath,
+      savedAt: new Date().toISOString(),
+      existedBefore: existed,
+      ...(rawBuf ? { rawBeforeBase64: rawBuf.toString("base64") } : {}),
+      postFileSha256: sha256Text(finalText),
+    });
+    return {
+      client: target.client,
+      path: target.targetPath,
+      ...(aliases ? { aliases } : {}),
+      action: "uninstalled",
+      detail: `Removed managed pi-charset rules from ${target.targetPath} (existing user rules preserved)`,
+    };
+  }
+
+  let nextBody: string;
+  let action: "installed" | "updated" | "unchanged";
+  if (sIdx !== -1 && eIdx !== -1) {
+    nextBody = body.slice(0, sIdx) + blockNorm + body.slice(eIdx + HOST_RULES_END.length);
+    action = nextBody === body ? "unchanged" : "updated";
+  } else if (body.length > 0) {
+    const sep = body.endsWith(eol + eol) ? "" : body.endsWith(eol) ? eol : eol + eol;
+    nextBody = body + sep + blockNorm + eol;
+    action = "installed";
+  } else {
+    nextBody = blockNorm + eol;
+    action = "installed";
+  }
+
+  if (action === "unchanged") {
+    return {
+      client: target.client,
+      path: target.targetPath,
+      ...(aliases ? { aliases } : {}),
+      action: "unchanged",
+      detail: `Managed pi-charset rules already up to date in ${target.targetPath}`,
+    };
+  }
+  if (dryRun) {
+    return {
+      client: target.client,
+      path: target.targetPath,
+      ...(aliases ? { aliases } : {}),
+      action,
+      detail: `[dry-run] Would ${action === "updated" ? "update" : "install"} managed pi-charset rules in ${target.targetPath}`,
+    };
+  }
+  const finalText = (hasBom ? "\uFEFF" : "") + nextBody;
+  atomicWriteText(target.targetPath, finalText);
+  saveRuleBackup(backupRoot, {
+    kind: "rules",
+    path: target.targetPath,
+    savedAt: new Date().toISOString(),
+    existedBefore: existed,
+    ...(rawBuf ? { rawBeforeBase64: rawBuf.toString("base64") } : {}),
+    postFileSha256: sha256Text(finalText),
+  });
+  return {
+    client: target.client,
+    path: target.targetPath,
+    ...(aliases ? { aliases } : {}),
+    action,
+    detail: `${action === "updated" ? "Updated" : "Installed"} managed pi-charset rules in ${target.targetPath}${aliases ? ` (shared via ${aliases.length} symlink alias(es))` : ""}`,
+  };
+}
+
+function rollbackHostRuleFile(target: ResolvedRuleTarget, backupRoot: string, dryRun: boolean): HostRuleActionResult {
+  const aliases = target.aliases.length ? target.aliases : undefined;
+  const bak = readRuleBackup(backupRoot, target.targetPath);
+  if (!bak.found || !bak.record) {
+    return {
+      client: target.client,
+      path: target.targetPath,
+      ...(aliases ? { aliases } : {}),
+      action: "skipped",
+      detail: `No rules backup found for ${target.targetPath}`,
+    };
+  }
+  const existsNow = fs.existsSync(target.targetPath);
+  const currentHash = existsNow ? sha256Text(fs.readFileSync(target.targetPath, "utf8")) : null;
+  if (currentHash !== bak.record.postFileSha256) {
+    return {
+      client: target.client,
+      path: target.targetPath,
+      ...(aliases ? { aliases } : {}),
+      action: "failed",
+      detail: `Refused rules rollback for ${target.targetPath}: file was modified after setup; inspect manually instead of overwriting edits.`,
+    };
+  }
+  if (dryRun) {
+    return {
+      client: target.client,
+      path: target.targetPath,
+      ...(aliases ? { aliases } : {}),
+      action: "rolled_back",
+      detail: `[dry-run] Would restore exact pre-setup bytes for ${target.targetPath}`,
+    };
+  }
+  if (!bak.record.existedBefore || !bak.record.rawBeforeBase64) {
+    try { fs.unlinkSync(target.targetPath); } catch { /* absent */ }
+    return {
+      client: target.client,
+      path: target.targetPath,
+      ...(aliases ? { aliases } : {}),
+      action: "rolled_back",
+      detail: `Removed ${target.targetPath} (did not exist before setup)`,
+    };
+  }
+  atomicWriteText(target.targetPath, Buffer.from(bak.record.rawBeforeBase64, "base64").toString("utf8"));
+  return {
+    client: target.client,
+    path: target.targetPath,
+    ...(aliases ? { aliases } : {}),
+    action: "rolled_back",
+    detail: `Restored exact pre-setup bytes of ${target.targetPath}`,
+  };
+}
+
+/** Inspect whether detected host clients have pi-charset routing rules installed (AGENTS.md / CLAUDE.md / GEMINI.md). */
+export function inspectHostRules(opts: { homeDir?: string; skipCliProbe?: boolean } = {}): HostRuleInspection[] {
+  const explicitHome = Boolean(opts.homeDir);
+  const home = defaultHome(opts.homeDir);
+  const clients = inspectClients({ homeDir: opts.homeDir, skipCliProbe: opts.skipCliProbe ?? explicitHome });
+  const out: HostRuleInspection[] = [];
+
+  for (const c of clients) {
+    if (!c.detected) continue;
+    if (c.id === "pi") {
+      out.push({
+        client: "pi",
+        path: c.configPath,
+        status: "native",
+        detail: "Pi extension overrides built-in read/write/edit/grep and loads bundled skills/charset-rules",
+      });
+      continue;
+    }
+    if (c.id === "cursor") {
+      out.push({
+        client: "cursor",
+        path: c.configPath,
+        status: "not_applicable",
+        detail: "Cursor uses per-workspace .cursor/rules rather than a single global Markdown instructions file",
+      });
+      continue;
+    }
+    for (const target of resolveRuleTargetsForClient(home, explicitHome, c.id)) {
+      const aliases = target.aliases.length ? target.aliases : undefined;
+      if (target.brokenSymlink) {
+        out.push({ client: c.id, path: target.targetPath, status: "malformed", detail: `Broken symlink: ${target.brokenSymlink}` });
+        continue;
+      }
+      if (!fs.existsSync(target.targetPath)) {
+        out.push({
+          client: c.id,
+          path: target.targetPath,
+          ...(aliases ? { aliases } : {}),
+          status: "missing",
+          detail: `No ${path.basename(target.targetPath)} found; run \`pi-charset setup\` to install managed routing rules`,
+        });
+        continue;
+      }
+      try {
+        const text = fs.readFileSync(target.targetPath, "utf8");
+        const sIdx = text.indexOf(HOST_RULES_START);
+        const eIdx = text.indexOf(HOST_RULES_END);
+        if (sIdx !== -1 && eIdx !== -1 && eIdx > sIdx) {
+          out.push({
+            client: c.id,
+            path: target.targetPath,
+            ...(aliases ? { aliases } : {}),
+            status: "installed",
+            detail: `Managed pi-charset rules installed${aliases ? ` (shared via ${aliases.length} symlink alias(es))` : ""}`,
+          });
+        } else if ((sIdx !== -1) !== (eIdx !== -1) || (sIdx !== -1 && eIdx < sIdx)) {
+          out.push({
+            client: c.id,
+            path: target.targetPath,
+            ...(aliases ? { aliases } : {}),
+            status: "malformed",
+            detail: `Malformed pi-charset rule markers in ${target.targetPath}`,
+          });
+        } else if (/\b(pi-charset|charset_read|charset_grep|charset_edit)\b/.test(text)) {
+          out.push({
+            client: c.id,
+            path: target.targetPath,
+            ...(aliases ? { aliases } : {}),
+            status: "installed",
+            detail: "Custom pi-charset routing guidance detected",
+          });
+        } else {
+          out.push({
+            client: c.id,
+            path: target.targetPath,
+            ...(aliases ? { aliases } : {}),
+            status: "missing",
+            detail: `${path.basename(target.targetPath)} exists without pi-charset rules; run \`pi-charset setup\` to append managed rules`,
+          });
+        }
+      } catch (e) {
+        out.push({
+          client: c.id,
+          path: target.targetPath,
+          ...(aliases ? { aliases } : {}),
+          status: "malformed",
+          detail: `Failed to read ${target.targetPath}: ${(e as Error).message}`,
+        });
+      }
+    }
+  }
+  return out;
+}
+
 /** Run an isolated synthetic GBK+CRLF MCP stdio handshake + read/edit/undo smoke test in os.tmpdir(). */
 export function verifyMcpSmoke(nodePath: string, mcpEntryPath: string): SmokeTestResult {
   const t0 = performance.now();
@@ -995,6 +1438,7 @@ export function runSetup(opts: SetupOptions = {}): {
   ok: boolean;
   node: ReturnType<typeof checkNodeRequirement>;
   results: SetupActionResult[];
+  ruleResults: HostRuleActionResult[];
   smoke: SmokeTestResult | null;
 } {
   const node = checkNodeRequirement();
@@ -1004,12 +1448,14 @@ export function runSetup(opts: SetupOptions = {}): {
   const nodePath = opts.nodePath || process.execPath;
   const mcpEntryPath = opts.mcpEntryPath || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "tools", "pi-charset-mcp.mjs");
   const dryRun = opts.dryRun === true;
+  const manageRules = opts.rules !== false;
 
   if (!node.ok && !opts.uninstall && !opts.rollback) {
     return {
       ok: false,
       node,
       results: [{ id: "codex", label: "Runtime", configPath: "", action: "failed", status: "degraded", detail: `Node ${node.current} does not meet ${node.required}. Upgrade Node.js and re-run.` }],
+      ruleResults: [],
       smoke: null,
     };
   }
@@ -1021,6 +1467,7 @@ export function runSetup(opts: SetupOptions = {}): {
 
   // If no clients were auto-detected and none explicitly specified, report cleanly without silently inventing configs.
   const results: SetupActionResult[] = [];
+  const ruleResults: HostRuleActionResult[] = [];
   const paths = adapterPaths(home, explicitHome);
 
   for (const id of targetIds) {
@@ -1051,6 +1498,11 @@ export function runSetup(opts: SetupOptions = {}): {
         status: rb.status,
         detail: rb.detail,
       });
+      if (manageRules) {
+        for (const rt of resolveRuleTargetsForClient(home, explicitHome, id)) {
+          ruleResults.push(rollbackHostRuleFile(rt, backupRoot, dryRun));
+        }
+      }
       continue;
     }
 
@@ -1071,6 +1523,11 @@ export function runSetup(opts: SetupOptions = {}): {
       status,
       detail: upd.detail,
     });
+    if (manageRules && upd.action !== "failed") {
+      for (const rt of resolveRuleTargetsForClient(home, explicitHome, id)) {
+        ruleResults.push(updateHostRuleFile(rt, backupRoot, !opts.uninstall, dryRun));
+      }
+    }
   }
 
   let smoke: SmokeTestResult | null = null;
@@ -1085,8 +1542,11 @@ export function runSetup(opts: SetupOptions = {}): {
     }
   }
 
-  const ok = results.every((r) => r.action !== "failed") && (smoke === null || smoke.ok);
-  return { ok, node, results, smoke };
+  const ok =
+    results.every((r) => r.action !== "failed") &&
+    ruleResults.every((r) => r.action !== "failed") &&
+    (smoke === null || smoke.ok);
+  return { ok, node, results, ruleResults, smoke };
 }
 
 /** Repair ONLY pi-charset-owned stale/degraded MCP registrations (never touches user source files or custom hooks). */
@@ -1100,6 +1560,7 @@ export function repairDegradedRegistrations(opts: { homeDir?: string; stateDir?:
     stateDir: opts.stateDir,
     nodePath: opts.nodePath,
     mcpEntryPath: opts.mcpEntryPath,
+    rules: false,
     skipSmokeTest: true,
   });
   return res.results;

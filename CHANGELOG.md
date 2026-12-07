@@ -9,6 +9,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-07
+
+### Added & Improved
+
+- **Managed Host Routing Rules in `pi-charset setup` (`src/setup/adapters.ts`, `tools/pi-charset-cli.mjs`)**: Closed the MCP-host adoption gap where Codex/Claude Code/Antigravity CLI registered `pi-charset-mcp` cleanly yet kept falling back to native PowerShell/`Get-Content`/raw `rg` (missing GBK Chinese matches). `pi-charset setup` now idempotently installs a marker-fenced routing block (`<!-- pi-charset:rules:start/end -->`) into detected `~/.codex*/AGENTS.md` (discovering sibling `.codex_*` profiles and preserving symlink aliases), `~/.claude/CLAUDE.md`, and `~/.gemini/GEMINI.md` while preserving all existing user rules and CRLF/LF line endings (opt out via `--no-rules`). `--uninstall` removes only the managed block, malformed partial markers are refused, and `--rollback` verifies post-setup SHA-256 before restoring.
+- **`hostRules` Layer in `pi-charset doctor` (`tools/pi-charset-cli.mjs`, `src/setup/adapters.ts`)**: Added `inspectHostRules`, `hostRules` array, and `protectionLayers.hostRulesInstalled` / `hostRulesMissingClients` to `pi-charset doctor` (JSON and human output) so missing host routing rules are flagged explicitly instead of showing an all-green MCP handshake alone.
+- **Host-Rules Regression Matrix (`test/review-setup.test.ts`)**: Added end-to-end tests covering multi-profile `.codex*` installation, CRLF/LF and symlink preservation, `--no-rules`, idempotency, uninstall cleanup, SHA-256 tamper-safe rollback, malformed-marker refusal, and `doctor --json` before/after rule installation.
+
 ## [0.1.13] - 2026-12-07
 
 ### Security, Reliability & Observability

@@ -8,6 +8,14 @@
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-07
+
+### 新增与改进
+
+- **`pi-charset setup` 内置托管宿主路由规则（`src/setup/adapters.ts`、`tools/pi-charset-cli.mjs`）**：补齐此前 MCP 宿主虽已注册 `pi-charset-mcp` 但 Codex/Claude Code/Antigravity CLI 仍按习惯走原生 PowerShell/`Get-Content`/裸 `rg`（导致 GBK 中文搜不到）的体验断层。`pi-charset setup` 现默认向已检测到的 `~/.codex*/AGENTS.md`（自动发现多 `.codex_*` 配置目录并保护符号链接）、`~/.claude/CLAUDE.md` 与 `~/.gemini/GEMINI.md` 幂等写入带起止标记的受管规则块（`<!-- pi-charset:rules:start/end -->`），完整保留用户既有规则与原 CRLF/LF 换行（支持 `--no-rules` 跳过）；`--uninstall` 仅移除受管块，畸形半残标记直接拒绝，`--rollback` 校验安装后 SHA-256 防误覆盖。
+- **`pi-charset doctor` 新增 `hostRules` 防护层（`tools/pi-charset-cli.mjs`、`src/setup/adapters.ts`）**：新增 `inspectHostRules`、`hostRules` 明细与 `protectionLayers.hostRulesInstalled` / `hostRulesMissingClients`，宿主未安装路由规则时明确告警并提示运行 `pi-charset setup`，不再仅显示 MCP 握手通过。
+- **宿主规则全链路回归测试（`test/review-setup.test.ts`）**：覆盖多 `.codex*` 目录安装、CRLF/LF 与符号链接保护、`--no-rules`、幂等重跑、无损卸载、防篡改回滚、畸形标记拒绝以及 `doctor --json` 安装前后状态验证。
+
 ## [0.1.13] - 2026-12-07
 
 ### 安全、可靠性与可观测性
