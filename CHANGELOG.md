@@ -9,6 +9,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-07
+
+### Fixed & Hardened
+
+- **Watcher-Backed Live Search Index, `> 2 MiB` Coverage & Brace Globs (`rust/crates/pi-charset-core/src/search.rs`)**: Attached OS filesystem watchers (`notify`: `ReadDirectoryChangesW` on Windows / `inotify` on Linux) with `need_rescan` overflow recovery to `RootIndex` so externally created, modified, renamed, or deleted files (plus `.gitignore` / `.pi-charset.json` changes) are reflected immediately without dropping the trigram index. Added `large_files` sidecar coverage so `> 2 MiB` files are never silently excluded, brace glob expansion (`*.{c,h}`), and accurate Unicode `ignoreCase` handling.
+- **Write, Edit, Undo & Multi-File Patch Safety (`rust/crates/pi-charset-core/src/{store,edit,lock}.rs`)**:
+  - Immune to same-size restored-mtime tampering: `inspect_live_for_mutation` always verifies live bytes on disk while reusing validated snapshots so `charset_edit` reads disk once and never refreshes caller baselines.
+  - Strict `callerId` baseline isolation (no fallback to shared `baselines`), real 64-bit OS `FileIdentity` (`dev`/`ino`/`nlink`) verification on `undo` (preserving journal on external conflicts, evicting whole `batch_id` groups, and refreshing identities across chained undos), and Gate 2 + read-only/symlink/hardlink enforcement on `normalize_eol` and `convert`.
+  - All-or-nothing Phase 1 `charset_apply_patch` preflight blocking existing `Move` destinations, unresolvable `missing/../file` (`AMBIGUOUS_PATH`) traversals, and `UNDO_LIMIT` overflows (`Move` = 2 slots), with real `allocate_undo_id()` IDs and `[PARTIAL_COMMIT; uncertain]` reporting.
+  - OS-authoritative cross-process lock-root identity (`GetUserNameW` on Windows, `geteuid`+`getpwuid_r` on Unix) instead of spoofable environment variables.
+- **Single-Worker Responsiveness, Non-Blocking DAG & Admission Bounds (`rust/crates/pi-charset-mcp/src/main.rs`)**: Main thread now owns framed `stdin` reading (32 MiB body / 8 KiB header limits), eliminating `RAYON_NUM_THREADS=1` deadlocks; non-blocking `DagNode` scheduling splits one bounded thread budget into `interactive` and `bulk` Rayon pools; out-of-band `notifications/cancelled` aborts queued writes cleanly (`[CANCELLED; not_applied]`); duplicate active IDs return `-32600`; admission is capped at 64 requests / 32 MiB; directory `charset_check` reports explicit `cappedAt: 500` and `truncated`.
+
+### Performance
+
+- **SIMD Raw-Byte Prefilter + `WalkParallel` + Streaming `limit` Early Exit (`rust/crates/pi-charset-core/src/search.rs`)**: Pre-encodes literal/alternation needles into UTF-8 and CJK bytes (`memchr` / `aho-corasick`) to skip ~99% of non-matching files before decoding, uses `WalkParallel` with reusable per-worker buffers, and streams early-exit on small `limit`.
+- **Windows 11 NTFS `A-B-B-A` Benchmarks (`RAYON_NUM_THREADS=4`, 1,500 alternating UTF-8/GBK files vs `v0.2.0` & Node)**:
+  - Short `charset_read` during 8 concurrent `bypassIndex` greps: `1472.18 ms -> 1.17 ms` p50 (**1,263× faster** than `v0.2.0`, **33.8× faster** than Node); total 8-grep completion `1660.82 ms -> 579.36 ms` (**2.87× faster**).
+  - `charset_grep(bypassIndex: true, limit: 1)`: `172.36 ms -> 4.21 ms` p50 (**40.96× faster** than `v0.2.0`, **9.5× faster** than Node).
+  - `charset_grep(bypassIndex: true)` full 1,500-file scan: ASCII `173.69 ms -> 117.41 ms` (**1.48× faster**), Chinese GBK+UTF-8 `172.88 ms -> 123.90 ms` (**1.40× faster**, **1.34× faster** than Node).
+  - Hot watcher-backed trigram search: `1.30 ms` ASCII / `1.38 ms` Chinese (**89×–113× faster** than Node) with live external-file freshness (`true` vs `v0.2.0` `false`).
+  - `charset_check` (32 KiB GBK): `0.71 ms -> 0.14 ms` p50 (**5.19× faster** than `v0.2.0`, **13.0× faster** than Node); `charset_read` (`0.31 ms`), `charset_edit` (`9.04 ms`), and 4-file `charset_apply_patch` (`37.66 ms`) hold full parity with `v0.2.0` (~`62.7 MB` WorkingSet64).
+
 ## [0.2.0] - 2026-12-07
 
 ### Added & Optimized

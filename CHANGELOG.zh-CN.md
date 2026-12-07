@@ -8,6 +8,28 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-07
+
+### 正确性与并发加固
+
+- **系统监听实时热索引、`> 2 MiB` 大文件覆盖与花括号 Glob（`rust/crates/pi-charset-core/src/search.rs`）**：为 `RootIndex` 挂载原生 OS 文件监听（`notify`：Windows `ReadDirectoryChangesW` / Linux `inotify`）并支持 `need_rescan` 溢出全量对账，外部新建/修改/重命名/删除文件及 `.gitignore` / `.pi-charset.json` 变更均实时生效且不牺牲三元组索引；新增 `large_files` 旁路确保 `> 2 MiB` 文件绝不静默遗漏；支持 `*.{c,h}` 花括号 glob 展开与 Unicode 非 ASCII `ignoreCase` 精确匹配。
+- **写、编辑、撤销与多文件补丁安全加固（`rust/crates/pi-charset-core/src/{store,edit,lock}.rs`）**：
+  - 彻底免疫“同字节长度且还原 `mtime`”外部篡改：`inspect_live_for_mutation` 始终校验磁盘实时字节并复用快照，单次 `charset_edit` 仅读盘一次且内部读盘绝不污染 caller 基线。
+  - 显式 `callerId` 严格隔离不再回退共享 `baselines`；`undo` 恢复前先校验真实 64-bit OS `FileIdentity`（`dev`/`ino`/`nlink`）与字节并在外部冲突时完整保留日志、按整批 `batch_id` 淘汰且链式刷新标识；`normalize_eol` / `convert` 补齐只读、符号链接、硬链接拒写与 Gate 2 写后回读校验。
+  - `charset_apply_patch` 补齐两阶段全有或全无预检：拦截已存在的 `Move` 目标、拒绝不可解析的 `missing/../file`（`AMBIGUOUS_PATH`）与 `UNDO_LIMIT` 超限（`Move` 计 2 槽），修复真实 `allocate_undo_id()` 分配并输出 `[PARTIAL_COMMIT; uncertain]` 状态。
+  - 跨进程锁根目录改用 OS 权威用户身份（Windows `GetUserNameW` / Unix `geteuid`+`getpwuid_r`），不再信任可伪造环境变量。
+- **单核防死锁、无阻塞 DAG 双池调度与请求准入边界（`rust/crates/pi-charset-mcp/src/main.rs`）**：主线程独占 `stdin` 帧读取（32 MiB body / 8 KiB header 上限），消除 `RAYON_NUM_THREADS=1` 死锁；将单一总线程预算拆分为 `interactive` 与 `bulk` 双池并采用 `DagNode` 完成回调唤醒依赖（零 worker 线程阻塞等待）；带外 `notifications/cancelled` 可在排队阶段中止写操作并返回 `[CANCELLED; not_applied]`；重复活跃 ID 返回 `-32600`；准入上限收紧为 64 请求 / 32 MiB；目录级 `charset_check` 显式返回 `cappedAt: 500` 与 `truncated`。
+
+### 性能优化
+
+- **SIMD 原始字节预过滤 + `WalkParallel` + 小 `limit` 流式早停（`rust/crates/pi-charset-core/src/search.rs`）**：将字面量/多分支模式预编码为 UTF-8 与 CJK 字节序列，借助 `memchr` / `aho-corasick` 在解码前直接过滤 ~99% 不匹配文件；全量冷扫改用 `WalkParallel` 与线程局部复用缓冲区，`limit <= 4` 流式早停命中即止。
+- **Windows 11 NTFS 严格 `A-B-B-A` 实测（`RAYON_NUM_THREADS=4`，1,500 个 UTF-8/GBK 混编文件，对比 `v0.2.0` 与 Node）**：
+  - 8 路重型 `bypassIndex` 搜索下的并发短读 `charset_read`：`1472.18 ms → 1.17 ms` p50（**比 `v0.2.0` 快 1,263×**，比 Node 快 **33.8×**）；8 路搜索总完成时间 `1660.82 ms → 579.36 ms`（**快 2.87×**）。
+  - `charset_grep(bypassIndex: true, limit: 1)`：`172.36 ms → 4.21 ms` p50（**比 `v0.2.0` 快 40.96×**，比 Node 快 **9.5×**）。
+  - `charset_grep(bypassIndex: true)` 1,500 文件全量冷扫：ASCII `173.69 ms → 117.41 ms`（**快 1.48×**），中文 GBK+UTF-8 `172.88 ms → 123.90 ms`（**快 1.40×**，比 Node 快 **1.34×**）。
+  - 系统监听实时热索引：`1.30 ms` ASCII / `1.38 ms` 中文（比 Node 快 **89×–113×**），同时外部新建文件实时检出为 `true`（`v0.2.0` 为 `false` 漏报）。
+  - `charset_check`（32 KiB GBK）：`0.71 ms → 0.14 ms` p50（**比 `v0.2.0` 快 5.19×**，比 Node 快 **13.0×**）；`charset_read`（`0.31 ms`）、`charset_edit`（`9.04 ms`）与 4 文件 `charset_apply_patch`（`37.66 ms`）与 `v0.2.0` 保持零回退（`WorkingSet64` 约 `62.7 MB`）。
+
 ## [0.2.0] - 2026-12-07
 
 ### 里程碑新增与性能突破

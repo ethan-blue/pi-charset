@@ -1,11 +1,17 @@
 //! 4-mode exact editing (`edits`, `hashlines`, `patch`, `wholeFile`) and atomic-preflight
 //! multi-file `apply_patch` (Codex `*** Begin Patch` / unified diff) preserving exact encoding, BOM, and EOL.
 
+use crate::encoding::{encode_strict, restore_line_endings, FileKind, LineEndingKind};
 use crate::hashline::{line_hash, parse_anchor};
-use crate::lock::{canonical_lock_key, with_path_locks};
-use crate::store::{CharsetStore, WriteOutcome};
+use crate::lock::{
+    canonical_lock_key, canonical_lock_path, file_identity_for_path, validate_writable_path,
+    with_path_locks, FileIdentity,
+};
+use crate::store::{
+    assert_writable_regular_target, CharsetStore, PreparedWrite, UndoEntry, WriteOutcome,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -401,13 +407,23 @@ pub fn execute_single_edit(
     expected_version: Option<&str>,
     caller_id: Option<&str>,
 ) -> Result<WriteOutcome, String> {
-    with_path_locks(&[abs_path.to_path_buf()], || {
-        let snap = store.read_snapshot(abs_path, caller_id)?;
+    let validated = validate_writable_path(abs_path)?;
+    with_path_locks(&[validated.clone()], || {
+        // Read live bytes ONCE without refreshing caller/global read baselines!
+        let snap = store.inspect_live_for_mutation(&validated)?;
         if let Some(exp) = expected_version {
             if snap.sha1 != exp {
                 return Err(format!(
                     "[STALE_VERSION; not_applied] Refused to edit {}: expectedVersion={exp} does not match on-disk version ({}).",
-                    abs_path.display(),
+                    validated.display(),
+                    snap.sha1
+                ));
+            }
+        } else if let Some(obs) = store.lookup_baseline(&snap.key, caller_id) {
+            if obs != snap.sha1 {
+                return Err(format!(
+                    "[STALE_READ; not_applied] File {} changed externally since last read (expected {obs}, disk {}). Re-read before editing.",
+                    validated.display(),
                     snap.sha1
                 ));
             }
@@ -430,15 +446,32 @@ pub fn execute_single_edit(
         } else {
             return Err("[INVALID_INPUT; not_applied] Supply one of: edits, hashlines, patch, or wholeFile.".into());
         };
-        store.write_file_locked(
-            abs_path,
-            &next_text,
-            Some(&snap.sha1),
-            caller_id,
-            None,
-            "edit",
-        )
+        // Reuse the already-verified live snapshot so prepare_write_locked performs ZERO extra disk reads!
+        let exp_sha = snap.sha1.clone();
+        let plan = store.prepare_write_locked(&validated, &next_text, Some(&exp_sha), caller_id, Some(snap))?;
+        store.commit_prepared_write_locked(plan, caller_id, None, "edit")
     })
+}
+
+fn verify_before_unlink(abs: &Path, expected_bytes: &[u8], expected_id: Option<FileIdentity>) -> Result<(), String> {
+    let (_, cur_id) = assert_writable_regular_target(abs)?;
+    if let (Some(exp), Some(cur)) = (expected_id, cur_id) {
+        if exp.dev != cur.dev || exp.ino != cur.ino {
+            return Err(format!(
+                "[STALE_PLAN; not_applied] Target file identity (dev/ino) changed externally before delete: {}",
+                abs.display()
+            ));
+        }
+    }
+    let live = fs::read(abs)
+        .map_err(|e| format!("[STALE_PLAN; not_applied] Cannot re-read before delete {}: {e}", abs.display()))?;
+    if live != expected_bytes {
+        return Err(format!(
+            "[STALE_PLAN; not_applied] Target file bytes changed externally before delete: {}",
+            abs.display()
+        ));
+    }
+    Ok(())
 }
 
 /// All-or-nothing pre-flight multi-file `apply_patch` holding sorted cross-process locks across all targets.
@@ -450,120 +483,336 @@ pub fn execute_apply_patch(
     caller_id: Option<&str>,
 ) -> Result<ApplyPatchResult, String> {
     let ops = parse_multi_file_patch(patch_text)?;
+
+    // Validate all paths up front (reject ambiguous `missing/../file` traversals and duplicate/conflicting targets).
     let mut lock_paths: Vec<PathBuf> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut undo_slots_needed: usize = 0;
+
     for op in &ops {
         match op {
             PatchFileOp::Add { path, .. } | PatchFileOp::Delete { path } => {
-                lock_paths.push(cwd.join(path));
+                let abs = validate_writable_path(&cwd.join(path))?;
+                let k = canonical_lock_key(&abs);
+                if !seen_keys.insert(k) {
+                    return Err(format!("[INVALID_INPUT; not_applied] Patch targets the same path more than once: {path}"));
+                }
+                lock_paths.push(abs);
+                undo_slots_needed += 1;
             }
             PatchFileOp::Update { path, move_to, .. } => {
-                lock_paths.push(cwd.join(path));
+                let abs = validate_writable_path(&cwd.join(path))?;
+                let k = canonical_lock_key(&abs);
+                if !seen_keys.insert(k) {
+                    return Err(format!("[INVALID_INPUT; not_applied] Patch targets the same path more than once: {path}"));
+                }
+                lock_paths.push(abs);
                 if let Some(m) = move_to {
-                    lock_paths.push(cwd.join(m));
+                    let dest = validate_writable_path(&cwd.join(m))?;
+                    let dk = canonical_lock_key(&dest);
+                    if !seen_keys.insert(dk) {
+                        return Err(format!("[INVALID_INPUT; not_applied] Patch destination conflicts with another target: {m}"));
+                    }
+                    lock_paths.push(dest);
+                    undo_slots_needed += 2; // Move records destination add + source delete
+                } else {
+                    undo_slots_needed += 1;
                 }
             }
         }
     }
+    store.ensure_undo_capacity(undo_slots_needed)?;
 
     // Normalize expectedVersions keys for reliable lookup
-    let exp_map: HashMap<String, String> = expected_versions
-        .map(|m| {
-            m.iter()
-                .map(|(k, v)| (canonical_lock_key(&cwd.join(k)), v.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut exp_map: HashMap<String, String> = HashMap::new();
+    if let Some(m) = expected_versions {
+        for (k, v) in m {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Err(format!("[INVALID_INPUT; not_applied] expectedVersions[{k}] must be a non-empty SHA-1 or \"absent\"."));
+            }
+            let canon = canonical_lock_key(&cwd.join(k));
+            if let Some(prev) = exp_map.get(&canon) {
+                if prev != trimmed {
+                    return Err(format!("[INVALID_INPUT; not_applied] Conflicting expectedVersions entries for path: {k}"));
+                }
+            }
+            exp_map.insert(canon, trimmed.to_string());
+        }
+    }
 
     with_path_locks(&lock_paths, || {
-        // Phase 1: Pre-flight plan ALL ops in memory before mutating a single file on disk!
+        // Phase 1: Complete all-or-nothing pre-flight planning (including Gate 1/3 encoding & version checks)
+        // BEFORE mutating a single file on disk!
         enum PlannedOp {
-            Add { display: String, abs: PathBuf, content: String, exp: Option<String> },
-            Delete { display: String, abs: PathBuf, prev_raw: Vec<u8> },
-            Update { display: String, abs: PathBuf, move_to: Option<(String, PathBuf)>, next_text: String, exp_sha1: String },
+            Add {
+                display: String,
+                plan: PreparedWrite,
+            },
+            Delete {
+                display: String,
+                abs: PathBuf,
+                key: String,
+                prev_raw: Vec<u8>,
+                identity: Option<FileIdentity>,
+            },
+            Update {
+                display: String,
+                plan: PreparedWrite,
+            },
+            Move {
+                display: String,
+                move_to_display: String,
+                src_abs: PathBuf,
+                src_key: String,
+                src_raw: Vec<u8>,
+                src_identity: Option<FileIdentity>,
+                dest_plan: PreparedWrite,
+            },
         }
+
         let mut planned = Vec::with_capacity(ops.len());
         for op in &ops {
             match op {
                 PatchFileOp::Add { path, content } => {
-                    let abs = cwd.join(path);
-                    let exp = exp_map.get(&canonical_lock_key(&abs)).cloned();
-                    if abs.exists() {
+                    let abs = validate_writable_path(&cwd.join(path))?;
+                    let key = canonical_lock_key(&abs);
+                    let exp = exp_map.get(&key).map(String::as_str);
+                    if fs::symlink_metadata(&abs).is_ok() {
                         return Err(format!("[STALE_VERSION; not_applied] Cannot add existing file: {path}"));
                     }
-                    if let Some(ref e) = exp {
+                    if let Some(e) = exp {
                         if e != "absent" {
                             return Err(format!("[STALE_VERSION; not_applied] Expected {e} for new file {path}, found absent."));
                         }
                     }
-                    planned.push(PlannedOp::Add { display: path.clone(), abs, content: content.clone(), exp });
+                    let plan = store.prepare_write_locked(&abs, content, exp, caller_id, None)?;
+                    planned.push(PlannedOp::Add { display: path.clone(), plan });
                 }
                 PatchFileOp::Delete { path } => {
-                    let abs = cwd.join(path);
-                    let snap = store.read_snapshot(&abs, caller_id)?;
-                    if let Some(exp) = exp_map.get(&canonical_lock_key(&abs)) {
-                        if snap.sha1 != *exp {
-                            return Err(format!("[STALE_VERSION; not_applied] Delete version mismatch for {path}."));
+                    let abs = validate_writable_path(&cwd.join(path))?;
+                    let snap = store.inspect_live_for_mutation(&abs)?;
+                    let exp = exp_map.get(&snap.key).map(String::as_str);
+                    if let Some(e) = exp {
+                        if snap.sha1 != e {
+                            return Err(format!(
+                                "[STALE_VERSION; not_applied] Delete version mismatch for {path} (expected {e}, actual {}).",
+                                snap.sha1
+                            ));
+                        }
+                    } else if let Some(obs) = store.lookup_baseline(&snap.key, caller_id) {
+                        if obs != snap.sha1 {
+                            return Err(format!(
+                                "[STALE_READ; not_applied] File {path} changed externally since last read (expected {obs}, disk {}).",
+                                snap.sha1
+                            ));
                         }
                     }
-                    planned.push(PlannedOp::Delete { display: path.clone(), abs, prev_raw: (*snap.raw).clone() });
+                    planned.push(PlannedOp::Delete {
+                        display: path.clone(),
+                        abs: snap.abs_path.clone(),
+                        key: snap.key.clone(),
+                        prev_raw: (*snap.raw).clone(),
+                        identity: snap.identity,
+                    });
                 }
                 PatchFileOp::Update { path, move_to, hunks } => {
-                    let abs = cwd.join(path);
-                    let snap = store.read_snapshot(&abs, caller_id)?;
-                    if let Some(exp) = exp_map.get(&canonical_lock_key(&abs)) {
-                        if snap.sha1 != *exp {
-                            return Err(format!("[STALE_VERSION; not_applied] Version mismatch for {path} (expected {exp}, actual {}).", snap.sha1));
+                    let abs = validate_writable_path(&cwd.join(path))?;
+                    let snap = store.inspect_live_for_mutation(&abs)?;
+                    let exp = exp_map.get(&snap.key).map(String::as_str);
+                    if let Some(e) = exp {
+                        if snap.sha1 != e {
+                            return Err(format!(
+                                "[STALE_VERSION; not_applied] Version mismatch for {path} (expected {e}, actual {}).",
+                                snap.sha1
+                            ));
+                        }
+                    } else if let Some(obs) = store.lookup_baseline(&snap.key, caller_id) {
+                        if obs != snap.sha1 {
+                            return Err(format!(
+                                "[STALE_READ; not_applied] File {path} changed externally since last read (expected {obs}, disk {}).",
+                                snap.sha1
+                            ));
                         }
                     }
                     let next_text = apply_hunks_to_text(&snap.text, hunks)?;
-                    let mv = move_to.as_ref().map(|m| (m.clone(), cwd.join(m)));
-                    planned.push(PlannedOp::Update {
-                        display: path.clone(),
-                        abs,
-                        move_to: mv,
-                        next_text,
-                        exp_sha1: snap.sha1.clone(),
-                    });
+
+                    if let Some(mv_disp) = move_to {
+                        let dest_abs = validate_writable_path(&cwd.join(mv_disp))?;
+                        let dest_key = canonical_lock_key(&dest_abs);
+                        if fs::symlink_metadata(&dest_abs).is_ok() {
+                            return Err(format!(
+                                "[STALE_VERSION; not_applied] Move destination already exists: {mv_disp}"
+                            ));
+                        }
+                        if let Some(dest_exp) = exp_map.get(&dest_key) {
+                            if dest_exp != "absent" {
+                                return Err(format!(
+                                    "[STALE_VERSION; not_applied] Expected {dest_exp} for move destination {mv_disp}, found absent."
+                                ));
+                            }
+                        }
+                        // Preserve source file's exact encoding, BOM, and EOL on the moved destination!
+                        if snap.verdict.kind == FileKind::Binary || snap.verdict.kind == FileKind::Unknown {
+                            return Err(format!("[BINARY_FILE; not_applied] Gate 3 refused moving non-text file: {path}"));
+                        }
+                        if snap.eol == LineEndingKind::MIXED {
+                            return Err(format!("[MIXED_EOL; not_applied] Refused to move mixed-EOL file: {path}"));
+                        }
+                        let restored = match snap.eol {
+                            LineEndingKind::CRLF => restore_line_endings(&next_text, LineEndingKind::CRLF),
+                            LineEndingKind::LF => restore_line_endings(&next_text, LineEndingKind::LF),
+                            _ => next_text,
+                        };
+                        let encoded = encode_strict(&restored, &snap.encoding, snap.bom).map_err(|e| {
+                            format!("[UNMAPPABLE; not_applied] Gate 1 refused move destination {mv_disp} ({}): {e}", snap.encoding)
+                        })?;
+                        let new_ver = crate::store::sha1_hex(&encoded);
+                        let dest_plan = PreparedWrite {
+                            abs_path: dest_abs,
+                            key: dest_key,
+                            existed: false,
+                            prev_raw: None,
+                            encoded,
+                            target_enc: snap.encoding.clone(),
+                            add_bom: snap.bom,
+                            final_eol: snap.eol,
+                            changed: true,
+                            new_version: new_ver,
+                        };
+                        planned.push(PlannedOp::Move {
+                            display: path.clone(),
+                            move_to_display: mv_disp.clone(),
+                            src_abs: snap.abs_path.clone(),
+                            src_key: snap.key.clone(),
+                            src_raw: (*snap.raw).clone(),
+                            src_identity: snap.identity,
+                            dest_plan,
+                        });
+                    } else {
+                        let exp_sha = snap.sha1.clone();
+                        let plan = store.prepare_write_locked(&abs, &next_text, Some(&exp_sha), caller_id, Some(snap))?;
+                        planned.push(PlannedOp::Update { display: path.clone(), plan });
+                    }
                 }
             }
         }
 
-        // Phase 2: Commit under one shared batch_id
-        let batch_id = if planned.len() > 1 { Some(store.allocate_batch_id()) } else { None };
+        // Phase 2: Commit under one shared batch_id, reporting partial commits honestly as `uncertain`.
+        let batch_id = if planned.len() > 1 || planned.iter().any(|p| matches!(p, PlannedOp::Move { .. })) {
+            Some(store.allocate_batch_id())
+        } else {
+            None
+        };
         let mut results = Vec::with_capacity(planned.len());
+        let mut committed_labels: Vec<String> = Vec::new();
+        let wrap_partial = |err: String, labels: &[String]| -> String {
+            if labels.is_empty() {
+                err
+            } else {
+                let btag = batch_id.map(|b| format!("; undo via batch b{b}")).unwrap_or_default();
+                format!(
+                    "[PARTIAL_COMMIT; uncertain] Partial commit ({} completed: {}{btag}): {err}",
+                    labels.len(),
+                    labels.join(", ")
+                )
+            }
+        };
+
         for p in planned {
             match p {
-                PlannedOp::Add { display, abs, content, exp } => {
-                    store.write_file_locked(&abs, &content, exp.as_deref(), caller_id, batch_id, "apply_patch")?;
+                PlannedOp::Add { display, plan } => {
+                    if let Err(e) = store.commit_prepared_write_locked(plan, caller_id, batch_id, "apply_patch") {
+                        return Err(wrap_partial(e, &committed_labels));
+                    }
+                    committed_labels.push(format!("A {display}"));
                     results.push(ApplyPatchFileResult { action: "added".into(), path: display, moved_to: None });
                 }
-                PlannedOp::Delete { display, abs, prev_raw } => {
-                    fs::remove_file(&abs).map_err(|e| format!("[WRITE_FAILED; uncertain] Delete failed for {display}: {e}"))?;
-                    store.push_undo(crate::store::UndoEntry {
-                        id: 0,
+                PlannedOp::Delete { display, abs, key, prev_raw, identity } => {
+                    if let Err(e) = verify_before_unlink(&abs, &prev_raw, identity) {
+                        return Err(wrap_partial(e, &committed_labels));
+                    }
+                    if let Err(e) = fs::remove_file(&abs) {
+                        return Err(wrap_partial(
+                            format!("[WRITE_FAILED; uncertain] Delete failed for {display}: {e}"),
+                            &committed_labels,
+                        ));
+                    }
+                    store.push_undo(UndoEntry {
+                        id: store.allocate_undo_id(),
                         batch_id,
                         op: "apply_patch".into(),
-                        abs_path: abs.clone(),
+                        abs_path: canonical_lock_path(&abs),
                         before: Some(prev_raw),
                         after: None,
+                        after_identity: None,
                     });
                     store.invalidate_path(&abs);
+                    store.remove_baseline(&key, caller_id);
+                    committed_labels.push(format!("D {display}"));
                     results.push(ApplyPatchFileResult { action: "deleted".into(), path: display, moved_to: None });
                 }
-                PlannedOp::Update { display, abs, move_to, next_text, exp_sha1 } => {
-                    if let Some((mv_display, dest)) = move_to {
-                        store.write_file_locked(&dest, &next_text, None, caller_id, batch_id, "apply_patch")?;
-                        let _ = fs::remove_file(&abs);
-                        store.invalidate_path(&abs);
-                        results.push(ApplyPatchFileResult { action: "moved".into(), path: display, moved_to: Some(mv_display) });
-                    } else {
-                        let out = store.write_file_locked(&abs, &next_text, Some(&exp_sha1), caller_id, batch_id, "apply_patch")?;
-                        results.push(ApplyPatchFileResult {
-                            action: if out.changed { "updated" } else { "unchanged" }.into(),
-                            path: display,
-                            moved_to: None,
-                        });
+                PlannedOp::Update { display, plan } => {
+                    let out = match store.commit_prepared_write_locked(plan, caller_id, batch_id, "apply_patch") {
+                        Ok(o) => o,
+                        Err(e) => return Err(wrap_partial(e, &committed_labels)),
+                    };
+                    if out.changed {
+                        committed_labels.push(format!("M {display}"));
                     }
+                    results.push(ApplyPatchFileResult {
+                        action: if out.changed { "updated" } else { "unchanged" }.into(),
+                        path: display,
+                        moved_to: None,
+                    });
+                }
+                PlannedOp::Move {
+                    display,
+                    move_to_display,
+                    src_abs,
+                    src_key,
+                    src_raw,
+                    src_identity,
+                    dest_plan,
+                } => {
+                    if let Err(e) = verify_before_unlink(&src_abs, &src_raw, src_identity) {
+                        return Err(wrap_partial(e, &committed_labels));
+                    }
+                    if let Err(e) = store.commit_prepared_write_locked(dest_plan, caller_id, batch_id, "apply_patch") {
+                        return Err(wrap_partial(e, &committed_labels));
+                    }
+                    let label_idx = committed_labels.len();
+                    committed_labels.push(format!("A {move_to_display}"));
+                    // Re-verify source immediately before unlinking so external modifications are never deleted!
+                    if let Err(e) = verify_before_unlink(&src_abs, &src_raw, src_identity) {
+                        return Err(wrap_partial(
+                            format!("Source changed externally during move; preserved modified source {display}: {e}"),
+                            &committed_labels,
+                        ));
+                    }
+                    if let Err(e) = fs::remove_file(&src_abs) {
+                        return Err(wrap_partial(
+                            format!("[WRITE_FAILED; uncertain] Failed removing move source {display}: {e}"),
+                            &committed_labels,
+                        ));
+                    }
+                    store.push_undo(UndoEntry {
+                        id: store.allocate_undo_id(),
+                        batch_id,
+                        op: "apply_patch".into(),
+                        abs_path: canonical_lock_path(&src_abs),
+                        before: Some(src_raw),
+                        after: None,
+                        after_identity: file_identity_for_path(&src_abs),
+                    });
+                    store.invalidate_path(&src_abs);
+                    store.remove_baseline(&src_key, caller_id);
+                    committed_labels[label_idx] = format!("R {display} -> {move_to_display}");
+                    results.push(ApplyPatchFileResult {
+                        action: "moved".into(),
+                        path: display,
+                        moved_to: Some(move_to_display),
+                    });
                 }
             }
         }

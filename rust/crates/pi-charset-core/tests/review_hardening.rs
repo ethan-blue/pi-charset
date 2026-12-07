@@ -1,0 +1,333 @@
+//! Comprehensive regression suite covering every correctness and concurrency counterexample
+//! identified in the v0.2.0 architectural review.
+
+use pi_charset_core::edit::{execute_apply_patch, execute_single_edit, ExactEdit};
+use pi_charset_core::encoding::{encode_strict, LineEndingKind};
+use pi_charset_core::lock::{cross_process_lock_root, validate_writable_path};
+use pi_charset_core::search::{SearchEngine, SearchQuery};
+use pi_charset_core::store::CharsetStore;
+use std::collections::HashMap;
+use std::fs;
+use std::thread;
+use std::time::Duration;
+use tempfile::tempdir;
+
+fn wait_for_watcher() {
+    // Allow OS watcher (ReadDirectoryChangesW / inotify) to deliver queued filesystem events.
+    thread::sleep(Duration::from_millis(120));
+}
+
+#[test]
+fn watcher_index_detects_external_new_file_modified_hit_and_stale_regex() {
+    let dir = tempdir().unwrap();
+    let f1 = dir.path().join("a.c");
+    fs::write(&f1, encode_strict("// 初始电机\r\nint old_symbol = 1;\r\n", "GBK", false).unwrap()).unwrap();
+
+    let engine = SearchEngine::default();
+    let store = CharsetStore::new();
+
+    // Build hot index
+    let r1 = engine
+        .search_with_store(
+            dir.path(),
+            &SearchQuery {
+                pattern: "old_symbol".into(),
+                ..Default::default()
+            },
+            Some(&store),
+        )
+        .unwrap();
+    assert_eq!(r1.match_count, 1);
+    assert_eq!(r1.stats.mode, "trigram_index");
+
+    // 1. External modification removes old_symbol and adds brand_new_token
+    fs::write(&f1, encode_strict("// 改后电机\r\nint brand_new_token = 2;\r\n", "GBK", false).unwrap()).unwrap();
+    // 2. External new file created after index build
+    let f2 = dir.path().join("b_new.c");
+    fs::write(&f2, encode_strict("// 新增中文注释\r\nint external_added = 3;\r\n", "GBK", false).unwrap()).unwrap();
+    wait_for_watcher();
+
+    // Must find new literal in modified file
+    let r2 = engine
+        .search_with_store(
+            dir.path(),
+            &SearchQuery {
+                pattern: "brand_new_token".into(),
+                ..Default::default()
+            },
+            Some(&store),
+        )
+        .unwrap();
+    assert_eq!(r2.match_count, 1);
+    assert!(r2.text.contains("a.c"));
+
+    // Must find new literal in externally created file
+    let r3 = engine
+        .search_with_store(
+            dir.path(),
+            &SearchQuery {
+                pattern: "external_added".into(),
+                ..Default::default()
+            },
+            Some(&store),
+        )
+        .unwrap();
+    assert_eq!(r3.match_count, 1);
+    assert!(r3.text.contains("b_new.c"));
+
+    // Complex regex must NOT return stale removed hit
+    let r4 = engine
+        .search_with_store(
+            dir.path(),
+            &SearchQuery {
+                pattern: r"old_[a-z]+".into(),
+                ..Default::default()
+            },
+            Some(&store),
+        )
+        .unwrap();
+    assert_eq!(r4.match_count, 0);
+}
+
+#[test]
+fn search_covers_over_2mb_files_brace_globs_unicode_icase_and_limit_1_early_stop() {
+    let dir = tempdir().unwrap();
+    let f_first = dir.path().join("00_first.c");
+    let f_second = dir.path().join("01_second.h");
+    let f_third = dir.path().join("02_third.txt");
+    let f_big = dir.path().join("99_large.c");
+
+    fs::write(&f_first, "int MATCH_TOKEN = 1;\n// Äpfel\n").unwrap();
+    fs::write(&f_second, "int MATCH_TOKEN = 2;\n").unwrap();
+    fs::write(&f_third, "int MATCH_TOKEN = 3;\n").unwrap();
+
+    // > 2 MiB file with a unique marker at the very tail
+    let mut big = vec![b'x'; 2 * 1024 * 1024 + 4096];
+    big.extend_from_slice(b"\nint BIG_TAIL_MARKER = 42;\n");
+    fs::write(&f_big, &big).unwrap();
+
+    let engine = SearchEngine::default();
+    let store = CharsetStore::new();
+
+    // 1. limit=1 with bypassIndex checks ONLY the first matching file and sets truncated=true!
+    let lim1 = engine
+        .search_with_store(
+            dir.path(),
+            &SearchQuery {
+                pattern: "MATCH_TOKEN".into(),
+                limit: Some(1),
+                bypass_index: true,
+                ..Default::default()
+            },
+            Some(&store),
+        )
+        .unwrap();
+    assert_eq!(lim1.match_count, 1);
+    assert_eq!(lim1.stats.candidates_checked, 1);
+    assert!(lim1.truncated);
+
+    // 2. Brace glob `*.{c,h}` matches .c and .h, excludes .txt
+    let brace = engine
+        .search_with_store(
+            dir.path(),
+            &SearchQuery {
+                pattern: "MATCH_TOKEN".into(),
+                glob: Some("*.{c,h}".into()),
+                bypass_index: true,
+                ..Default::default()
+            },
+            Some(&store),
+        )
+        .unwrap();
+    assert_eq!(brace.match_count, 2);
+    assert!(brace.text.contains("00_first.c"));
+    assert!(brace.text.contains("01_second.h"));
+    assert!(!brace.text.contains("02_third.txt"));
+
+    // 3. Unicode ignore-case (`äpfel` matches `Äpfel`)
+    let uni = engine
+        .search_with_store(
+            dir.path(),
+            &SearchQuery {
+                pattern: "äpfel".into(),
+                ignore_case: true,
+                ..Default::default()
+            },
+            Some(&store),
+        )
+        .unwrap();
+    assert_eq!(uni.match_count, 1);
+    assert!(uni.text.contains("Äpfel"));
+
+    // 4. > 2 MiB file is found on BOTH bypassIndex and hot indexed paths!
+    let big_cold = engine
+        .search_with_store(
+            dir.path(),
+            &SearchQuery {
+                pattern: "BIG_TAIL_MARKER".into(),
+                bypass_index: true,
+                ..Default::default()
+            },
+            Some(&store),
+        )
+        .unwrap();
+    assert_eq!(big_cold.match_count, 1);
+    assert!(big_cold.text.contains("99_large.c"));
+
+    let big_hot = engine
+        .search_with_store(
+            dir.path(),
+            &SearchQuery {
+                pattern: "BIG_TAIL_MARKER".into(),
+                bypass_index: false,
+                ..Default::default()
+            },
+            Some(&store),
+        )
+        .unwrap();
+    assert_eq!(big_hot.match_count, 1);
+    assert!(big_hot.text.contains("99_large.c"));
+}
+
+#[test]
+fn same_size_tamper_and_internal_edit_inspect_never_bypass_stale_protection() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("motor.c");
+    let orig = encode_strict("// 电机A\r\nint x = 11;\r\n", "GBK", false).unwrap();
+    fs::write(&target, &orig).unwrap();
+
+    let store = CharsetStore::new();
+    // Agent A reads v1
+    let snap_a = store.read_snapshot(&target, Some("agent-a")).unwrap();
+    assert_eq!(snap_a.encoding, "GBK");
+
+    // External writer writes SAME-SIZE content (11 -> 22) and restores exact mtime!
+    let orig_mtime = fs::metadata(&target).unwrap().modified().unwrap();
+    let tampered = encode_strict("// 电机A\r\nint x = 22;\r\n", "GBK", false).unwrap();
+    assert_eq!(orig.len(), tampered.len());
+    fs::write(&target, &tampered).unwrap();
+    let f = fs::OpenOptions::new().write(true).open(&target).unwrap();
+    let _ = f.set_modified(orig_mtime);
+    drop(f);
+
+    // 1. Agent A write with old expectedVersion MUST fail even with same size + restored mtime!
+    let w_err = store
+        .write_file_safe(&target, "// 电机A\r\nint x = 33;\r\n", Some(&snap_a.sha1), Some("agent-a"), None, "write")
+        .unwrap_err();
+    assert!(w_err.contains("STALE_VERSION"), "unexpected err: {w_err}");
+
+    // 2. Agent A edit WITHOUT expectedVersion (relying on callerId baseline) MUST fail (edit inspect must NOT refresh baseline!)
+    let e_err = execute_single_edit(
+        &store,
+        &target,
+        Some(&[ExactEdit {
+            old_text: "int x = 22;".into(),
+            new_text: "int x = 44;".into(),
+        }]),
+        None,
+        None,
+        None,
+        None,
+        Some("agent-a"),
+    )
+    .unwrap_err();
+    assert!(e_err.contains("STALE_READ"), "unexpected err: {e_err}");
+    // Tampered disk bytes remain intact
+    assert_eq!(fs::read(&target).unwrap(), tampered);
+}
+
+#[test]
+fn undo_refuses_external_conflict_and_preserves_journal_and_readonly_normalize_is_blocked() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("ctrl.c");
+    fs::write(&target, encode_strict("int a = 1;\r\n", "GBK", false).unwrap()).unwrap();
+
+    let store = CharsetStore::new();
+    let out = store
+        .write_file_safe(&target, "int a = 2;\r\n", None, None, None, "write")
+        .unwrap();
+    assert!(out.applied);
+
+    // External modification after recorded write
+    fs::write(&target, encode_strict("int a = 999;\r\n", "GBK", false).unwrap()).unwrap();
+
+    // Undo MUST refuse with CONFLICT and NOT overwrite external content or consume journal!
+    let err1 = store.undo_last(None, dir.path(), false).unwrap_err();
+    assert!(err1.contains("CONFLICT"), "unexpected err: {err1}");
+    assert_eq!(fs::read(&target).unwrap(), encode_strict("int a = 999;\r\n", "GBK", false).unwrap());
+
+    // Calling undo again still finds the preserved journal entry (not "empty")!
+    let err2 = store.undo_last(None, dir.path(), false).unwrap_err();
+    assert!(err2.contains("CONFLICT"), "journal should still contain entry, got: {err2}");
+
+    // Read-only target refused by normalize_eol
+    let ro = dir.path().join("mixed.c");
+    fs::write(&ro, "a\r\nb\nc\r\n").unwrap();
+    let mut perms = fs::metadata(&ro).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ro, perms).unwrap();
+    let ro_err = store.normalize_eol(&ro, LineEndingKind::LF, false).unwrap_err();
+    assert!(ro_err.contains("PERMISSION_DENIED"), "unexpected err: {ro_err}");
+    // Cleanup read-only bit so tempdir cleans up cleanly on Windows
+    let mut perms2 = fs::metadata(&ro).unwrap().permissions();
+    perms2.set_readonly(false);
+    fs::set_permissions(&ro, perms2).unwrap();
+}
+
+#[test]
+fn apply_patch_preflight_is_all_or_nothing_blocks_existing_move_dest_and_ambiguous_parent() {
+    let dir = tempdir().unwrap();
+    let f1 = dir.path().join("a.c");
+    let f2 = dir.path().join("b.c");
+    let existing_dest = dir.path().join("dest.c");
+    fs::write(&f1, encode_strict("// 中文A\r\nint a = 1;\r\n", "GBK", false).unwrap()).unwrap();
+    fs::write(&f2, encode_strict("// 中文B\r\nint b = 1;\r\n", "GBK", false).unwrap()).unwrap();
+    fs::write(&existing_dest, "existing dest\n").unwrap();
+
+    let store = CharsetStore::new();
+
+    // 1. Patch where file #2 fails Gate 1 (unmappable emoji in GBK) MUST leave file #1 completely untouched!
+    let bad_patch = "\
+*** Begin Patch
+*** Update File: a.c
+@@
+-int a = 1;
++int a = 100;
+*** Update File: b.c
+@@
+-int b = 1;
++int b = 200; // 🚀
+*** End Patch";
+    let err = execute_apply_patch(&store, dir.path(), bad_patch, None, None).unwrap_err();
+    assert!(err.contains("UNMAPPABLE"), "unexpected err: {err}");
+    assert_eq!(fs::read(&f1).unwrap(), encode_strict("// 中文A\r\nint a = 1;\r\n", "GBK", false).unwrap());
+
+    // 2. Move into already-existing dest.c MUST be rejected without modifying a.c or dest.c!
+    let move_patch = "\
+*** Begin Patch
+*** Update File: a.c
+*** Move to: dest.c
+@@
+-int a = 1;
++int a = 2;
+*** End Patch";
+    let mut exp = HashMap::new();
+    exp.insert("dest.c".to_string(), "absent".to_string());
+    let mv_err = execute_apply_patch(&store, dir.path(), move_patch, Some(&exp), None).unwrap_err();
+    assert!(mv_err.contains("STALE_VERSION"), "unexpected err: {mv_err}");
+    assert_eq!(fs::read_to_string(&existing_dest).unwrap(), "existing dest\n");
+    assert!(f1.exists());
+
+    // 3. Unresolvable missing/../file traversal rejected with AMBIGUOUS_PATH, while existing/../file works
+    let bad_path = dir.path().join("nonexistent_dir").join("..").join("a.c");
+    let p_err = validate_writable_path(&bad_path).unwrap_err();
+    assert!(p_err.contains("AMBIGUOUS_PATH"), "unexpected err: {p_err}");
+
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let good_path = sub.join("..").join("a.c");
+    assert!(validate_writable_path(&good_path).is_ok());
+
+    // 4. Default lock root is non-empty and deterministic
+    assert!(!cross_process_lock_root().to_string_lossy().is_empty());
+}

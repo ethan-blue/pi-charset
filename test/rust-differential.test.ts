@@ -26,8 +26,13 @@ class JsonRpcClient {
   private buf = "";
   private waiters = new Map<number, (msg: any) => void>();
 
-  constructor(cmd: string, args: string[], cwd: string) {
-    this.proc = spawn(cmd, args, { cwd, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  constructor(cmd: string, args: string[], cwd: string, extraEnv?: Record<string, string>) {
+    this.proc = spawn(cmd, args, {
+      cwd,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+    });
     this.proc.stdout.setEncoding("utf8").on("data", (chunk: string) => {
       this.buf += chunk;
       let nl: number;
@@ -45,8 +50,11 @@ class JsonRpcClient {
     });
   }
 
-  request(method: string, params?: Record<string, unknown>): Promise<any> {
-    const id = this.nextId++;
+  request(method: string, params?: Record<string, unknown>, explicitId?: number): Promise<any> {
+    const id = explicitId ?? this.nextId++;
+    if (explicitId !== undefined && explicitId >= this.nextId) {
+      this.nextId = explicitId + 1;
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error(`RPC timeout id=${id} method=${method}`)), 15_000);
       this.waiters.set(id, (msg) => {
@@ -55,6 +63,14 @@ class JsonRpcClient {
       });
       this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, ...(params ? { params } : {}) })}\n`);
     });
+  }
+
+  notify(method: string, params?: Record<string, unknown>): void {
+    this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, ...(params ? { params } : {}) })}\n`);
+  }
+
+  sendRaw(obj: Record<string, unknown>): void {
+    this.proc.stdin.write(`${JSON.stringify(obj)}\n`);
   }
 
   async close(): Promise<void> {
@@ -67,7 +83,12 @@ class JsonRpcClient {
   }
 }
 
-const describeRust = existsSync(RUST_MCP_BIN) ? describe : describe.skip;
+const REQUIRE_RUST = process.env.PI_CHARSET_REQUIRE_RUST === "1";
+const HAS_RUST = existsSync(RUST_MCP_BIN);
+if (REQUIRE_RUST && !HAS_RUST) {
+  throw new Error(`PI_CHARSET_REQUIRE_RUST=1 set, but Rust binary is missing at ${RUST_MCP_BIN}`);
+}
+const describeRust = HAS_RUST ? describe : describe.skip;
 
 describeRust("Rust native pi-charset-mcp differential parity & Node<->Rust lock interop", () => {
   let dir: string;
@@ -330,5 +351,86 @@ describeRust("Rust native pi-charset-mcp differential parity & Node<->Rust lock 
     const directSmoke = verifyMcpSmoke(RUST_MCP_BIN, null);
     expect(directSmoke.ok).toBe(true);
     expect(directSmoke.engine).toBe("rust-native");
+  });
+
+  it("handles RAYON_NUM_THREADS=1 without stdin deadlock, cancels queued writes, and isolates short reads during bulk grep", async () => {
+    for (let i = 0; i < 60; i++) {
+      const f = path.join(dir, `mod_${String(i).padStart(3, "0")}.c`);
+      const body = `// 模块 ${i}\r\n${"int pad = 0;\r\n".repeat(40)}${i === 30 ? "int SPECIAL_NEEDLE = 42;\r\n" : ""}`;
+      writeFileSync(f, iconv.encode(body, "GBK"));
+    }
+
+    // 1. RAYON_NUM_THREADS=1 must respond promptly BEFORE stdin EOF
+    const single = new JsonRpcClient(RUST_MCP_BIN, ["--cwd", dir], dir, { RAYON_NUM_THREADS: "1" });
+    try {
+      const init = await single.request("initialize", { protocolVersion: "2025-03-26", capabilities: {} });
+      expect(init.result.serverInfo.engine).toBe("rust-native");
+      const r = await single.request("tools/call", { name: "charset_read", arguments: { path: "mod_030.c" } });
+      expect(r.result.isError).toBeUndefined();
+      expect(r.result.structuredContent.encoding).toBe("GBK");
+      const g = await single.request("tools/call", {
+        name: "charset_grep",
+        arguments: { pattern: "SPECIAL_NEEDLE", literal: true },
+      });
+      expect(g.result.content[0].text).toContain("mod_030.c");
+    } finally {
+      await single.close();
+    }
+
+    // 2. Queued cancellation + concurrent bulk grep isolation
+    const multi = new JsonRpcClient(RUST_MCP_BIN, ["--cwd", dir], dir, { RAYON_NUM_THREADS: "4" });
+    try {
+      await multi.request("initialize", { protocolVersion: "2025-03-26", capabilities: {} });
+
+      // Queue two writes on the same path, then cancel the second immediately
+      const w1 = multi.request(
+        "tools/call",
+        { name: "charset_write", arguments: { path: "queued.c", content: "// first\r\nint x = 1;\r\n" } },
+        101,
+      );
+      const w2 = multi.request(
+        "tools/call",
+        { name: "charset_write", arguments: { path: "queued.c", content: "// cancelled_second\r\nint x = 2;\r\n" } },
+        102,
+      );
+      multi.notify("notifications/cancelled", { requestId: 102 });
+
+      const [res1, res2] = await Promise.all([w1, w2]);
+      expect(res1.result.isError).toBeUndefined();
+      // Either w2 was cancelled cleanly before starting, or raced into completion if w1 was instant.
+      // When cancelled, it MUST report CANCELLED + not_applied and leave first content intact.
+      if (res2.result?.isError) {
+        expect(res2.result.structuredContent?.code).toBe("CANCELLED");
+        expect(res2.result.structuredContent?.outcome).toBe("not_applied");
+        expect(readFileSync(path.join(dir, "queued.c"), "utf8")).toContain("first");
+      }
+
+      // Launch 8 heavy bypassIndex greps + an interleaved short read
+      const greps = Array.from({ length: 8 }, () =>
+        multi.request("tools/call", {
+          name: "charset_grep",
+          arguments: { pattern: "SPECIAL_NEEDLE", literal: true, bypassIndex: true },
+        }),
+      );
+      const shortRead = multi.request("tools/call", {
+        name: "charset_read",
+        arguments: { path: "mod_000.c" },
+      });
+
+      const [shortRes, ...grepRes] = await Promise.all([shortRead, ...greps]);
+      expect(shortRes.result.isError).toBeUndefined();
+      for (const gr of grepRes) {
+        expect(gr.result.isError).toBeUndefined();
+        expect(gr.result.content[0].text).toContain("mod_030.c");
+      }
+
+      // Directory charset_check reports cappedAt & truncated
+      const chk = await multi.request("tools/call", { name: "charset_check", arguments: {} });
+      expect(chk.result.isError).toBeUndefined();
+      expect(chk.result.structuredContent.cappedAt).toBe(500);
+      expect(chk.result.structuredContent.truncated).toBe(false);
+    } finally {
+      await multi.close();
+    }
   });
 });

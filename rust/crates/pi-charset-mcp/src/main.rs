@@ -25,13 +25,17 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_READ_BYTES: usize = 50 * 1024;
 const MAX_BATCH_READ_PATHS: usize = 16;
 const DEFAULT_READ_LIMIT: usize = 2000;
+const MAX_FRAME_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HEADER_BYTES: usize = 8 * 1024;
+const MAX_PENDING_REQUESTS: usize = 64;
+const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
 
 const MCP_INSTRUCTIONS: &str = concat!(
     "Zero-config encoding-safe tools (no .pi-charset.json needed; preserves GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8, BOM, CRLF/LF). ",
@@ -219,10 +223,27 @@ fn tool_ok(text: String, structured: Value) -> Value {
     })
 }
 
-fn tool_err(message: String, code: &str) -> Value {
+fn tool_err(message: String, fallback_code: &str) -> Value {
+    let mut code = fallback_code;
+    let mut outcome = "not_applied";
+    if let Some(rest) = message.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let tag = &rest[..end];
+            if let Some((c, o)) = tag.split_once(';') {
+                let c_trim = c.trim();
+                let o_trim = o.trim();
+                if !c_trim.is_empty() {
+                    code = c_trim;
+                }
+                if !o_trim.is_empty() {
+                    outcome = o_trim;
+                }
+            }
+        }
+    }
     json!({
         "content": [{ "type": "text", "text": message }],
-        "structuredContent": { "ok": false, "code": code, "outcome": "not_applied", "message": message },
+        "structuredContent": { "ok": false, "code": code, "outcome": outcome, "message": message },
         "isError": true
     })
 }
@@ -624,7 +645,7 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value) -> Value {
                 hashlines: arg_bool(args, "hashlines").unwrap_or(state.default_hashlines),
                 bypass_index: arg_bool(args, "bypassIndex").unwrap_or(false),
             };
-            match state.search.search(&base_cwd, &q) {
+            match state.search.search_with_store(&base_cwd, &q, Some(&state.store)) {
                 Ok(out) => tool_ok(
                     out.text,
                     json!({
@@ -640,46 +661,72 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value) -> Value {
         "charset_check" => {
             if let Some(p) = arg_path(args) {
                 let abs = resolve_path(&base_cwd, p);
-                match fs::read(&abs) {
-                    Ok(raw) => {
-                        let cfg = state.store.find_config_hint(abs.parent().unwrap_or(&abs));
-                        let v = classify_bytes(&raw, cfg.as_deref(), state.store.prefer_legacy_over_utf8);
-                        let eol = detect_line_ending(&raw, &v.encoding);
+                // Fast path: reuse FileStamp + config-validated cached snapshot (zero redundant read/classify, never mutates baselines!).
+                match state.store.inspect_snapshot_cached(&abs) {
+                    Ok(snap) => {
                         let text = format!(
                             "[charset-explain] {p} ({}B)\n  Encoding: {}{}\n  Line endings: {}\n  Candidates: {}",
-                            raw.len(),
-                            v.encoding,
-                            if v.bom { " (BOM)" } else { "" },
-                            eol.as_str(),
-                            v.candidates.join(", ")
+                            snap.raw.len(),
+                            snap.verdict.encoding,
+                            if snap.bom { " (BOM)" } else { "" },
+                            snap.eol.as_str(),
+                            snap.verdict.candidates.join(", ")
                         );
                         tool_ok(
                             text,
                             json!({
-                                "path": abs.to_string_lossy(),
-                                "encoding": v.encoding,
-                                "bom": v.bom,
-                                "eol": eol.as_str(),
-                                "bytes": raw.len(),
-                                "candidates": v.candidates,
+                                "path": snap.abs_path.to_string_lossy(),
+                                "encoding": snap.verdict.encoding,
+                                "bom": snap.bom,
+                                "eol": snap.eol.as_str(),
+                                "bytes": snap.raw.len(),
+                                "candidates": snap.verdict.candidates,
                             }),
                         )
                     }
-                    Err(e) => tool_err(format!("[NOT_FOUND; not_applied] Cannot inspect {p}: {e}"), "NOT_FOUND"),
+                    Err(_) => match fs::read(&abs) {
+                        Ok(raw) => {
+                            let cfg = state.store.effective_encoding_hint(&abs);
+                            let v = classify_bytes(&raw, cfg.as_deref(), state.store.prefer_legacy_over_utf8);
+                            let eol = detect_line_ending(&raw, &v.encoding);
+                            let text = format!(
+                                "[charset-explain] {p} ({}B)\n  Encoding: {}{}\n  Line endings: {}\n  Candidates: {}",
+                                raw.len(),
+                                v.encoding,
+                                if v.bom { " (BOM)" } else { "" },
+                                eol.as_str(),
+                                v.candidates.join(", ")
+                            );
+                            tool_ok(
+                                text,
+                                json!({
+                                    "path": abs.to_string_lossy(),
+                                    "encoding": v.encoding,
+                                    "bom": v.bom,
+                                    "eol": eol.as_str(),
+                                    "bytes": raw.len(),
+                                    "candidates": v.candidates,
+                                }),
+                            )
+                        }
+                        Err(e) => tool_err(format!("[NOT_FOUND; not_applied] Cannot inspect {p}: {e}"), "NOT_FOUND"),
+                    },
                 }
             } else {
-                // Parallel workspace health scan
+                // Bounded parallel workspace health scan (reports coverage cap explicitly!)
                 let mut files: Vec<PathBuf> = Vec::new();
+                let mut hit_cap = false;
                 for entry in ignore::WalkBuilder::new(&base_cwd)
                     .hidden(false)
                     .git_ignore(true)
                     .build()
                     .flatten()
                 {
-                    if files.len() >= 500 {
-                        break;
-                    }
                     if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                        if files.len() >= 500 {
+                            hit_cap = true;
+                            break;
+                        }
                         files.push(entry.into_path());
                     }
                 }
@@ -688,7 +735,8 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value) -> Value {
                     .filter_map(|p| {
                         let raw = fs::read(p).ok()?;
                         if raw.is_empty() || raw.len() > 2 * 1024 * 1024 { return None; }
-                        let v = classify_bytes(&raw, None, false);
+                        let cfg = state.store.effective_encoding_hint(p);
+                        let v = classify_bytes(&raw, cfg.as_deref(), state.store.prefer_legacy_over_utf8);
                         if v.kind == FileKind::Binary { return None; }
                         let rel = p.strip_prefix(&base_cwd).unwrap_or(p).to_string_lossy().replace('\\', "/");
                         let is_unknown = v.kind == FileKind::Unknown;
@@ -709,9 +757,10 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value) -> Value {
                 unknown.sort();
                 let healthy = mixed.is_empty() && unknown.is_empty();
                 let text = format!(
-                    "{}: pi-charset-mcp (native Rust v{SERVER_VERSION})\n  Scanned {} text file(s) | mixed-EOL: {} | unknown: {}",
+                    "{}: pi-charset-mcp (native Rust v{SERVER_VERSION})\n  Scanned {} text file(s){} | mixed-EOL: {} | unknown: {}",
                     if healthy { "OK" } else { "ATTENTION" },
                     scanned.len(),
+                    if hit_cap { " (capped at 500 files)" } else { "" },
                     mixed.len(),
                     unknown.len()
                 );
@@ -720,6 +769,8 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value) -> Value {
                     json!({
                         "ok": healthy,
                         "scanned": scanned.len(),
+                        "cappedAt": 500,
+                        "truncated": hit_cap,
                         "encodings": enc_counts,
                         "mixedFiles": mixed,
                         "unknownFiles": unknown,
@@ -783,8 +834,8 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value) -> Value {
                     }
                 }
                 "undo" => {
-                    let target = arg_str(args, "target").or_else(|| arg_path(args)).map(|p| resolve_path(&base_cwd, p));
-                    match state.store.undo_last(target.as_deref(), dry_run) {
+                    let target = arg_str(args, "target").or_else(|| arg_path(args));
+                    match state.store.undo_last(target, &base_cwd, dry_run) {
                         Ok(items) => {
                             if !dry_run {
                                 for it in &items {
@@ -878,7 +929,8 @@ fn write_frame(out: &Mutex<BufWriter<io::Stdout>>, use_content_length: bool, pay
     }
 }
 
-/// Read next JSON-RPC frame from stdin, transparently supporting both NDJSON and `Content-Length` headers.
+/// Read next JSON-RPC frame from stdin, transparently supporting both NDJSON and `Content-Length` headers,
+/// with strict header (8 KiB) and body (32 MiB) bounds.
 fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, bool)>> {
     let mut line = String::new();
     loop {
@@ -886,6 +938,9 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, boo
         let n = reader.read_line(&mut line)?;
         if n == 0 {
             return Ok(None);
+        }
+        if line.len() > MAX_FRAME_BODY_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Frame exceeds 32 MiB limit"));
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -895,6 +950,7 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, boo
             return Ok(Some((trimmed.to_string(), false)));
         }
         // Header-framed mode (Content-Length / Content-Type)
+        let mut header_bytes = line.len();
         let mut content_len: Option<usize> = None;
         let parse_hdr = |l: &str, cl: &mut Option<usize>| {
             if let Some((k, v)) = l.split_once(':') {
@@ -912,12 +968,19 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, boo
             if hn == 0 {
                 return Ok(None);
             }
+            header_bytes += hn;
+            if header_bytes > MAX_HEADER_BYTES {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Headers exceed 8 KiB limit"));
+            }
             if line.trim().is_empty() {
                 break;
             }
             parse_hdr(&line, &mut content_len);
         }
         let len = content_len.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Missing Content-Length header"))?;
+        if len > MAX_FRAME_BODY_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Content-Length exceeds 32 MiB limit"));
+        }
         let mut body = vec![0u8; len];
         reader.read_exact(&mut body)?;
         let raw = String::from_utf8(body)
@@ -926,28 +989,239 @@ fn read_next_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, boo
     }
 }
 
-/// Lightweight one-shot completion barrier for arrival-order per-path DAG scheduling.
-#[derive(Clone, Default)]
-struct DoneSignal(Arc<(Mutex<bool>, Condvar)>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolKind {
+    Interactive,
+    Bulk,
+}
 
-impl DoneSignal {
-    fn new() -> Self {
-        Self(Arc::new((Mutex::new(false), Condvar::new())))
+struct Pools {
+    interactive: Arc<rayon::ThreadPool>,
+    bulk: Arc<rayon::ThreadPool>,
+}
+
+impl Pools {
+    fn new(total_threads: usize) -> Self {
+        let total = total_threads.clamp(1, 16);
+        if total == 1 {
+            let shared = Arc::new(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .thread_name(|i| format!("pi-charset-worker-{i}"))
+                    .build()
+                    .expect("failed building worker pool"),
+            );
+            return Self {
+                interactive: Arc::clone(&shared),
+                bulk: shared,
+            };
+        }
+        // Split the single total thread budget between interactive (reads/checks/edits) and bulk (grep)
+        // so heavy searches NEVER starve short interactive reads!
+        let interactive_n = (total / 2).max(1);
+        let bulk_n = (total - interactive_n).max(1);
+        let interactive = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(interactive_n)
+                .thread_name(|i| format!("pi-charset-io-{i}"))
+                .build()
+                .expect("failed building interactive pool"),
+        );
+        let bulk = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(bulk_n)
+                .thread_name(|i| format!("pi-charset-bulk-{i}"))
+                .build()
+                .expect("failed building bulk pool"),
+        );
+        Self { interactive, bulk }
     }
-    fn wait(&self) {
-        let (lock, cv) = &*self.0;
-        let mut done = lock.lock();
-        while !*done {
-            cv.wait(&mut done);
+
+    fn spawn(&self, kind: PoolKind, f: impl FnOnce() + Send + 'static) {
+        match kind {
+            PoolKind::Interactive => self.interactive.spawn(f),
+            PoolKind::Bulk => self.bulk.spawn(f),
         }
     }
-    fn finish(&self) {
-        let (lock, cv) = &*self.0;
-        *lock.lock() = true;
-        cv.notify_all();
+}
+
+struct InFlightCounter {
+    pending_requests: AtomicUsize,
+    pending_bytes: AtomicUsize,
+    drain_lock: Mutex<()>,
+    drain_cv: Condvar,
+}
+
+impl InFlightCounter {
+    fn new() -> Self {
+        Self {
+            pending_requests: AtomicUsize::new(0),
+            pending_bytes: AtomicUsize::new(0),
+            drain_lock: Mutex::new(()),
+            drain_cv: Condvar::new(),
+        }
     }
+
+    fn try_admit(&self, reqs: usize, bytes: usize) -> bool {
+        let cur_r = self.pending_requests.load(Ordering::Acquire);
+        let cur_b = self.pending_bytes.load(Ordering::Acquire);
+        if cur_r + reqs > MAX_PENDING_REQUESTS || cur_b + bytes > MAX_PENDING_BYTES {
+            return false;
+        }
+        self.pending_requests.fetch_add(reqs, Ordering::AcqRel);
+        self.pending_bytes.fetch_add(bytes, Ordering::AcqRel);
+        true
+    }
+
+    fn release(&self, reqs: usize, bytes: usize) {
+        self.pending_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        let prev = self.pending_requests.fetch_sub(reqs, Ordering::AcqRel);
+        if prev == reqs {
+            let _g = self.drain_lock.lock();
+            self.drain_cv.notify_all();
+        }
+    }
+
+    fn wait_all_done(&self) {
+        let mut g = self.drain_lock.lock();
+        while self.pending_requests.load(Ordering::Acquire) > 0 {
+            self.drain_cv.wait(&mut g);
+        }
+    }
+}
+
+/// Non-blocking dependency node: NEVER parks a worker thread waiting for prerequisites!
+/// Only once `remaining_deps` drops to 0 is the task spawned onto its target pool.
+struct DagNode {
+    done: AtomicBool,
+    remaining_deps: AtomicUsize,
+    dependents: Mutex<Vec<Arc<DagNode>>>,
+    cancelled: AtomicBool,
+    cancel_id: Option<String>,
+    pool_kind: PoolKind,
+    req_count: usize,
+    raw_bytes: usize,
+    payload: Mutex<Option<Value>>,
+}
+
+impl DagNode {
+    fn new(
+        pool_kind: PoolKind,
+        cancel_id: Option<String>,
+        req_count: usize,
+        raw_bytes: usize,
+        payload: Value,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            done: AtomicBool::new(false),
+            remaining_deps: AtomicUsize::new(0),
+            dependents: Mutex::new(Vec::new()),
+            cancelled: AtomicBool::new(false),
+            cancel_id,
+            pool_kind,
+            req_count,
+            raw_bytes,
+            payload: Mutex::new(Some(payload)),
+        })
+    }
+
     fn is_done(&self) -> bool {
-        *self.0.0.lock()
+        self.done.load(Ordering::Acquire)
+    }
+
+    /// Attach `child` as dependent on `self`; returns true if dependency is active (child must wait).
+    fn add_dependent(&self, child: &Arc<DagNode>) -> bool {
+        if self.done.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut deps = self.dependents.lock();
+        if self.done.load(Ordering::Acquire) {
+            return false;
+        }
+        child.remaining_deps.fetch_add(1, Ordering::AcqRel);
+        deps.push(Arc::clone(child));
+        true
+    }
+}
+
+fn spawn_ready_node(
+    node: Arc<DagNode>,
+    pools: Arc<Pools>,
+    state: Arc<ServerState>,
+    stdout: Arc<Mutex<BufWriter<io::Stdout>>>,
+    use_cl: Arc<AtomicBool>,
+    counter: Arc<InFlightCounter>,
+    cancel_map: Arc<Mutex<HashMap<String, Arc<DagNode>>>>,
+) {
+    let kind = node.pool_kind;
+    let pools_cl = Arc::clone(&pools);
+    pools.spawn(kind, move || {
+        let payload = node.payload.lock().take();
+        if let Some(parsed) = payload {
+            if node.cancelled.load(Ordering::Acquire) {
+                if let Some(id_val) = parsed.get("id").cloned() {
+                    let is_tool_call = parsed.get("method").and_then(|v| v.as_str()) == Some("tools/call");
+                    let resp = if is_tool_call {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "result": tool_err("[CANCELLED; not_applied] Request cancelled while queued before execution.".into(), "CANCELLED")
+                        })
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "error": { "code": -32800, "message": "Request cancelled while queued." }
+                        })
+                    };
+                    write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
+                }
+            } else if let Some(arr) = parsed.as_array() {
+                let responses: Vec<Value> = arr.iter().filter_map(|item| handle_jsonrpc(&state, item)).collect();
+                if !responses.is_empty() {
+                    write_frame(&stdout, use_cl.load(Ordering::Relaxed), &Value::Array(responses));
+                }
+            } else if let Some(resp) = handle_jsonrpc(&state, &parsed) {
+                write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
+            }
+        }
+
+        if let Some(ref cid) = node.cancel_id {
+            let mut cm = cancel_map.lock();
+            if cm.get(cid).map(|a| Arc::ptr_eq(a, &node)).unwrap_or(false) {
+                cm.remove(cid);
+            }
+        }
+
+        // Mark completed and wake any dependents whose last prerequisite just finished!
+        let ready_children: Vec<Arc<DagNode>> = {
+            let mut deps = node.dependents.lock();
+            node.done.store(true, Ordering::Release);
+            std::mem::take(&mut *deps)
+        };
+        counter.release(node.req_count, node.raw_bytes);
+
+        for child in ready_children {
+            if child.remaining_deps.fetch_sub(1, Ordering::AcqRel) == 1 {
+                spawn_ready_node(
+                    child,
+                    Arc::clone(&pools_cl),
+                    Arc::clone(&state),
+                    Arc::clone(&stdout),
+                    Arc::clone(&use_cl),
+                    Arc::clone(&counter),
+                    Arc::clone(&cancel_map),
+                );
+            }
+        }
+    });
+}
+
+fn id_to_cancel_key(id: &Value) -> Option<String> {
+    match id {
+        Value::String(s) => Some(format!("s:{s}")),
+        Value::Number(n) => Some(format!("n:{n}")),
+        _ => None,
     }
 }
 
@@ -958,16 +1232,16 @@ enum DispatchLane {
     WriteGlobal,
 }
 
-fn classify_dispatch_lane(req: &Value, default_cwd: &Path) -> DispatchLane {
+fn classify_dispatch_lane(req: &Value, default_cwd: &Path) -> (DispatchLane, PoolKind) {
     let Some(obj) = req.as_object() else {
-        return DispatchLane::WriteGlobal;
+        return (DispatchLane::WriteGlobal, PoolKind::Interactive);
     };
     let method = obj.get("method").and_then(|v| v.as_str()).unwrap_or("");
     if method != "tools/call" {
-        return DispatchLane::WriteGlobal;
+        return (DispatchLane::WriteGlobal, PoolKind::Interactive);
     }
     let Some(params) = obj.get("params").and_then(|v| v.as_object()) else {
-        return DispatchLane::WriteGlobal;
+        return (DispatchLane::WriteGlobal, PoolKind::Interactive);
     };
     let tool = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -986,27 +1260,27 @@ fn classify_dispatch_lane(req: &Value, default_cwd: &Path) -> DispatchLane {
                 keys.sort();
                 keys.dedup();
                 if !keys.is_empty() {
-                    return DispatchLane::ReadPaths(keys);
+                    return (DispatchLane::ReadPaths(keys), PoolKind::Interactive);
                 }
             }
             if let Some(p) = arg_path(&args) {
-                return DispatchLane::ReadPaths(vec![key_for(p)]);
+                return (DispatchLane::ReadPaths(vec![key_for(p)]), PoolKind::Interactive);
             }
-            DispatchLane::ReadGlobal
+            (DispatchLane::ReadGlobal, PoolKind::Interactive)
         }
         "charset_check" => {
             if let Some(p) = arg_path(&args) {
-                DispatchLane::ReadPaths(vec![key_for(p)])
+                (DispatchLane::ReadPaths(vec![key_for(p)]), PoolKind::Interactive)
             } else {
-                DispatchLane::ReadGlobal
+                (DispatchLane::ReadGlobal, PoolKind::Bulk)
             }
         }
-        "charset_grep" => DispatchLane::ReadGlobal,
+        "charset_grep" => (DispatchLane::ReadGlobal, PoolKind::Bulk),
         "charset_write" | "charset_edit" => {
             if let Some(p) = arg_path(&args) {
-                DispatchLane::WritePaths(vec![key_for(p)])
+                (DispatchLane::WritePaths(vec![key_for(p)]), PoolKind::Interactive)
             } else {
-                DispatchLane::WriteGlobal
+                (DispatchLane::WriteGlobal, PoolKind::Interactive)
             }
         }
         "charset_apply_patch" => {
@@ -1029,22 +1303,36 @@ fn classify_dispatch_lane(req: &Value, default_cwd: &Path) -> DispatchLane {
                     keys.sort();
                     keys.dedup();
                     if !keys.is_empty() {
-                        return DispatchLane::WritePaths(keys);
+                        return (DispatchLane::WritePaths(keys), PoolKind::Interactive);
                     }
                 }
             }
-            DispatchLane::WriteGlobal
+            (DispatchLane::WriteGlobal, PoolKind::Interactive)
         }
         "charset_fix" => {
             let action = arg_str(&args, "action").unwrap_or("");
             if (action == "normalize_eol" || action == "convert") && arg_path(&args).is_some() {
-                DispatchLane::WritePaths(vec![key_for(arg_path(&args).unwrap())])
+                (DispatchLane::WritePaths(vec![key_for(arg_path(&args).unwrap())]), PoolKind::Interactive)
             } else {
-                DispatchLane::WriteGlobal
+                (DispatchLane::WriteGlobal, PoolKind::Interactive)
             }
         }
-        _ => DispatchLane::WriteGlobal,
+        _ => (DispatchLane::WriteGlobal, PoolKind::Interactive),
     }
+}
+
+fn configured_worker_threads() -> usize {
+    if let Ok(raw) = std::env::var("RAYON_NUM_THREADS") {
+        if let Ok(n) = raw.trim().parse::<usize>() {
+            if n > 0 {
+                return n.clamp(1, 16);
+            }
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 16)
 }
 
 fn main() {
@@ -1095,127 +1383,211 @@ fn main() {
         }
     }
 
+    let total_threads = configured_worker_threads();
+    let bulk_threads = if total_threads <= 1 { 1 } else { (total_threads - (total_threads / 2).max(1)).max(1) };
+    let pools = Arc::new(Pools::new(total_threads));
+
     let state = Arc::new(ServerState {
         default_cwd: cwd,
         store,
-        search: SearchEngine::default(),
+        search: SearchEngine::new(64 * 1024 * 1024, bulk_threads),
         default_hashlines,
     });
     let stdout = Arc::new(Mutex::new(BufWriter::new(io::stdout())));
     let use_cl = Arc::new(AtomicBool::new(false));
+    let counter = Arc::new(InFlightCounter::new());
+    let cancel_map: Arc<Mutex<HashMap<String, Arc<DagNode>>>> = Arc::new(Mutex::new(HashMap::new()));
 
-    // Arrival-order per-path DAG scheduler on a scoped Rayon thread pool:
-    // - Independent reads/writes/patches run in full OS-thread parallelism.
-    // - Same-path pipelined ops (e.g. read -> edit -> read, or edit -> undo) strictly serialize in arrival order.
-    rayon::scope(|scope| {
-        let stdin = io::stdin();
-        let mut reader = BufReader::new(stdin.lock());
+    // Main thread owns stdin reading (NEVER occupies a worker thread -> zero single-worker deadlock!).
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
 
-        let mut global_barrier: Option<DoneSignal> = None;
-        let mut path_last_write: HashMap<String, DoneSignal> = HashMap::new();
-        let mut path_active_reads: HashMap<String, Vec<DoneSignal>> = HashMap::new();
-        let mut all_active_reads: Vec<DoneSignal> = Vec::new();
-        let mut all_active_writes: Vec<DoneSignal> = Vec::new();
+    let mut global_barrier: Option<Arc<DagNode>> = None;
+    let mut path_last_write: HashMap<String, Arc<DagNode>> = HashMap::new();
+    let mut path_active_reads: HashMap<String, Vec<Arc<DagNode>>> = HashMap::new();
+    let mut all_active_reads: Vec<Arc<DagNode>> = Vec::new();
+    let mut all_active_writes: Vec<Arc<DagNode>> = Vec::new();
 
-        while let Ok(Some((raw, framed))) = read_next_frame(&mut reader) {
-            if framed {
-                use_cl.store(true, Ordering::Relaxed);
-            }
-            let parsed: Value = match serde_json::from_str(&raw) {
-                Ok(v) => v,
-                Err(e) => {
-                    write_frame(
-                        &stdout,
-                        use_cl.load(Ordering::Relaxed),
-                        &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("Parse error: {e}") } }),
-                    );
-                    continue;
-                }
-            };
-
-            // Initialize & tools/list execute inline with zero thread-pool handoff latency!
-            let is_fast_meta = parsed
-                .get("method")
-                .and_then(|v| v.as_str())
-                .map(|m| matches!(m, "initialize" | "ping" | "tools/list" | "resources/list" | "prompts/list"))
-                .unwrap_or(false);
-
-            if is_fast_meta {
-                if let Some(resp) = handle_jsonrpc(&state, &parsed) {
-                    write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
-                }
+    while let Ok(Some((raw, framed))) = read_next_frame(&mut reader) {
+        if framed {
+            use_cl.store(true, Ordering::Relaxed);
+        }
+        let raw_len = raw.len();
+        let parsed: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => {
+                write_frame(
+                    &stdout,
+                    use_cl.load(Ordering::Relaxed),
+                    &json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32700, "message": format!("Parse error: {e}") } }),
+                );
                 continue;
             }
+        };
 
-            // Periodically prune completed signals so long-running servers stay strictly O(active) memory.
-            if all_active_reads.len() > 64 {
-                all_active_reads.retain(|s| !s.is_done());
-            }
-            if all_active_writes.len() > 64 {
-                all_active_writes.retain(|s| !s.is_done());
-            }
-
-            // Compute arrival-order dependency signals (strict DAG: later arrival waits only on earlier signals).
-            let lane = classify_dispatch_lane(&parsed, &state.default_cwd);
-            let done = DoneSignal::new();
-            let mut deps: Vec<DoneSignal> = Vec::new();
-            if let Some(ref gb) = global_barrier {
-                deps.push(gb.clone());
-            }
-
-            match lane {
-                DispatchLane::ReadPaths(keys) => {
-                    for k in &keys {
-                        if let Some(w) = path_last_write.get(k) {
-                            deps.push(w.clone());
-                        }
-                        path_active_reads.entry(k.clone()).or_default().push(done.clone());
+        // Handle out-of-band `notifications/cancelled` immediately on the main thread!
+        if parsed.get("method").and_then(|v| v.as_str()) == Some("notifications/cancelled") {
+            if let Some(req_id) = parsed.get("params").and_then(|p| p.get("requestId")) {
+                if let Some(ckey) = id_to_cancel_key(req_id) {
+                    if let Some(node) = cancel_map.lock().get(&ckey) {
+                        node.cancelled.store(true, Ordering::Release);
                     }
-                    all_active_reads.push(done.clone());
-                }
-                DispatchLane::ReadGlobal => {
-                    deps.extend(all_active_writes.iter().cloned());
-                    all_active_reads.push(done.clone());
-                }
-                DispatchLane::WritePaths(keys) => {
-                    for k in &keys {
-                        if let Some(w) = path_last_write.get(k) {
-                            deps.push(w.clone());
-                        }
-                        if let Some(rs) = path_active_reads.remove(k) {
-                            deps.extend(rs);
-                        }
-                        path_last_write.insert(k.clone(), done.clone());
-                    }
-                    all_active_writes.push(done.clone());
-                }
-                DispatchLane::WriteGlobal => {
-                    deps.extend(all_active_reads.drain(..));
-                    deps.extend(all_active_writes.drain(..));
-                    path_active_reads.clear();
-                    path_last_write.clear();
-                    global_barrier = Some(done.clone());
                 }
             }
+            continue;
+        }
 
-            let state_cl = Arc::clone(&state);
-            let out_cl = Arc::clone(&stdout);
-            let cl_flag = Arc::clone(&use_cl);
-            let done_cl = done.clone();
-            scope.spawn(move |_| {
-                for dep in deps {
-                    dep.wait();
+        // Fast metadata methods run inline on the main thread (never cancelled, zero pool handoff latency).
+        let is_fast_meta = parsed
+            .get("method")
+            .and_then(|v| v.as_str())
+            .map(|m| matches!(m, "initialize" | "ping" | "tools/list" | "resources/list" | "resources/templates/list" | "prompts/list"))
+            .unwrap_or(false);
+
+        if is_fast_meta {
+            if let Some(resp) = handle_jsonrpc(&state, &parsed) {
+                write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
+            }
+            continue;
+        }
+
+        // Enforce strict admission control (64 members / 32 MiB raw queued bytes); 0 responses for overloaded notifications.
+        let req_count = parsed.as_array().map(|a| a.len().max(1)).unwrap_or(1);
+        if !counter.try_admit(req_count, raw_len) {
+            if let Some(arr) = parsed.as_array() {
+                let errs: Vec<Value> = arr
+                    .iter()
+                    .filter_map(|item| {
+                        let id = item.get("id")?;
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": -32000, "message": "Server overloaded: too many pending requests or bytes." }
+                        }))
+                    })
+                    .collect();
+                if !errs.is_empty() {
+                    write_frame(&stdout, use_cl.load(Ordering::Relaxed), &Value::Array(errs));
                 }
-                if let Some(arr) = parsed.as_array() {
-                    let responses: Vec<Value> = arr.iter().filter_map(|item| handle_jsonrpc(&state_cl, item)).collect();
-                    if !responses.is_empty() {
-                        write_frame(&out_cl, cl_flag.load(Ordering::Relaxed), &Value::Array(responses));
-                    }
-                } else if let Some(resp) = handle_jsonrpc(&state_cl, &parsed) {
-                    write_frame(&out_cl, cl_flag.load(Ordering::Relaxed), &resp);
-                }
-                done_cl.finish();
+            } else if let Some(id) = parsed.get("id") {
+                write_frame(
+                    &stdout,
+                    use_cl.load(Ordering::Relaxed),
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": "Server overloaded: too many pending requests or bytes." }
+                    }),
+                );
+            }
+            continue;
+        }
+
+        // Reject duplicate active request IDs without breaking original cancellation ownership.
+        let cancel_key = parsed.get("id").and_then(id_to_cancel_key);
+        if let Some(ref ckey) = cancel_key {
+            if cancel_map.lock().contains_key(ckey) {
+                counter.release(req_count, raw_len);
+                write_frame(
+                    &stdout,
+                    use_cl.load(Ordering::Relaxed),
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": parsed.get("id").cloned().unwrap_or(Value::Null),
+                        "error": { "code": -32600, "message": "Duplicate active request id." }
+                    }),
+                );
+                continue;
+            }
+        }
+
+        // Periodically prune completed DAG nodes so long-running servers stay strictly O(active) memory.
+        if all_active_reads.len() > 64 {
+            all_active_reads.retain(|s| !s.is_done());
+        }
+        if all_active_writes.len() > 64 {
+            all_active_writes.retain(|s| !s.is_done());
+        }
+        if path_last_write.len() > 256 {
+            path_last_write.retain(|_, v| !v.is_done());
+        }
+        if path_active_reads.len() > 256 {
+            path_active_reads.retain(|_, list| {
+                list.retain(|n| !n.is_done());
+                !list.is_empty()
             });
         }
-    });
+
+        let (lane, pool_kind) = classify_dispatch_lane(&parsed, &state.default_cwd);
+        let node = DagNode::new(pool_kind, cancel_key.clone(), req_count, raw_len, parsed);
+        if let Some(ckey) = cancel_key {
+            cancel_map.lock().insert(ckey, Arc::clone(&node));
+        }
+
+        // Hold one synthetic dependency while wiring edges so `node` cannot be spawned twice mid-wiring!
+        node.remaining_deps.store(1, Ordering::Release);
+
+        if let Some(ref gb) = global_barrier {
+            gb.add_dependent(&node);
+        }
+
+        match lane {
+            DispatchLane::ReadPaths(keys) => {
+                for k in &keys {
+                    if let Some(w) = path_last_write.get(k) {
+                        w.add_dependent(&node);
+                    }
+                    path_active_reads.entry(k.clone()).or_default().push(Arc::clone(&node));
+                }
+                all_active_reads.push(Arc::clone(&node));
+            }
+            DispatchLane::ReadGlobal => {
+                for w in &all_active_writes {
+                    w.add_dependent(&node);
+                }
+                all_active_reads.push(Arc::clone(&node));
+            }
+            DispatchLane::WritePaths(keys) => {
+                for k in &keys {
+                    if let Some(w) = path_last_write.get(k) {
+                        w.add_dependent(&node);
+                    }
+                    if let Some(rs) = path_active_reads.remove(k) {
+                        for r in rs {
+                            r.add_dependent(&node);
+                        }
+                    }
+                    path_last_write.insert(k.clone(), Arc::clone(&node));
+                }
+                all_active_writes.push(Arc::clone(&node));
+            }
+            DispatchLane::WriteGlobal => {
+                for r in all_active_reads.drain(..) {
+                    r.add_dependent(&node);
+                }
+                for w in all_active_writes.drain(..) {
+                    w.add_dependent(&node);
+                }
+                path_active_reads.clear();
+                path_last_write.clear();
+                global_barrier = Some(Arc::clone(&node));
+            }
+        }
+
+        // Release synthetic dependency; if all real prerequisites already finished, spawn immediately!
+        if node.remaining_deps.fetch_sub(1, Ordering::AcqRel) == 1 {
+            spawn_ready_node(
+                node,
+                Arc::clone(&pools),
+                Arc::clone(&state),
+                Arc::clone(&stdout),
+                Arc::clone(&use_cl),
+                Arc::clone(&counter),
+                Arc::clone(&cancel_map),
+            );
+        }
+    }
+
+    // Drain all in-flight tasks cleanly before exiting on stdin EOF.
+    counter.wait_all_done();
 }
