@@ -51,6 +51,12 @@ pub struct SearchQuery {
     pub hashlines: bool,
     /// When true, bypasses the hot trigram index and runs SIMD-prefiltered live disk scan.
     pub bypass_index: bool,
+    /// Observed between files and between candidates so a cancelled search stops burning CPU.
+    pub cancel: Option<std::sync::Arc<AtomicBool>>,
+}
+
+fn cancelled(cancel: &Option<std::sync::Arc<AtomicBool>>) -> bool {
+    cancel.as_ref().map(|c| c.load(Ordering::Acquire)).unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +164,8 @@ struct IndexedDoc {
     line_starts: Vec<usize>,
     symbols: Vec<SymbolEntry>,
     dirty: bool,
+    /// Encoding hint the text was decoded with; a config change alters it and forces a re-decode.
+    enc_hint: Option<String>,
 }
 
 impl IndexedDoc {
@@ -190,6 +198,7 @@ impl IndexedDoc {
             .to_string_lossy()
             .replace('\\', "/");
         Some(Self {
+            enc_hint: pref_enc.map(|s| s.to_string()),
             abs_path,
             rel_path,
             stamp,
@@ -220,7 +229,9 @@ impl IndexedDoc {
         }
         let stamp = FileStamp::from_meta(&meta);
         let raw = fs::read(&abs_path).ok()?;
-        Self::from_raw_bytes(root, abs_path, stamp, &raw, pref_enc, prefer_legacy, extract_syms)
+        let mut doc = Self::from_raw_bytes(root, abs_path, stamp, &raw, pref_enc, prefer_legacy, extract_syms)?;
+        doc.enc_hint = pref_enc.map(|s| s.to_string());
+        Some(doc)
     }
 
     fn from_disk_with_stamp(
@@ -336,6 +347,50 @@ fn extract_literal_branches(pattern: &str, literal: bool) -> Option<Vec<String>>
         return None;
     }
     Some(branches)
+}
+
+/// Under Unicode simple case folding, ASCII k/K also match U+212A (KELVIN SIGN) and s/S match
+/// U+017F (LATIN SMALL LETTER LONG S). A byte or trigram filter built from the ASCII spelling alone would
+/// drop such files, so every fold variant becomes an extra branch. None when the variants explode.
+fn icase_branch_variants(branches: &[String], ignore_case: bool) -> Option<Vec<String>> {
+    if !ignore_case {
+        return Some(branches.to_vec());
+    }
+    let mut out: Vec<String> = Vec::new();
+    for br in branches {
+        let fold_positions: Vec<usize> = br
+            .char_indices()
+            .filter(|(_, c)| matches!(c, 'k' | 'K' | 's' | 'S'))
+            .map(|(i, _)| i)
+            .collect();
+        let n = fold_positions.len();
+        if n > 6 || out.len() + (1usize << n) > 64 {
+            return None;
+        }
+        for mask in 0..(1usize << n) {
+            let mut variant = String::with_capacity(br.len() + 2 * n);
+            let mut next_pos = 0usize;
+            let mut last = 0usize;
+            for (i, ch) in br.char_indices() {
+                if next_pos < n && fold_positions[next_pos] == i {
+                    variant.push_str(&br[last..i]);
+                    let replace = (mask >> next_pos) & 1 == 1;
+                    variant.push(match (ch, replace) {
+                        ('k' | 'K', true) => '\u{212A}',
+                        ('s' | 'S', true) => '\u{017F}',
+                        _ => ch,
+                    });
+                    next_pos += 1;
+                    last = i + ch.len_utf8();
+                }
+            }
+            variant.push_str(&br[last..]);
+            if !out.contains(&variant) {
+                out.push(variant);
+            }
+        }
+    }
+    Some(out)
 }
 
 fn intersect_sorted(a: &[u32], b: &[u32]) -> Vec<u32> {
@@ -556,7 +611,11 @@ impl RootIndex {
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
-        // Single-pass parallel file read + classify + decode + trigram extraction (zero duplicate stats/config walks).
+        // Single-pass parallel file read + classify + decode + trigram extraction (zero duplicate stats/config
+        // walks). Memory is reserved per document while decoding, so the peak stays near the budget instead
+        // of collecting every decoded document first and accounting afterwards.
+        let reserved = AtomicUsize::new(0);
+        let exceeded = AtomicBool::new(false);
         let parsed: Vec<(IndexedDoc, Vec<u32>)> = files
             .into_par_iter()
             .filter_map(|(p, stamp)| {
@@ -576,6 +635,18 @@ impl RootIndex {
                     false,
                 )?;
                 let tris = extract_doc_trigrams(&doc.text);
+                let est = doc.text.len() + doc.line_starts.len() * 8 + tris.len() * 4;
+                let mut so_far = reserved.load(Ordering::Acquire);
+                loop {
+                    if exceeded.load(Ordering::Acquire) || so_far + est > max_mem_bytes {
+                        exceeded.store(true, Ordering::Release);
+                        return None;
+                    }
+                    match reserved.compare_exchange_weak(so_far, so_far + est, Ordering::AcqRel, Ordering::Acquire) {
+                        Ok(_) => break,
+                        Err(actual) => so_far = actual,
+                    }
+                }
                 Some((doc, tris))
             })
             .collect();
@@ -585,14 +656,10 @@ impl RootIndex {
         let mut trigrams: HashMap<u32, Vec<u32>> = HashMap::new();
         let symbols: HashMap<String, Vec<(u32, usize, usize)>> = HashMap::new();
         let mut mem_bytes: usize = 0;
-        let mut budget_exceeded = false;
+        let budget_exceeded = exceeded.load(Ordering::Acquire);
 
         for (doc, tris) in parsed {
             let est_doc_mem = doc.text.len() + doc.line_starts.len() * 8 + tris.len() * 4;
-            if mem_bytes + est_doc_mem > max_mem_bytes {
-                budget_exceeded = true;
-                break;
-            }
             let doc_id = docs.len() as u32;
             let key = canonical_lock_key(&doc.abs_path);
             path_to_id.insert(key, doc_id);
@@ -635,13 +702,53 @@ impl RootIndex {
         }
     }
 
+    /// True when the walk that built the index would have skipped this path: hidden entries and files
+    /// matched by a .gitignore/.ignore in any ancestor. Watcher events bypass the walk, so they must be
+    /// filtered here or an excluded file would slip into the index when modified externally.
+    fn is_excluded(&self, canon: &Path) -> bool {
+        let rel = canon.strip_prefix(&self.root).unwrap_or(canon);
+        if rel.components().any(|c| match c {
+            std::path::Component::Normal(name) => name.to_str().map(|n| n.starts_with('.')).unwrap_or(false),
+            _ => false,
+        }) {
+            return true;
+        }
+        // The resolver type is private, so ask the same walk the index was built from: a depth-1 walk of the
+        // parent applies hidden(), git_ignore() and .ignore() rules for every ancestor exactly as the build did.
+        let parent = canon.parent().unwrap_or(&canon).to_path_buf();
+        let mut found = false;
+        for entry in WalkBuilder::new(&parent).hidden(false).git_ignore(true).ignore(true).max_depth(Some(1)).build().flatten() {
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) && entry.path() == canon {
+                found = true;
+                break;
+            }
+        }
+        !found
+    }
+
     /// Re-index or remove a single path from live disk bytes (used for watcher events & internal mutations).
+    /// Directories are walked so a tree moved into the root is indexed as a whole.
     fn upsert_or_remove_path(&mut self, abs_path: &Path, store: Option<&CharsetStore>) {
         let canon = canonical_lock_path(abs_path);
         if !canon.starts_with(&self.root) {
             return;
         }
+        if canon.is_dir() {
+            for entry in WalkBuilder::new(&canon).hidden(false).git_ignore(true).ignore(true).build().flatten() {
+                if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    self.upsert_or_remove_path(&entry.into_path(), store);
+                }
+            }
+            return;
+        }
         let key = canonical_lock_key(&canon);
+        if self.is_excluded(&canon) {
+            self.large_files.remove(&key);
+            if let Some(&id) = self.path_to_id.get(&key) {
+                self.docs[id as usize] = None;
+            }
+            return;
+        }
         match fs::metadata(&canon) {
             Ok(meta) if meta.is_file() => {
                 if meta.len() > MAX_INDEX_FILE_BYTES {
@@ -771,12 +878,15 @@ impl RootIndex {
                     continue;
                 }
                 let stamp = FileStamp::for_path(&p, &meta);
+                // A changed .pi-charset.json in any ancestor alters the decode hint: such files re-decode
+                // even though their bytes and mtime did not change.
+                let cur_hint = store.and_then(|s| s.effective_encoding_hint(&p));
                 let up_to_date = self
                     .path_to_id
                     .get(&key)
                     .and_then(|&id| self.docs.get(id as usize))
                     .and_then(|d| d.as_ref())
-                    .map(|doc| !doc.dirty && doc.stamp == stamp)
+                    .map(|doc| !doc.dirty && doc.stamp == stamp && cur_hint == doc.enc_hint)
                     .unwrap_or(false);
                 if !up_to_date {
                     to_reload.push(p);
@@ -990,9 +1100,9 @@ impl SearchEngine {
         } else {
             None
         };
-        let prefilter = branches
-            .as_deref()
-            .and_then(|b| RawBytePrefilter::build(b, query.ignore_case));
+        // Fold variants keep the byte prefilter and the trigram candidate set conservative under ignoreCase.
+        let filter_branches = branches.as_deref().and_then(|b| icase_branch_variants(b, query.ignore_case));
+        let prefilter = filter_branches.as_deref().and_then(|b| RawBytePrefilter::build(b, query.ignore_case));
 
         // Single-file search fast path (supports > 2 MiB files too!)
         if meta.is_file() {
@@ -1026,7 +1136,7 @@ impl SearchEngine {
 
         // Cold / no-index SIMD-prefiltered live disk scan
         if query.bypass_index {
-            return Ok(self.parallel_cold_scan(
+            return self.parallel_cold_scan(
                 &target,
                 query,
                 compiled_glob.as_ref(),
@@ -1036,7 +1146,7 @@ impl SearchEngine {
                 store,
                 limit,
                 t0,
-            ));
+            );
         }
 
         let idx_arc = self.get_or_build_root(&target, store);
@@ -1049,8 +1159,11 @@ impl SearchEngine {
             && !(query.ignore_case && branches.as_ref().map(|b| b.iter().any(|s| !s.is_ascii())).unwrap_or(false));
 
         if can_use_trigrams {
-            if let Some(ref br) = branches {
+            if let Some(ref br) = filter_branches {
                 if let Some(cand_ids) = idx.candidate_ids_for_branches(br) {
+                    if cancelled(&query.cancel) {
+                        return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+                    }
                     let indexed_files = idx.docs.len() + large_paths.len();
                     let mem_bytes = idx.mem_bytes;
                     let mut checked = 0usize;
@@ -1201,7 +1314,7 @@ impl SearchEngine {
             ));
         }
         drop(idx);
-        Ok(self.parallel_cold_scan(
+        self.parallel_cold_scan(
             &target,
             query,
             compiled_glob.as_ref(),
@@ -1211,7 +1324,7 @@ impl SearchEngine {
             store,
             limit,
             t0,
-        ))
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1226,7 +1339,7 @@ impl SearchEngine {
         store: Option<&CharsetStore>,
         limit: usize,
         t0: Instant,
-    ) -> SearchOutput {
+    ) -> Result<SearchOutput, String> {
         // Streaming single-pass early-exit for small `limit` (e.g. `limit=1`): inspects ONLY up to the first
         // matching file(s) without walking or reading the rest of the workspace!
         if limit <= 4 {
@@ -1234,6 +1347,7 @@ impl SearchEngine {
             let mut checked = 0usize;
             let mut total_hits = 0usize;
             let mut truncated = false;
+            let mut was_cancelled = false;
             let mut buf = Vec::with_capacity(64 * 1024);
 
             for entry in WalkBuilder::new(root)
@@ -1248,6 +1362,10 @@ impl SearchEngine {
                     continue;
                 }
                 let p = entry.into_path();
+                if cancelled(&query.cancel) {
+                    was_cancelled = true;
+                    break;
+                }
                 let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
                 if let Some(g) = compiled_glob {
                     if !g.is_match(&rel) {
@@ -1281,8 +1399,11 @@ impl SearchEngine {
                     }
                 }
             }
+            if was_cancelled {
+                return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+            }
             let refs: Vec<(&IndexedDoc, Vec<usize>)> = matched.iter().map(|(d, l)| (d, l.clone())).collect();
-            return format_search_output(
+            return Ok(format_search_output(
                 &refs,
                 query,
                 limit,
@@ -1295,7 +1416,7 @@ impl SearchEngine {
                     elapsed_us: t0.elapsed().as_micros() as u64,
                     index_mem_bytes: 0,
                 },
-            );
+            ));
         }
 
         // High-throughput `WalkParallel` with per-worker reusable `Vec<u8>` buffer + SIMD raw-byte prefilter!
@@ -1331,7 +1452,7 @@ impl SearchEngine {
             let hits_ref = &hits_cnt;
             let trunc_ref = &trunc_flag;
             Box::new(move |entry_res| {
-                if hits_ref.load(Ordering::Relaxed) >= limit {
+                if cancelled(&query.cancel) || hits_ref.load(Ordering::Relaxed) >= limit {
                     trunc_ref.store(true, Ordering::Relaxed);
                     return WalkState::Quit;
                 }
@@ -1374,11 +1495,14 @@ impl SearchEngine {
             })
         });
 
+        if cancelled(&query.cancel) {
+            return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+        }
         let mut matched = sink.into_inner();
         matched.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
         let total_hits: usize = matched.iter().map(|(_, l)| l.len()).sum();
         let refs: Vec<(&IndexedDoc, Vec<usize>)> = matched.iter().map(|(d, l)| (d, l.clone())).collect();
-        format_search_output(
+        Ok(format_search_output(
             &refs,
             query,
             limit,
@@ -1391,7 +1515,7 @@ impl SearchEngine {
                 elapsed_us: t0.elapsed().as_micros() as u64,
                 index_mem_bytes: 0,
             },
-        )
+        ))
     }
 }
 

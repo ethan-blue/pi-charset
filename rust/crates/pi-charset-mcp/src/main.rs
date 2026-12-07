@@ -485,7 +485,7 @@ fn read_one_file(
     Ok((format!("{header}{body}{mixed_note}"), sc))
 }
 
-fn handle_tool_call(state: &ServerState, name: &str, args: &Value) -> Value {
+fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Option<Arc<AtomicBool>>) -> Value {
     let base_cwd = match arg_str(args, "cwd") {
         Some(c) => resolve_path(&state.default_cwd, c),
         None => state.default_cwd.clone(),
@@ -778,6 +778,7 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value) -> Value {
                 files_only: arg_bool(args, "filesOnly").unwrap_or(false),
                 hashlines: arg_bool(args, "hashlines").unwrap_or(state.default_hashlines),
                 bypass_index: arg_bool(args, "bypassIndex").unwrap_or(false),
+                cancel,
             };
             match state.search.search_with_store(&base_cwd, &q, Some(&state.store)) {
                 Ok(out) => tool_ok(
@@ -997,7 +998,7 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value) -> Value {
     }
 }
 
-fn handle_jsonrpc(state: &ServerState, req: &Value) -> Option<Value> {
+fn handle_jsonrpc(state: &ServerState, req: &Value, cancel: Option<Arc<AtomicBool>>) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -1036,7 +1037,7 @@ fn handle_jsonrpc(state: &ServerState, req: &Value) -> Option<Value> {
                 }));
             }
             let tool_args = params.get("arguments").cloned().unwrap_or(json!({}));
-            handle_tool_call(state, tool_name, &tool_args)
+            handle_tool_call(state, tool_name, &tool_args, cancel)
         }
         _ => {
             return Some(json!({
@@ -1233,7 +1234,7 @@ struct DagNode {
     done: AtomicBool,
     remaining_deps: AtomicUsize,
     dependents: Mutex<Vec<Arc<DagNode>>>,
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     cancel_id: Option<String>,
     pool_kind: PoolKind,
     req_count: usize,
@@ -1253,7 +1254,7 @@ impl DagNode {
             done: AtomicBool::new(false),
             remaining_deps: AtomicUsize::new(0),
             dependents: Mutex::new(Vec::new()),
-            cancelled: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
             cancel_id,
             pool_kind,
             req_count,
@@ -1337,14 +1338,14 @@ fn spawn_ready_node(
                             }
                             req
                         });
-                        handle_jsonrpc(&state, owned.as_ref().unwrap_or(item))
+                        handle_jsonrpc(&state, owned.as_ref().unwrap_or(item), Some(Arc::clone(&node.cancelled)))
                     })
                     .flatten()
                     .collect();
                 if !responses.is_empty() {
                     write_frame(&stdout, use_cl.load(Ordering::Relaxed), &Value::Array(responses));
                 }
-            } else if let Some(resp) = handle_jsonrpc(&state, &parsed) {
+            } else if let Some(resp) = handle_jsonrpc(&state, &parsed, Some(Arc::clone(&node.cancelled))) {
                 write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
             }
         }
@@ -1608,7 +1609,7 @@ fn main() {
             .unwrap_or(false);
 
         if is_fast_meta {
-            if let Some(resp) = handle_jsonrpc(&state, &parsed) {
+            if let Some(resp) = handle_jsonrpc(&state, &parsed, None) {
                 write_frame(&stdout, use_cl.load(Ordering::Relaxed), &resp);
             }
             continue;
@@ -1723,7 +1724,12 @@ fn main() {
                     if let Some(w) = path_last_write.get(k) {
                         w.add_dependent(&node);
                     }
-                    path_active_reads.entry(k.clone()).or_default().push(Arc::clone(&node));
+                    let list = path_active_reads.entry(k.clone()).or_default();
+                    // A hot path read in a loop accumulates finished nodes; release them as we go.
+                    if list.len() >= 64 {
+                        list.retain(|n| !n.is_done());
+                    }
+                    list.push(Arc::clone(&node));
                 }
                 all_active_reads.push(Arc::clone(&node));
             }

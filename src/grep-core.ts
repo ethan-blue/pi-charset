@@ -7,7 +7,7 @@ import { access, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
-import { findNearestConfig, resolveFileRule, type FoundConfig } from "./config";
+import { findNearestConfig, findNearestConfigSync, resolveFileRule, type FoundConfig } from "./config";
 import { classifyFileWithRaw } from "./encoding/classify";
 import { sameFileStamp, type FileStamp } from "./encoding/file-stamp";
 import { canEncodeAll, decodeToUtf8, isSingleByteEncoding, isStatefulEncoding, normalizeEncoding } from "./encoding/converter";
@@ -214,24 +214,29 @@ function canEncodeCaselessNonAscii(branch: string, enc: string): boolean {
   return caselessNonAscii.length === 0 || canEncodeAll(caselessNonAscii, enc);
 }
 
-export function buildEncodingPasses(found: FoundConfig | null, pattern: string, regex = false): string[] {
+export function buildEncodingPasses(found: FoundConfig | null, pattern: string, regex = false, ignoreCase = false): string[] {
   const passes = ["UTF-8"];
   const hasNonAscii = /[^\x00-\x7f]/.test(pattern);
   const literalBranches = extractLiteralBranches(pattern, !regex);
+  // ASCII k/s have non-ASCII simple-fold equivalents (U+212A, U+017F) that an ASCII-only byte pass misses.
+  const foldSensitive = ignoreCase && /[kKsS]/.test(pattern);
   // Plain ASCII words and pure-ASCII literal alternations (`foo|bar|baz`) are byte-identical across UTF-8 and
   // every CJK encoding (and ripgrep auto-detects UTF-16 BOM on the UTF-8 pass); non-ASCII lines are verified
   // against each file's decoded lines in `trusted()`.
-  if (literalBranches !== null && !hasNonAscii) return passes;
+  if (literalBranches !== null && !hasNonAscii && !foldSensitive) return passes;
+  // Only encodings that can represent the fold-equivalent characters can host a hidden match.
+  const foldOnly = !hasNonAscii && foldSensitive;
+  const foldChars = `${/[kK]/.test(pattern) ? "\u212A" : ""}${/[sS]/.test(pattern) ? "\u017F" : ""}`;
   if (!found) {
-    if (!hasNonAscii) {
+    if (!hasNonAscii && !foldSensitive) {
       // Actual regex with metacharacters (e.g. `TODO.*fix`) needs all zero-config CJK passes.
       passes.push(...ZERO_CONFIG_CJK);
       return passes;
     }
     for (const enc of ZERO_CONFIG_CJK) {
-      if (isEncodingPassPossible(pattern, enc, !regex)) passes.push(enc);
+      if (foldOnly ? canEncodeAll(foldChars, enc) : isEncodingPassPossible(pattern, enc, !regex)) passes.push(enc);
     }
-    if (passes.length === 1) passes.push(GB_SUPERSET);
+    if (passes.length === 1 && !foldOnly) passes.push(GB_SUPERSET);
     return passes;
   }
   const { config } = found;
@@ -257,6 +262,7 @@ export function buildEncodingPasses(found: FoundConfig | null, pattern: string, 
   const hasSuperset = declared.has(GB_SUPERSET);
   for (const enc of [...declared].sort()) {
     if (hasSuperset && GB_FAMILY.has(enc)) continue;
+    if (foldOnly && !canEncodeAll(foldChars, enc)) continue;
     passes.push(enc);
   }
   return passes;
@@ -389,7 +395,10 @@ function runRgPass(
   });
 }
 
-function ruleContextFor(abs: string, found: FoundConfig | null) {
+function ruleContextFor(abs: string, _root: FoundConfig | null) {
+  // The nearest configuration to the hit decides its decode policy: a nested .pi-charset.json overrides
+  // the search root's declaration for the files under it, exactly as read does for the same file.
+  const found = findNearestConfigSync(path.dirname(abs));
   if (!found) return null;
   const rule = resolveFileRule(abs, found);
   return {
@@ -429,7 +438,7 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
   try { isDir = (await stat(searchPath)).isDirectory(); } catch { return null; }
   const found = await findNearestConfig(isDir ? searchPath : path.dirname(searchPath));
 
-  const allPasses = buildEncodingPasses(found, input.pattern, !input.literal);
+  const allPasses = buildEncodingPasses(found, input.pattern, !input.literal, input.ignoreCase === true);
   const passes = allPasses.filter((enc) => isEncodingPassPossible(input.pattern, enc, input.literal));
   const effectiveLimit = Math.max(1, input.limit ?? DEFAULT_LIMIT);
   const filesOnly = input.filesOnly === true;
