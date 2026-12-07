@@ -34,7 +34,7 @@ import {
   unmappableDetails,
 } from "./encoding/converter";
 import { containsNul, invalidateClassifyCache, type Kind, type Verdict } from "./encoding/classify";
-import { sameFileStamp, stampFromStat, type FileStamp } from "./encoding/file-stamp";
+import { sameFileStamp, stampFromStat, toExactBigIntId, type FileStamp } from "./encoding/file-stamp";
 import { fastCanEncodeAll, fastDecodeDbcs, hasCombiningSequences, spliceEditedBytes } from "./encoding/fast-codec";
 import {
   detectLineEndingKind,
@@ -607,6 +607,12 @@ export interface WriteOutcome {
   readonly bytesOnDisk: number;
 }
 
+function assertSessionEpoch(scope: ReadScope, epoch: number): void {
+  if (scope.epoch !== epoch) {
+    throw new EditError("STALE_PLAN", "Session changed while write was pending. Re-read before writing.");
+  }
+}
+
 export async function writeFileDetailed(
   absPath: string,
   utf8content: string,
@@ -614,14 +620,30 @@ export async function writeFileDetailed(
   expectedVersion?: string,
   seam: WriteSeam = defaultWriteSeam,
   signal?: AbortSignal,
+  capturedEpoch?: number,
 ): Promise<WriteOutcome> {
-  const epoch = scope.epoch;
+  const epoch = capturedEpoch ?? scope.epoch;
+  checkEditAbort(signal);
+  assertSessionEpoch(scope, epoch);
   return withPathLock(absPath, () => writeEncodedLocked(absPath, utf8content, seam, scope, epoch, expectedVersion, signal), { signal });
 }
 
-async function writeEncoded(absPath: string, utf8content: string, seam: WriteSeam = defaultWriteSeam, scope = defaultReadScope): Promise<void> {
-  const epoch = scope.epoch;
-  await withPathLock(absPath, () => writeEncodedLocked(absPath, utf8content, seam, scope, epoch));
+async function writeEncoded(
+  absPath: string,
+  utf8content: string,
+  seam: WriteSeam = defaultWriteSeam,
+  scope = defaultReadScope,
+  opts?: { signal?: AbortSignal; epoch?: number; onOutcome?: (outcome: WriteOutcome) => void },
+): Promise<void> {
+  const epoch = opts?.epoch ?? scope.epoch;
+  checkEditAbort(opts?.signal);
+  assertSessionEpoch(scope, epoch);
+  const outcome = await withPathLock(
+    absPath,
+    () => writeEncodedLocked(absPath, utf8content, seam, scope, epoch, undefined, opts?.signal),
+    { signal: opts?.signal },
+  );
+  opts?.onOutcome?.(outcome);
 }
 
 async function writeEncodedLocked(
@@ -634,9 +656,12 @@ async function writeEncodedLocked(
   signal?: AbortSignal,
 ): Promise<WriteOutcome> {
   checkEditAbort(signal);
-  // Reject non-regular files (symlinks, FIFOs, sockets, directories, devices) before reading to avoid blocking or overwriting special files.
+  assertSessionEpoch(scope, epoch);
+  // Single preflight lstat + write-permission check shared with atomicReplace (eliminates one redundant adjacent lstat)
+  // and rejects non-regular, hardlinked, symlinked, or read-only targets before reading or taking the no-op path.
+  let preflightStat: { readonly dev: bigint; readonly ino: bigint; readonly mode: number } | null = null;
   try {
-    const lst = await lstat(absPath);
+    const lst = await lstat(absPath, { bigint: true });
     if (lst.isSymbolicLink()) throw symlinkError(absPath);
     if (!lst.isFile()) {
       throw new CharsetFault(`[UNSUPPORTED_FILE; not_applied] Refused to write non-regular file: ${absPath}`, {
@@ -648,7 +673,19 @@ async function writeEncodedLocked(
         actionHint: "Only regular text files may be written.",
       });
     }
-    if (lst.nlink > 1) throw hardLinkError(absPath, lst.nlink);
+    if (lst.nlink > 1n) throw hardLinkError(absPath, Number(lst.nlink));
+    await access(absPath, constants.W_OK);
+    if ((lst.mode & 0o222n) === 0n) {
+      throw new CharsetFault(`[PERMISSION_DENIED; not_applied] EACCES: Refused to write read-only file: ${absPath}`, {
+        code: "PERMISSION_DENIED",
+        category: "io",
+        phase: "validate",
+        outcome: "not_applied",
+        retryable: false,
+        actionHint: "Make the file writable before retrying.",
+      });
+    }
+    preflightStat = { dev: lst.dev, ino: lst.ino, mode: Number(lst.mode) };
   } catch (e) {
     if (!isNotFound(e)) throw e;
   }
@@ -742,12 +779,98 @@ async function writeEncodedLocked(
   const verify = plan.rule?.verifyWrite !== false;
   const existed = prevRaw !== null;
   checkEditAbort(signal);
+  assertSessionEpoch(scope, epoch);
+
+  // Validated no-op fast path: when an existing regular writable file already has exact byte parity after all
+  // expectedVersion, Gate 1/3, encoding, BOM, EOL, STALE_READ, cancellation, and session checks pass, re-verify
+  // live identity + bytes and return without replacement, mtime/inode churn, undo payload, or auto-commit.
+  // Missing files (including empty new files) always proceed to create the file on disk.
+  if (existed && prevRaw !== null && bytes.equals(prevRaw)) {
+    let liveStat: import("node:fs").BigIntStats;
+    try {
+      liveStat = await lstat(absPath, { bigint: true });
+    } catch {
+      throw new EditError("STALE_PLAN", `Target file disappeared while validating no-op write: ${absPath}`);
+    }
+    if (liveStat.isSymbolicLink()) throw symlinkError(absPath);
+    if (!liveStat.isFile()) {
+      throw new CharsetFault(`[UNSUPPORTED_FILE; not_applied] Refused to write non-regular file: ${absPath}`, {
+        code: "UNSUPPORTED_FILE",
+        category: "policy",
+        phase: "validate",
+        outcome: "not_applied",
+        retryable: false,
+        actionHint: "Only regular text files may be written.",
+      });
+    }
+    if (liveStat.nlink > 1n) throw hardLinkError(absPath, Number(liveStat.nlink));
+    await access(absPath, constants.W_OK);
+    if ((liveStat.mode & 0o222n) === 0n) {
+      throw new CharsetFault(`[PERMISSION_DENIED; not_applied] EACCES: Refused to write read-only file: ${absPath}`, {
+        code: "PERMISSION_DENIED",
+        category: "io",
+        phase: "validate",
+        outcome: "not_applied",
+        retryable: false,
+        actionHint: "Make the file writable before retrying.",
+      });
+    }
+    if (preflightStat && (liveStat.dev !== preflightStat.dev || liveStat.ino !== preflightStat.ino)) {
+      throw new EditError("STALE_PLAN", `Target file identity changed while validating no-op write: ${absPath}`);
+    }
+    const current = await readExistingOrNull(absPath);
+    if (current === null || !current.equals(prevRaw)) {
+      throw new CharsetFault(
+        resolveLocale(locale) === "en"
+          ? `[STALE_VERSION; not_applied] File changed externally while validating no-op write: ${absPath}. Re-read before retrying.`
+          : `[STALE_VERSION; not_applied] 验证无变更写入期间文件已被外部修改：${absPath}。请重新读取后再操作。`,
+        {
+          code: "STALE_VERSION",
+          category: "conflict",
+          phase: "validate",
+          outcome: "not_applied",
+          retryable: true,
+          actionHint: "Re-read using charset_read before retrying.",
+        },
+      );
+    }
+    checkEditAbort(signal);
+    assertSessionEpoch(scope, epoch);
+    const version = sha1(prevRaw);
+    if (scope.epoch === epoch) recordBaseline(scope, key, version);
+    return {
+      applied: false,
+      changed: false,
+      verified: true,
+      committed: false,
+      version,
+      encoding: g1.encoding,
+      bom: bomLen > 0,
+      eol: detectLineEndingKind(prevRaw, g1.encoding),
+      bytesOnDisk: prevRaw.length,
+    };
+  }
+
   try {
-    // Ensure parent directory exists ONLY after all validation gates (expectedVersion, Gate 3, Gate 1, STALE_READ, abort) pass.
+    // Ensure parent directory exists ONLY after all validation gates (expectedVersion, Gate 3, Gate 1, STALE_READ, abort, epoch) pass.
     if (!existed) await mkdir(path.dirname(absPath), { recursive: true });
     if (seam === defaultWriteSeam) {
-      await atomicReplace(absPath, bytes, prevRaw, undefined, signal);
+      await atomicReplace(
+        absPath,
+        bytes,
+        prevRaw,
+        undefined,
+        signal,
+        rename,
+        open,
+        {
+          preflightChecked: true,
+          preflightMode: preflightStat?.mode,
+          beforeRenameSync: () => assertSessionEpoch(scope, epoch),
+        },
+      );
     } else {
+      assertSessionEpoch(scope, epoch);
       await seam.writeBytes(absPath, bytes, prevRaw);
     }
   } catch (e) {
@@ -902,9 +1025,13 @@ export function makeReadOperations(
   };
 }
 
-export function makeWriteOperations(seam: WriteSeam = defaultWriteSeam, scope = defaultReadScope): WriteOperations {
+export function makeWriteOperations(
+  seam: WriteSeam = defaultWriteSeam,
+  scope = defaultReadScope,
+  opts?: { signal?: AbortSignal; epoch?: number; onOutcome?: (outcome: WriteOutcome) => void },
+): WriteOperations {
   return {
-    writeFile: (absPath, content) => writeEncoded(absPath, content, seam, scope),
+    writeFile: (absPath, content) => writeEncoded(absPath, content, seam, scope, opts),
     mkdir: (dir) => mkdir(dir, { recursive: true }).then(() => undefined),
   };
 }
@@ -933,6 +1060,15 @@ function temporaryWriteFailure(error: unknown, isEdit: boolean): unknown {
  * Standard OS filesystem rename cannot perform cross-process atomic CAS without specialized platform
  * locks; this re-check minimizes the TOCTOU race window but cannot guarantee absolute elimination.
  */
+export interface AtomicReplaceOptions {
+  /** True when the caller already validated lstat/regular/nlink/W_OK under the same lock immediately before calling. */
+  readonly preflightChecked?: boolean;
+  /** Existing POSIX file mode captured during the caller's preflight lstat. */
+  readonly preflightMode?: number;
+  /** Synchronous invariant check invoked immediately before each rename submission (including retries) with zero intervening awaits. */
+  readonly beforeRenameSync?: () => void;
+}
+
 export async function atomicReplace(
   absPath: string,
   bytes: Buffer,
@@ -941,29 +1077,42 @@ export async function atomicReplace(
   signal?: AbortSignal,
   renameFile = rename,
   openTemp = open,
+  opts?: AtomicReplaceOptions,
 ): Promise<void> {
-  let existingMode: number | undefined;
-  try {
-    const lst = await lstat(absPath);
-    if (lst.isSymbolicLink()) throw symlinkError(absPath);
-    if (!lst.isFile()) {
-      throw new CharsetFault(`[UNSUPPORTED_FILE; not_applied] Refused to replace non-regular file: ${absPath}`, {
-        code: "UNSUPPORTED_FILE",
-        category: "policy",
-        phase: "validate",
-        outcome: "not_applied",
-        retryable: false,
-        actionHint: "Only regular text files may be replaced.",
-      });
+  let existingMode: number | undefined = opts?.preflightMode;
+  if (!opts?.preflightChecked) {
+    try {
+      const lst = await lstat(absPath, { bigint: true });
+      if (lst.isSymbolicLink()) throw symlinkError(absPath);
+      if (!lst.isFile()) {
+        throw new CharsetFault(`[UNSUPPORTED_FILE; not_applied] Refused to replace non-regular file: ${absPath}`, {
+          code: "UNSUPPORTED_FILE",
+          category: "policy",
+          phase: "validate",
+          outcome: "not_applied",
+          retryable: false,
+          actionHint: "Only regular text files may be replaced.",
+        });
+      }
+      // The write path reports this before the replacement; the check stays here for any other caller.
+      if (lst.nlink > 1n) throw hardLinkError(absPath, Number(lst.nlink));
+      // POSIX rename checks directory permissions, not the destination's write
+      // bit. Respect the existing file's access policy before replacing it.
+      await access(absPath, constants.W_OK);
+      if ((lst.mode & 0o222n) === 0n) {
+        throw new CharsetFault(`[PERMISSION_DENIED; not_applied] EACCES: Refused to replace read-only file: ${absPath}`, {
+          code: "PERMISSION_DENIED",
+          category: "io",
+          phase: "validate",
+          outcome: "not_applied",
+          retryable: false,
+          actionHint: "Make the file writable before retrying.",
+        });
+      }
+      existingMode = Number(lst.mode);
+    } catch (e) {
+      if (!isNotFound(e)) throw e;
     }
-    // The write path reports this before the replacement; the check stays here for any other caller.
-    if (lst.nlink > 1) throw hardLinkError(absPath, lst.nlink);
-    // POSIX rename checks directory permissions, not the destination's write
-    // bit. Respect the existing file's access policy before replacing it.
-    await access(absPath, constants.W_OK);
-    existingMode = lst.mode;
-  } catch (e) {
-    if (!isNotFound(e)) throw e;
   }
 
   const tmp = `${absPath}.${randomBytes(6).toString("hex")}.pi-charset.tmp`;
@@ -980,7 +1129,11 @@ export async function atomicReplace(
       try {
         await fh.writeFile(bytes);
         if (existingMode !== undefined) await fh.chmod(existingMode & 0o7777);
-        await fh.sync();
+        // Temporary data sync stays enabled by default; the env flag is reserved exclusively for isolated
+        // benchmark subprocesses measuring sync cost (`test/perf/compare-write.mjs --experimental-skip-temp-sync`).
+        if (process.env.PI_CHARSET_EXPERIMENTAL_SKIP_TEMP_SYNC !== "1") {
+          await fh.sync();
+        }
       } finally {
         await fh.close();
       }
@@ -1012,7 +1165,9 @@ export async function atomicReplace(
           });
         }
       }
+      // Synchronous final check immediately before submitting rename (zero intervening awaits).
       checkEditAbort(signal);
+      opts?.beforeRenameSync?.();
       try {
         await renameFile(tmp, absPath);
         return;
@@ -1039,7 +1194,8 @@ export async function withPathLock<T>(
 
 export type FileIdentity = { readonly dev: number | bigint; readonly ino: number | bigint };
 const sameIdentity = (a: FileIdentity, b: FileIdentity) =>
-  BigInt(a.dev) === BigInt(b.dev) && BigInt(a.ino) === BigInt(b.ino);
+  toExactBigIntId(a.dev, "dev") === toExactBigIntId(b.dev, "dev") &&
+  toExactBigIntId(a.ino, "ino") === toExactBigIntId(b.ino, "ino");
 
 /**
  * Shared last-moment pre-unlink verification (used by patch delete, patch move, and undo of created files).
@@ -1423,7 +1579,11 @@ export async function commitPlanLocked(
     };
   }
   try {
-    await replace(abs, bytes, s.raw, guard, signal);
+    if (replace === atomicReplace) {
+      await atomicReplace(abs, bytes, s.raw, guard, signal, rename, open, { beforeRenameSync: checkEpochAndConfig });
+    } else {
+      await replace(abs, bytes, s.raw, guard, signal);
+    }
   } catch (error) {
     if (error instanceof EditError) throw error;
     throw new EditError("COMMIT_UNKNOWN", `Replacement did not report success. Re-read before retrying: ${String(error)}`, "unknown");

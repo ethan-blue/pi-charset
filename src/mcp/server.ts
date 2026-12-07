@@ -577,8 +577,11 @@ export function createMcpDispatcher(
       // Parent directory creation happens inside writeFileDetailed ONLY after expectedVersion + Gate 1/3 pass.
       const outcome = await writeFileDetailed(absPath, args.content, scope, expectedVersion, undefined, signal);
       const suffix = notesToSuffix(drainEncodingNotes(absPath));
+      const summary = !outcome.applied && !outcome.changed
+        ? `No changes made to ${pathArg} (${outcome.bytesOnDisk}B, ${outcome.encoding}, ${outcome.eol})${suffix}`
+        : `Successfully wrote ${pathArg} (${outcome.bytesOnDisk}B, ${outcome.encoding}, ${outcome.eol})${suffix}`;
       return {
-        text: `Successfully wrote ${pathArg} (${outcome.bytesOnDisk}B, ${outcome.encoding}, ${outcome.eol})${suffix}`,
+        text: summary,
         structuredContent: { ...outcome, path: absPath },
       };
     }
@@ -666,10 +669,12 @@ export function createMcpDispatcher(
         );
       }
       const res = await executeApplyPatch(baseCwd, args.patch, scope, signal);
+      const anyChanged = res.details.files.some((f) => f.action !== "unchanged");
       return {
         text: res.text,
         structuredContent: {
-          applied: true,
+          applied: anyChanged,
+          changed: anyChanged,
           verified: true,
           committed: res.details.committed ?? false,
           ...(res.details.commitSkippedReason ? { commitSkippedReason: res.details.commitSkippedReason } : {}),

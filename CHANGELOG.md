@@ -9,6 +9,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-07
+
+### Fixed & Optimized
+
+- **Full-Width 64-Bit `BigInt` Cache Identities (`src/encoding/file-stamp.ts`, `src/encoding/classify.ts`, `src/config.ts`, `src/operations.ts`)**: Kept `(dev, ino)` as exact `bigint` across classification, config, sibling-inference, and read caches (collecting `{ bigint: true }` stats everywhere and rejecting imprecise `> 2^53` numeric identities loudly), preventing adjacent high-inode collisions such as `1152921504606846976` vs `1152921504606846977`.
+- **Stale-Session Queued & Pre-Rename Write Guard (`src/operations.ts`, `src/index.ts`)**: Rejected writes whose session epoch was invalidated while queued or immediately before each `rename` submission (including retries, with zero intervening awaits) via `STALE_PLAN` (`not_applied`) without misreporting an already-submitted `rename` as unapplied.
+- **Single-File `wx` Cooperative Lock Interoperable with `v0.1.11` (`src/file-lock.ts`)**: Replaced directory+file lock claims with a single exclusive `open(claimPath, "wx", 0o600)` claim at the exact `v0.1.11` `<lockRoot>/<hash>.lock` path (preserving mutual exclusion with legacy `v0.1.11` processes), cached root creation while always re-validating live root type/ownership/permissions, closed claim FDs before callbacks, and verified full owner bytes + exact 64-bit `BigInt` `(dev, ino)` on release.
+- **Validated No-Op Write Fast Path & Accurate Pi/MCP Outcomes (`src/operations.ts`, `src/index.ts`, `src/mcp/server.ts`)**: Combined one adjacent duplicate preflight `lstat` (preserving `fh.sync()` and default Gate 2); returned `applied: false, changed: false, verified: true, committed: false` for byte-identical existing writes after all version/encoding/permission/identity/cancel/session checks pass (preserving `mtime`/`ino` and eliminating 100% of retained no-op undo bytes, while still creating missing empty files); isolated per-invocation Pi `write` outcomes + `AbortSignal` propagation across concurrent calls; distinguished pure no-op `charset_apply_patch` from moves/updates/adds/deletes.
+- **Windows NTFS ABBA Benchmark & Regression Suite (`test/review-write-hardening.test.ts`, `test/perf/compare-write.mjs`, `.github/workflows/write-performance.yml`)**: Verified on Windows `D:` NTFS (62 pooled raw samples per variant/workload vs `v0.1.11`): 32 KiB changed write **8.053 → 7.512 ms** (-6.7% p50, -11.4% p95), 1 MiB changed write **19.218 → 18.119 ms** (-5.7% p50), 32 KiB no-op **7.961 → 3.335 ms** (2.39× faster, undo bytes `1.18 MB → 0 B`), 1 MiB no-op **19.045 → 11.842 ms** (1.61× faster, undo bytes `33.55 MB → 0 B`).
+
 ## [0.1.11] - 2026-12-06
 
 ### Security & Reliability Hardening

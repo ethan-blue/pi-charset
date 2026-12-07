@@ -1,0 +1,87 @@
+name: Verified Write Performance
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_os:
+        description: "Runner OS matrix"
+        type: choice
+        default: "both"
+        options:
+          - windows
+          - ubuntu
+          - both
+      samples:
+        description: "Formal samples per process (pooled across 2 processes per variant)"
+        type: choice
+        default: "31"
+        options:
+          - "21"
+          - "31"
+          - "61"
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ inputs.target_os == 'both' && fromJson('["windows-latest","ubuntu-latest"]') || (inputs.target_os == 'windows' && fromJson('["windows-latest"]') || fromJson('["ubuntu-latest"]')) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+      - run: npm run build
+
+      - name: Prepare fixed v0.1.11 baseline worktree
+        shell: bash
+        run: |
+          BASE_COMMIT="2afc7a75e77a5fb67bcb7a3d74cf2be47d832546"
+          git worktree add --detach ../baseline "$BASE_COMMIT"
+          if diff -q package-lock.json ../baseline/package-lock.json >/dev/null; then
+            ln -s "$PWD/node_modules" ../baseline/node_modules || cp -R node_modules ../baseline/node_modules
+          else
+            (cd ../baseline && npm ci)
+          fi
+          (cd ../baseline && npm run build)
+
+      - name: Run ABBA verified write benchmark (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          node test/perf/compare-write.mjs \
+            --baseline ../baseline \
+            --candidate . \
+            --work-root ../bench-fixtures \
+            --out write-abba-ubuntu.json \
+            --samples "${{ inputs.samples }}" \
+            --warmup 5 \
+            --sizes 32768,1048576
+
+      - name: Run ABBA verified write benchmark (Windows NTFS)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          node test/perf/compare-write.mjs `
+            --baseline ..\baseline `
+            --candidate . `
+            --work-root ..\bench-fixtures `
+            --out write-abba-windows-ntfs.json `
+            --samples "${{ inputs.samples }}" `
+            --warmup 5 `
+            --sizes 32768,1048576 `
+            --require-ntfs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: write-abba-${{ matrix.os }}
+          path: write-abba-*.json

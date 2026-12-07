@@ -7,17 +7,18 @@
 所有写路径均通过 `withCooperativeFileLocks` 按规范化目标路径串行化：
 
 - **规范化锁键**：通过 `realpath` 解析最深已存在祖先目录并拼接剩余路径段，在 Windows 上统一大小写与路径分隔符，确保相对别名、大小写差异与目录符号链接映射到同一把锁。
-- **按用户隔离的锁目录**：锁目录位于当前用户的临时目录下 `<lockRoot>/<sha256(key)>.lock`（可通过 `PI_CHARSET_LOCK_DIR` 覆盖用于测试隔离）。
-- **原子获取**：通过 `mkdir(lockDir)` 原子创建锁目录并写入含随机 token、PID 与时间戳的 `owner.json`。
-- **绝不按时间盲目抢锁**：等待方在超时（默认 10 秒，可通过 `PI_CHARSET_LOCK_TIMEOUT_MS` 调整）后返回 `LOCK_BUSY`（`outcome: "not_applied"`），绝不因锁文件存在时间较长而强行删除。
-- **凭 token 校验释放**：释放锁前必须校验 `owner.json` 中的 token 与本调用完全一致，否则拒绝删除目录。
+- **按用户隔离的锁根与实时校验**：锁路径位于当前用户临时目录下 `<lockRoot>/<sha256(key)>.lock`（可通过 `PI_CHARSET_LOCK_DIR` 覆盖用于测试隔离）。仅缓存锁根目录创建，每次加锁前仍实时核对锁根目录的类型、属主与权限。
+- **与 `v0.1.11` 互操作的单文件 `wx` 占有**：通过 `open(claimPath, "wx", 0o600)` 争用与正式 `v0.1.11` 目录锁完全相同的 `<lockRoot>/<hash>.lock` 目录项，升级过渡期新旧进程严格互斥；写入 `{pid, token, createdAt}` 后采集 64 位 `BigInt` `(dev, ino)`，并在**进入业务回调前关闭文件描述符**，避免批量操作长期持有 FD。
+- **绝不按时间盲目抢锁**：等待方在超时（默认 10 秒，可通过 `PI_CHARSET_LOCK_TIMEOUT_MS` 调整）后返回 `LOCK_BUSY`（`outcome: "not_applied"`），绝不因存在时间较长而强行删除。
+- **完整字节 + 64 位身份校验释放**：释放前同时校验完整 `ownerBytes` 与精确 64 位 `BigInt` `(dev, ino)`，被替换的同内容 inode 绝不误删；意外清理失败保留现场并报告 `LOCK_INVARIANT_FAILED`（`outcome: "uncertain"`）。
 - **无死锁有序加锁**：多文件操作（`apply_patch`、`undoBatch`）按严格字典序一次性加锁；通过 `AsyncLocalStorage` 维护持锁栈，禁止递归重入或逆序嵌套加锁（触发 `LOCK_INVARIANT_FAILED`）。
 
 ### 明确的信任边界
 
-该锁串行化**同一操作系统用户下的多个协作 `pi-charset` 进程**（Pi、Codex、Antigravity、Claude Code、Cursor 或 CLI）。它**不能**阻止非协作外部编辑器（如记事本、IDE、`git checkout`）的并发写入；针对非协作写入者：
+该锁串行化**同一操作系统用户、共用同一稳定私有锁根的协作 `pi-charset` 进程**（Pi、Codex、Antigravity、Claude Code、Cursor 或 CLI；与正式 `v0.1.11` 目录锁互操作，不含无锁 `v0.1.10`）。它**不能**阻止非协作外部编辑器（如记事本、IDE、`git checkout`）的并发写入，也不提供跨文件崩溃原子事务或未经实测的断电目录重命名证明；针对非协作写入者与会话切换：
 
-- 落盘前字节复核与 Gate 2 写后校验会检测并发干扰。
+- 落盘前字节复核、每次 `rename` 提交前的同步会话 epoch 检查（已提交的 `rename` 绝不误报 `not_applied`）与 Gate 2 写后校验共同检测并发干扰与失效会话写入。
+- 无变更快速返回（`applied: false, changed: false, verified: true, committed: false`）仅在全部版本、Gate 1/3、权限、身份、取消与会话检查通过且文件已存在时生效，保持原 `mtime`/`ino` 且不占撤销日志；它不为外部先前的写入补做刷盘持久性屏障。
 - Gate 2 不一致时绝不盲目覆盖外部修改，而是保留磁盘现状并抛出 `WRITE_VERIFY_FAILED`（`applied: true, verified: false, outcome: "uncertain"`）。
 
 ## 2. 非普通文件拦截与删除前二次复核

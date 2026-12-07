@@ -1,11 +1,13 @@
 // Cooperative same-user cross-process file lock for pi-charset write/edit/patch/maintenance/undo critical sections.
 // - Resolves deepest existing ancestor via realpath so directory aliases share one canonical lock key even for new files.
 // - Acquires multi-file locks in strict sorted canonical-key order; rejects recursive and out-of-order nesting loudly.
-// - Uses atomic OS mkdir(lockDir) + owner token verification; NEVER steals locks blindly by age.
-// - Checks AbortSignal while waiting for contention and cleans up strictly owned locks in finally.
+// - Uses an atomic exclusive single-file `wx` claim at the exact v0.1.11 `<root>/<hash>.lock` path so legacy directory
+//   claims and new single-file claims mutually exclude one another during upgrades; NEVER steals locks blindly by age.
+// - Closes claim descriptors before invoking callbacks, checks AbortSignal while waiting, and verifies full owner bytes
+//   plus exact 64-bit BigInt (dev, ino) before unlinking on release.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, readFile, realpath, rmdir, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, realpath, unlink } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { CharsetFault } from "./faults";
@@ -14,6 +16,7 @@ import { normalizePathKey } from "./path-key";
 const DEFAULT_LOCK_TIMEOUT_MS = 10_000;
 const inProcessQueues = new Map<string, Promise<void>>();
 const heldLockStack = new AsyncLocalStorage<readonly string[]>();
+const ensuredLockRoots = new Set<string>();
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -67,10 +70,13 @@ export async function canonicalLockKey(absPath: string): Promise<string> {
   return normalizePathKey(await canonicalLockPath(absPath));
 }
 
+/** Exact claim path shared with official v0.1.11 directory claims so old and new processes mutually exclude. */
 export function lockDirPathForKey(canonicalKey: string): string {
   const hash = sha256Hex(canonicalKey).slice(0, 32);
   return path.join(getCrossProcessLockRoot(), `${hash}.lock`);
 }
+
+export const lockClaimPathForKey = lockDirPathForKey;
 
 interface LockOwnerRecord {
   readonly pid: number;
@@ -78,15 +84,74 @@ interface LockOwnerRecord {
   readonly createdAt: number;
 }
 
-async function acquireOsLockDir(
+interface HeldOsLock {
+  readonly claimPath: string;
+  readonly ownerBytes: Buffer;
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
+function validateTrustedLockRoot(root: string, st: import("node:fs").BigIntStats): void {
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new CharsetFault(`[LOCK_INVARIANT_FAILED; not_applied] Lock root is not a real directory: ${root}`, {
+      code: "LOCK_INVARIANT_FAILED",
+      category: "engine",
+      phase: "validate",
+      outcome: "not_applied",
+      retryable: false,
+      actionHint: "Verify PI_CHARSET_LOCK_DIR / temp lock root is a private directory owned by the current user.",
+    });
+  }
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && st.uid !== BigInt(process.getuid())) {
+      throw new CharsetFault(`[LOCK_INVARIANT_FAILED; not_applied] Lock root is not owned by the current user: ${root}`, {
+        code: "LOCK_INVARIANT_FAILED",
+        category: "engine",
+        phase: "validate",
+        outcome: "not_applied",
+        retryable: false,
+        actionHint: "Use a private lock directory owned by the current OS user.",
+      });
+    }
+    if ((st.mode & 0o002n) !== 0n) {
+      throw new CharsetFault(`[LOCK_INVARIANT_FAILED; not_applied] Lock root is world-writable: ${root}`, {
+        code: "LOCK_INVARIANT_FAILED",
+        category: "engine",
+        phase: "validate",
+        outcome: "not_applied",
+        retryable: false,
+        actionHint: "Restrict permissions on the lock root directory (e.g. chmod 700).",
+      });
+    }
+  }
+}
+
+/** Cache root directory creation while always re-validating the live root's type, ownership, and permissions. */
+async function ensureTrustedLockRoot(root: string): Promise<void> {
+  if (!ensuredLockRoots.has(root)) {
+    await mkdir(root, { recursive: true, mode: 0o700 });
+  }
+  let st: import("node:fs").BigIntStats;
+  try {
+    st = await lstat(root, { bigint: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    ensuredLockRoots.delete(root);
+    await mkdir(root, { recursive: true, mode: 0o700 });
+    st = await lstat(root, { bigint: true });
+  }
+  validateTrustedLockRoot(root, st);
+  ensuredLockRoots.add(root);
+}
+
+async function acquireOsLockClaim(
   canonicalKey: string,
   signal?: AbortSignal,
   timeoutMsOverride?: number,
-): Promise<{ lockDir: string; token: string }> {
+): Promise<HeldOsLock> {
   const root = getCrossProcessLockRoot();
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  const lockDir = lockDirPathForKey(canonicalKey);
-  const ownerFile = path.join(lockDir, "owner.json");
+  await ensureTrustedLockRoot(root);
+  const claimPath = lockClaimPathForKey(canonicalKey);
   const token = randomBytes(12).toString("hex");
   const timeoutMs = getLockTimeoutMs(timeoutMsOverride);
   const deadline = Date.now() + timeoutMs;
@@ -104,29 +169,57 @@ async function acquireOsLockDir(
       });
     }
     try {
-      await mkdir(lockDir, { mode: 0o700 });
+      // Single atomic exclusive file claim at `<root>/<hash>.lock` mutually excludes both new `wx` claims
+      // and legacy v0.1.11 `mkdir` claims at the exact same directory entry.
+      const fh = await open(claimPath, "wx", 0o600);
       const record: LockOwnerRecord = { pid: process.pid, token, createdAt: Date.now() };
+      const ownerBytes = Buffer.from(JSON.stringify(record), "utf8");
+      let dev = 0n;
+      let ino = 0n;
       try {
-        await writeFile(ownerFile, JSON.stringify(record), { encoding: "utf8", flag: "wx", mode: 0o600 });
-      } catch (writeErr) {
-        await rmdir(lockDir).catch(() => undefined);
-        throw writeErr;
+        await fh.writeFile(ownerBytes);
+        const st = await fh.stat({ bigint: true });
+        dev = st.dev;
+        ino = st.ino;
+      } catch (initErr) {
+        await fh.close().catch(() => undefined);
+        // Only clean up when we still see the exact file we just created.
+        try {
+          const cur = await lstat(claimPath, { bigint: true });
+          if (cur.isFile() && !cur.isSymbolicLink() && (ino === 0n || (cur.dev === dev && cur.ino === ino))) {
+            await unlink(claimPath).catch(() => undefined);
+          }
+        } catch { /* absent or inaccessible */ }
+        throw initErr;
       }
-      return { lockDir, token };
+      // Close the claim descriptor BEFORE entering callbacks so multi-file batches hold 0 open lock FDs.
+      await fh.close();
+      return { claimPath, ownerBytes, dev, ino };
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== "EEXIST") throw err;
+      if (code === "ENOENT") {
+        ensuredLockRoots.delete(root);
+        await ensureTrustedLockRoot(root);
+        continue;
+      }
+      if (code !== "EEXIST" && code !== "EISDIR" && code !== "EPERM") throw err;
+      // On Windows, opening a path that already exists as a legacy v0.1.11 lock directory can yield EPERM or EACCES;
+      // check whether the claim path exists before treating EPERM as contention.
+      if (code === "EPERM") {
+        const exists = await lstat(claimPath, { bigint: true }).then(() => true, () => false);
+        if (!exists) throw err;
+      }
       if (Date.now() >= deadline) {
         throw new CharsetFault(
-          `[LOCK_BUSY; not_applied] Timed out after ${timeoutMs}ms waiting for cooperative lock (${path.basename(lockDir)}). ` +
-            `Another pi-charset process may be writing, or a crashed process left a stale lock directory. Verify no active writer before removing ${lockDir}.`,
+          `[LOCK_BUSY; not_applied] Timed out after ${timeoutMs}ms waiting for cooperative lock (${path.basename(claimPath)}). ` +
+            `Another pi-charset process may be writing, or a crashed process left a stale lock claim. Verify no active writer before removing ${claimPath}.`,
           {
             code: "LOCK_BUSY",
             category: "conflict",
             phase: "validate",
             outcome: "not_applied",
             retryable: true,
-            actionHint: "Retry shortly; if a process was force-killed, verify no active writer and remove the lock directory manually.",
+            actionHint: "Retry shortly; if a process was force-killed, verify no active writer and remove the lock claim manually.",
           },
         );
       }
@@ -138,18 +231,57 @@ async function acquireOsLockDir(
   }
 }
 
-async function releaseOsLockDir(lockDir: string, token: string): Promise<void> {
-  const ownerFile = path.join(lockDir, "owner.json");
+async function releaseOsLockClaim(held: HeldOsLock): Promise<void> {
+  let st: import("node:fs").BigIntStats;
   try {
-    const raw = await readFile(ownerFile, "utf8");
-    const parsed = JSON.parse(raw) as Partial<LockOwnerRecord>;
-    // Only the recorded owner may release this lock directory; never delete an externally replaced lock.
-    if (parsed.token !== token) return;
+    st = await lstat(held.claimPath, { bigint: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    throw new CharsetFault(
+      `[LOCK_INVARIANT_FAILED; uncertain] Failed to inspect lock claim during release (preserved on disk): ${held.claimPath}`,
+      {
+        code: "LOCK_INVARIANT_FAILED",
+        category: "io",
+        phase: "commit",
+        outcome: "uncertain",
+        retryable: false,
+        applied: true,
+        verified: false,
+        actionHint: "Inspect the lock claim manually before retrying.",
+      },
+    );
+  }
+  // Verify BOTH exact BigInt (dev, ino) AND full owner bytes before unlinking so a replaced inode is never deleted.
+  if (!st.isFile() || st.isSymbolicLink() || st.dev !== held.dev || st.ino !== held.ino) {
+    return;
+  }
+  let raw: Buffer;
+  try {
+    raw = await readFile(held.claimPath);
   } catch {
     return;
   }
-  await unlink(ownerFile).catch(() => undefined);
-  await rmdir(lockDir).catch(() => undefined);
+  if (Buffer.compare(raw, held.ownerBytes) !== 0) {
+    return;
+  }
+  try {
+    await unlink(held.claimPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    throw new CharsetFault(
+      `[LOCK_INVARIANT_FAILED; uncertain] Failed to release lock claim (preserved on disk): ${held.claimPath} (${(err as Error).message})`,
+      {
+        code: "LOCK_INVARIANT_FAILED",
+        category: "io",
+        phase: "commit",
+        outcome: "uncertain",
+        retryable: false,
+        applied: true,
+        verified: false,
+        actionHint: "Verify no active writer and clean up the lock claim manually.",
+      },
+    );
+  }
 }
 
 function runInProcessQueue<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -200,7 +332,7 @@ export async function withCooperativeFileLocks<T>(
           phase: "validate",
           outcome: "not_applied",
           retryable: false,
-          actionHint: "Internal lock ordering invariant violated; report this issue.",
+          actionHint: "Acquire multi-path locks together via withCooperativeFileLocks in sorted order.",
         });
       }
     }
@@ -225,12 +357,23 @@ export async function withCooperativeFileLocks<T>(
     }
     const key = resolvedKeys[idx];
     return runInProcessQueue(key, async () => {
-      const held = await acquireOsLockDir(key, opts?.signal, opts?.timeoutMs);
+      const held = await acquireOsLockClaim(key, opts?.signal, opts?.timeoutMs);
+      let callbackErr: unknown;
+      let hasCallbackErr = false;
+      let result!: T;
       try {
-        return await acquireRecursive(idx + 1);
-      } finally {
-        await releaseOsLockDir(held.lockDir, held.token);
+        result = await acquireRecursive(idx + 1);
+      } catch (err) {
+        hasCallbackErr = true;
+        callbackErr = err;
       }
+      try {
+        await releaseOsLockClaim(held);
+      } catch (releaseErr) {
+        if (!hasCallbackErr) throw releaseErr;
+      }
+      if (hasCallbackErr) throw callbackErr;
+      return result;
     });
   };
 

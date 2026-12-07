@@ -14,6 +14,7 @@ import {
   createReadScope,
   clearReadBaselines,
   type ReadFileMeta,
+  type WriteOutcome,
 } from "./operations";
 import { createEncodingGrepDefinition } from "./grep";
 import { createCharsetEditDefinition, resolveEditPath, resolveReadPathCompat } from "./edit/tool";
@@ -213,8 +214,7 @@ export default function (pi: ExtensionAPI) {
       return comp!;
     },
   });
-  const writeOps = makeWriteOperations(undefined, scope);
-  const writeDef = createWriteToolDefinition(cwd, { operations: writeOps });
+  const writeDef = createWriteToolDefinition(cwd, { operations: makeWriteOperations(undefined, scope) });
   const writeParams = Type.Object({
     path: Type.String(),
     content: Type.String(),
@@ -229,9 +229,32 @@ export default function (pi: ExtensionAPI) {
     async execute(...args: Parameters<typeof writeDef.execute>) {
       const normalized = aliasFilePath(args[1]);
       const baseCwd = args[4]?.cwd || cwd;
-      const call = baseCwd === cwd ? writeDef : createWriteToolDefinition(baseCwd, { operations: writeOps });
+      const signal = args[2];
+      const epoch = scope.epoch;
+      let outcome: WriteOutcome | undefined;
+      const invocationOps = makeWriteOperations(undefined, scope, {
+        signal,
+        epoch,
+        onOutcome: (o) => { outcome = o; },
+      });
+      const call = createWriteToolDefinition(baseCwd, { operations: invocationOps });
       const callArgs = (normalized !== undefined ? [args[0], normalized, args[2], args[3], args[4]] : args) as Parameters<typeof writeDef.execute>;
-      return call.execute(...callArgs);
+      const result = await call.execute(...callArgs);
+      if (!outcome) return result;
+      const details = { ...(result.details && typeof result.details === "object" ? result.details : {}), charset: outcome };
+      if (!outcome.applied && !outcome.changed) {
+        const displayPath = typeof normalized?.path === "string" ? normalized.path : "";
+        const text = `No changes made to ${displayPath || "file"} (${outcome.bytesOnDisk}B, ${outcome.encoding}, ${outcome.eol}).`;
+        return {
+          ...result,
+          content: [{ type: "text" as const, text }],
+          details: details as unknown as typeof result.details,
+        };
+      }
+      return {
+        ...result,
+        details: details as unknown as typeof result.details,
+      };
     },
   });
   pi.registerTool(createCharsetEditDefinition(cwd, scope));

@@ -1,9 +1,9 @@
 // Unified stat-based file evidence shared across classify, config, sibling inference, decoded-read, and grep caches.
-// Comparing (dev, ino, size, mtimeMs, ctimeMs, plus nanosecond timestamps when available) catches same-millisecond rewrites and atomic inode replacements.
+// Keeps full-width 64-bit BigInt (dev, ino) identities so high NTFS/ext/XFS inode numbers never collide via IEEE-754 rounding.
 
 export interface FileStamp {
-  readonly dev: number;
-  readonly ino: number;
+  readonly dev: bigint;
+  readonly ino: bigint;
   readonly size: number;
   readonly mtimeMs: number;
   readonly ctimeMs: number;
@@ -21,10 +21,20 @@ export interface StatLike {
   readonly ctimeNs?: bigint;
 }
 
+/** Convert a stat dev/ino field to an exact BigInt; rejects imprecise (>2^53) numeric identities loudly. */
+export function toExactBigIntId(value: number | bigint | undefined, field: "dev" | "ino"): bigint {
+  if (value === undefined) return 0n;
+  if (typeof value === "bigint") return value;
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`Imprecise numeric ${field} identity (${value}); collect stats with { bigint: true }.`);
+  }
+  return BigInt(value);
+}
+
 export function stampFromStat(st: StatLike): FileStamp {
   return {
-    dev: Number(st.dev ?? 0),
-    ino: Number(st.ino ?? 0),
+    dev: toExactBigIntId(st.dev, "dev"),
+    ino: toExactBigIntId(st.ino, "ino"),
     size: Number(st.size),
     mtimeMs: Number(st.mtimeMs),
     ctimeMs: Number(st.ctimeMs ?? 0),
@@ -51,5 +61,5 @@ export function sameFileStamp(a: FileStamp, b: FileStamp): boolean {
 export function fileStampKey(st: FileStamp): string {
   const m = st.mtimeNs !== undefined ? st.mtimeNs.toString() : String(st.mtimeMs);
   const c = st.ctimeNs !== undefined ? st.ctimeNs.toString() : String(st.ctimeMs);
-  return `${st.dev}:${st.ino}:${st.size}:${m}:${c}`;
+  return `${st.dev.toString()}:${st.ino.toString()}:${st.size}:${m}:${c}`;
 }

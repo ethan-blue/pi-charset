@@ -1,6 +1,6 @@
 {
   "name": "pi-charset",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "description": "Encoding-aware read, write, edit, and grep extension for Pi",
   "type": "module",
   "license": "MIT",
@@ -34,8 +34,8 @@
     "node": ">=22.19.0"
   },
   "bin": {
-    "pi-charset": "./tools/pi-charset-cli.mjs",
-    "pi-charset-mcp": "./tools/pi-charset-mcp.mjs"
+    "pi-charset": "tools/pi-charset-cli.mjs",
+    "pi-charset-mcp": "tools/pi-charset-mcp.mjs"
   },
   "files": [
     "dist",

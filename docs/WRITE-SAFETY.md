@@ -7,17 +7,18 @@ This document defines the exact safety boundary and trust model for `pi-charset`
 All mutating entrypoints serialize per canonical target path through `withCooperativeFileLocks`:
 
 - **Canonical key**: Resolves the deepest existing ancestor via `realpath`, joins remaining non-existent path segments, and normalizes Windows case/separators so aliases (`a/../b`, mixed case on Windows, directory symlinks) map to one lock key.
-- **Per-user lock directory**: Each key maps to `<lockRoot>/<sha256(key)>.lock`, where `<lockRoot>` defaults to a per-user directory under `os.tmpdir()` (overridable via `PI_CHARSET_LOCK_DIR`).
-- **Atomic acquisition**: Acquires exclusively via `mkdir(lockDir)` and writes `owner.json` containing a cryptographic random token, PID, and timestamp.
-- **No blind stale-lock theft**: Waiting callers retry with bounded backoff until timeout (default 10s, overridable via `PI_CHARSET_LOCK_TIMEOUT_MS`) and then fail cleanly with `LOCK_BUSY` (`outcome: "not_applied"`). Existing lock directories are never stolen solely by age.
-- **Token-verified release**: Release removes `lockDir` only when `owner.json` still contains the caller's exact token.
+- **Per-user lock root with live validation**: Each key maps to `<lockRoot>/<sha256(key)>.lock`, where `<lockRoot>` defaults to a per-user directory under `os.tmpdir()` (overridable via `PI_CHARSET_LOCK_DIR`). Creation is cached per root, while the live root directory's type, ownership, and permissions are always re-validated before acquiring a claim.
+- **Single-file `wx` claim interoperable with `v0.1.11`**: Acquires exclusively via `open(claimPath, "wx", 0o600)` at the exact same `<lockRoot>/<hash>.lock` path used by `v0.1.11` directory claims, so legacy `v0.1.11` processes and newer processes mutually exclude one another during upgrades. Writes owner JSON (`pid`, `token`, `createdAt`), records the claim file's exact 64-bit `BigInt` `(dev, ino)`, and **closes the file descriptor before invoking the callback** so multi-file batches hold zero open lock FDs.
+- **No blind stale-lock theft**: Waiting callers retry with bounded backoff until timeout (default 10s, overridable via `PI_CHARSET_LOCK_TIMEOUT_MS`) and then fail cleanly with `LOCK_BUSY` (`outcome: "not_applied"`). Existing lock claims are never stolen solely by age.
+- **Identity- and byte-verified release**: Release unlinks `claimPath` only when live `lstat(..., { bigint: true })` matches exact `(dev, ino)` AND full `ownerBytes` match bit-for-bit. Unexpected cleanup failures preserve the on-disk claim and surface `LOCK_INVARIANT_FAILED` (`outcome: "uncertain"`).
 - **Deadlock-free ordering**: Multi-path operations (`apply_patch`, `undoBatch`) acquire locks in strict sorted canonical order. An `AsyncLocalStorage` lock stack rejects recursive re-entry or out-of-order nested locking with `LOCK_INVARIANT_FAILED`.
 
 ### Explicit Trust Boundary
 
-Cross-process locking serializes **cooperative `pi-charset` processes running as the same OS user** (Pi, Codex, Antigravity, Claude Code, Cursor, or CLI). It does **not** lock out non-cooperative external editors (`notepad`, `vim`, IDEs, `git checkout`). For non-cooperative writers:
+Cross-process locking serializes **cooperative `pi-charset` processes running as the same OS user** sharing the same stable private lock root (Pi, Codex, Antigravity, Claude Code, Cursor, or CLI; compatible with official `v0.1.11` directory claims, excluding unlocked `v0.1.10`). It does **not** lock out non-cooperative external editors (`notepad`, `vim`, IDEs, `git checkout`), nor does it provide crash-atomic multi-file transactions or power-loss guarantees across directory rename. For non-cooperative writers:
 
-- Pre-rename byte verification and Gate 2 post-write verification detect concurrent interference.
+- Pre-rename byte verification, synchronous session-epoch validation immediately before each `rename` submission (never misreporting an already-submitted `rename` as `not_applied`), and Gate 2 post-write verification detect concurrent interference.
+- Validated no-op writes (`applied: false, changed: false, verified: true, committed: false`) preserve `mtime`/`ino` and skip undo journaling only after all version, Gate 1/3, permission, identity, cancellation, and session-epoch checks pass; no-op success is not a durability barrier for earlier external writes.
 - Gate 2 mismatch always preserves on-disk state without rolling back over the external writer and throws `WRITE_VERIFY_FAILED` with `applied: true, verified: false, outcome: "uncertain"`.
 
 ## 2. Non-Regular File & Pre-Unlink Safety

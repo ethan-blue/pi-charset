@@ -8,6 +8,16 @@
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-07
+
+### 修复与性能优化
+
+- **全链路 64 位 `BigInt` 缓存文件身份（`src/encoding/file-stamp.ts`、`src/encoding/classify.ts`、`src/config.ts`、`src/operations.ts`）**：在分类、配置、同级推断与读取缓存中全程保留精确 `bigint` `(dev, ino)`（统一采集 `{ bigint: true }` 并显式拒绝超过 `2^53` 的不精确 `Number` 身份），彻底消除如 `1152921504606846976` 与 `1152921504606846977` 的高位 inode 缓存碰撞。
+- **失效会话排队与重命名前提交边界拦截（`src/operations.ts`、`src/index.ts`）**：当会话在写请求排队期间或每次 `rename` 提交前（含 Windows 重试，检查与 `rename` 之间无额外 `await`）被重置时，直接拒绝为 `STALE_PLAN`（`not_applied`）并保留外部新内容，且绝不将已提交的 `rename` 误报为未应用。
+- **与 `v0.1.11` 互操作的单文件 `wx` 协作锁（`src/file-lock.ts`）**：在正式 `v0.1.11` 相同的 `<lockRoot>/<hash>.lock` 路径上改用单文件 `open(..., "wx", 0o600)` 占有（新旧进程严格互斥），缓存锁根创建并每次实时核验根目录类型/属主/权限，进入业务回调前关闭 FD，释放前校验完整 owner 字节与 64 位 `BigInt` `(dev, ino)`。
+- **完整验证后的无变更快速返回与 Pi/MCP 逐调用准确结果（`src/operations.ts`、`src/index.ts`、`src/mcp/server.ts`）**：合并一次相邻重复初检 `lstat`（完整保留默认 `fh.sync()` 与 Gate 2）；已有文件在通过版本/编码/权限/身份/取消/会话全部校验且最终编码字节完全一致时返回 `applied: false, changed: false, verified: true, committed: false`（不改 `mtime`/`ino`、零撤销日志占用，空新文件仍真实创建）；隔离 Pi 并发写入结果并透传 `AbortSignal`；区分纯无变更 `charset_apply_patch` 与移动/更新/增删。
+- **Windows NTFS 合并原始样本 ABBA 驱动与专项回归套件（`test/review-write-hardening.test.ts`、`test/perf/compare-write.mjs`、`.github/workflows/write-performance.yml`）**：Windows `D:` NTFS 实测（每变体每场景 62 合并样本对比 `v0.1.11`）：32 KiB 实际改写 **8.053 → 7.512 ms**（p50 降 6.7%、p95 降 11.4%），1 MiB 实际改写 **19.218 → 18.119 ms**（p50 降 5.7%），32 KiB 无变更 **7.961 → 3.335 ms**（快 2.39×，撤销日志 `1.18 MB → 0 B`），1 MiB 无变更 **19.045 → 11.842 ms**（快 1.61×，撤销日志 `33.55 MB → 0 B`）。
+
 ## [0.1.11] - 2026-12-06
 
 ### 安全与可靠性加固

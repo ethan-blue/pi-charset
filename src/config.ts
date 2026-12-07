@@ -21,12 +21,12 @@ export const CONFIG_FILENAME = ".pi-charset.json";
 
 function resolveConfigPathSync(dir: string): { path: string; stamp: FileStamp } | null {
   const p = path.join(dir, CONFIG_FILENAME);
-  try { return { path: p, stamp: stampFromStat(statSync(p)) }; } catch { return null; }
+  try { return { path: p, stamp: stampFromStat(statSync(p, { bigint: true })) }; } catch { return null; }
 }
 
 async function resolveConfigPath(dir: string): Promise<{ path: string; stamp: FileStamp } | null> {
   const p = path.join(dir, CONFIG_FILENAME);
-  try { return { path: p, stamp: stampFromStat(await stat(p)) }; } catch { return null; }
+  try { return { path: p, stamp: stampFromStat(await stat(p, { bigint: true })) }; } catch { return null; }
 }
 
 export type ReadStrategy = "auto" | "config";
@@ -403,8 +403,8 @@ export function detectProjectHints(dir: string): ProjectHint[] {
   const key = normalizePathKey(absDir);
   const stamps: (FileStamp | null)[] = HINT_FILES.map((name) => {
     try {
-      const st = statSync(path.join(absDir, name));
-      return st.isFile() && st.size <= 256 * 1024 ? stampFromStat(st) : null;
+      const st = statSync(path.join(absDir, name), { bigint: true });
+      return st.isFile() && st.size <= 256n * 1024n ? stampFromStat(st) : null;
     } catch {
       return null;
     }
@@ -558,8 +558,8 @@ function inferFromSiblings(dir: string, targetExt: string, excludeBase: string):
       for (const f of selectSiblingEntries(entries, targetExt, excl)) {
         const abs = path.join(cur, f.name);
         try {
-          const st = statSync(abs);
-          if (st.size > 0 && st.size <= 256 * 1024) selected.push({ name: f.name, abs, stamp: stampFromStat(st) });
+          const st = statSync(abs, { bigint: true });
+          if (st.size > 0n && st.size <= 256n * 1024n) selected.push({ name: f.name, abs, stamp: stampFromStat(st) });
         } catch { /* unreadable sibling */ }
       }
       if (selected.length > 0) {
@@ -589,8 +589,8 @@ async function inferFromSiblingsAsync(dir: string, targetExt: string, excludeBas
       const statResults = await Promise.all(
         selectSiblingEntries(entries, targetExt, excl).map(async (f): Promise<SiblingCandidate | null> => {
           const abs = path.join(cur!, f.name);
-          const st = await stat(abs).catch(() => null);
-          return st && st.size > 0 && st.size <= 256 * 1024 ? { name: f.name, abs, stamp: stampFromStat(st) } : null;
+          const st = await stat(abs, { bigint: true }).catch(() => null);
+          return st && st.size > 0n && st.size <= 256n * 1024n ? { name: f.name, abs, stamp: stampFromStat(st) } : null;
         }),
       );
       const selected = statResults.filter((s): s is SiblingCandidate => s !== null);

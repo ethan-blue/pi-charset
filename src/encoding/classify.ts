@@ -433,7 +433,7 @@ export function classifyFileWithRaw(absPath: string, cfg: ClassifyConfig | null,
   const exhaustiveWanted = opts.exhaustive !== false;
   let stamp: FileStamp;
   try {
-    stamp = stampFromStat(statSync(absPath));
+    stamp = stampFromStat(statSync(absPath, { bigint: true }));
   } catch {
     return { verdict: classifyBuffer(Buffer.alloc(0), cfg, opts), raw: null, stamp: null };
   }

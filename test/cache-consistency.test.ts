@@ -110,7 +110,7 @@ describe("Unified FileStamp evidence & cross-cache invalidation", () => {
     // Verify classifyFileWithRaw returns raw bytes on cold miss and null on warm hit.
     const cold = classifyFileWithRaw(files[0], { sourceEncoding: "GBK" }, { exhaustive: false });
     expect(cold.raw).not.toBeNull();
-    expect(cold.stamp).toEqual(stampFromStat(statSync(files[0])));
+    expect(cold.stamp).toEqual(stampFromStat(statSync(files[0], { bigint: true })));
     const warm = classifyFileWithRaw(files[0], { sourceEncoding: "GBK" }, { exhaustive: false });
     expect(warm.raw).toBeNull();
 

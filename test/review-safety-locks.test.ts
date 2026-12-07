@@ -142,9 +142,9 @@ describe("Cross-process cooperative file locks & 2-OS-process concurrency", () =
       ).rejects.toThrow("boom");
       expect(existsSync(ldir)).toBe(false);
 
-      // Externally replaced owner token prevents blind deletion during release.
+      // Externally modified owner bytes in the claim file prevent blind deletion during release.
       await withCooperativeFileLocks([target], async () => {
-        writeFileSync(path.join(ldir, "owner.json"), JSON.stringify({ token: "someone-else" }), "utf8");
+        writeFileSync(ldir, JSON.stringify({ token: "someone-else" }), "utf8");
       });
       expect(existsSync(ldir)).toBe(true);
     } finally {
