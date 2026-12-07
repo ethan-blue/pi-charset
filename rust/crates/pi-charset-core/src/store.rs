@@ -367,10 +367,17 @@ impl CharsetStore {
         let key = normalize_path_key(abs_path);
         let cfg = self.find_config_hint(abs_path.parent().unwrap_or(abs_path));
 
-        // 1. Warm cache fast path (requires matching FileStamp AND effective config hint)
+        // 1. Warm cache fast path (requires matching FileStamp AND effective config hint), then a live-byte
+        // check: a same-length edit that restores mtime keeps the stamp but changes the bytes, and a reader
+        // must never be shown text that is no longer on disk. The read costs one syscall; the decode is
+        // reused only when the bytes really match.
         if let Some(hit) = self.cache.lock().get(&key).cloned() {
             if hit.stamp == stamp && hit.config_hint == cfg {
-                return Ok(hit);
+                match fs::read(abs_path) {
+                    Ok(live) if live == *hit.raw => return Ok(hit),
+                    Ok(_) => {}
+                    Err(e) => return Err(format!("[READ_FAILED; not_applied] Cannot read {}: {e}", abs_path.display())),
+                }
             }
         }
 
@@ -1331,6 +1338,14 @@ pub fn atomic_replace_with_retries(abs_path: &Path, bytes: &[u8]) -> Result<(), 
         .as_nanos();
     let tmp_path = dir.join(format!(".{base}.pi-charset.{}.{nonce}.tmp", std::process::id()));
 
+    // A replacement inherits the directory's default mode, not the target's; carry the original permission
+    // bits over so a 0750 script does not silently become 0644 (Node keeps them the same way).
+    #[cfg(unix)]
+    let original_mode: Option<u32> = fs::metadata(abs_path).ok().map(|m| {
+        use std::os::unix::fs::MetadataExt;
+        m.mode() & 0o7777
+    });
+
     {
         let mut f = OpenOptions::new()
             .write(true)
@@ -1342,6 +1357,11 @@ pub fn atomic_replace_with_retries(abs_path: &Path, bytes: &[u8]) -> Result<(), 
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("[TEMP_WRITE_FAILED; not_applied] Failed writing temp file: {e}"));
         }
+    }
+    #[cfg(unix)]
+    if let Some(mode) = original_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(mode));
     }
 
     let retry_ms = [0u64, 8, 16, 32, 64, 128];

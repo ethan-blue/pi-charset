@@ -331,3 +331,42 @@ fn apply_patch_preflight_is_all_or_nothing_blocks_existing_move_dest_and_ambiguo
     // 4. Default lock root is non-empty and deterministic
     assert!(!cross_process_lock_root().to_string_lossy().is_empty());
 }
+
+#[test]
+fn plain_read_is_fresh_after_a_same_length_external_edit_with_restored_mtime() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("pos.c");
+    fs::write(&path, b"int position = 100;\r\n").unwrap();
+    let store = CharsetStore::new();
+    let first = store.inspect_snapshot_cached(&path).unwrap();
+    assert!(first.text.contains("position = 100"));
+
+    // External edit of identical length with the original mtime restored: stamp matches, bytes do not.
+    let meta = fs::metadata(&path).unwrap();
+    fs::write(&path, b"int position = 200;\r\n").unwrap();
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(meta.modified().unwrap())).unwrap();
+    drop(file);
+
+    let second = store.inspect_snapshot_cached(&path).unwrap();
+    assert!(second.text.contains("position = 200"), "reader saw stale text: {}", second.text);
+    assert_ne!(second.sha1, first.sha1);
+    // A write with the stale version is still refused, and the live bytes stay.
+    let err = store.write_file_safe(&path, "int position = 300;\r\n", Some(&first.sha1), None, None, "write").unwrap_err();
+    assert!(err.contains("STALE_VERSION"), "{err}");
+    assert_eq!(fs::read(&path).unwrap(), b"int position = 200;\r\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn replacement_keeps_the_original_permission_bits() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("run.sh");
+    fs::write(&path, "echo one\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o750)).unwrap();
+    let store = CharsetStore::new();
+    store.write_file_safe(&path, "echo two\n", None, None, None, "write").unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o750);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "echo two\n");
+}

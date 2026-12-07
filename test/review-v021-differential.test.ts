@@ -3,7 +3,7 @@
 // built unless PI_CHARSET_REQUIRE_RUST=1 demands it.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -170,6 +170,32 @@ for (const backend of backends) {
       const strict = await client.call("charset_write", { path: path.join(dir, "c.c"), content: "// 🚀\n" });
       expect(strict.isError).toBe(true);
       expect(existsSync(path.join(dir, "c.c"))).toBe(false);
+    });
+
+    it("serves fresh text after a same-length external edit with a restored mtime, and still refuses the stale write", async () => {
+      const file = path.join(dir, "pos.c");
+      writeFileSync(file, "int position = 100;\r\n");
+      const first = await client.call("charset_read", { path: file, callerId: "reader" });
+      expect(first.structured.version).toMatch(/^[0-9a-f]{40}$/);
+      const stamp = statSync(file).mtime;
+      writeFileSync(file, "int position = 200;\r\n");
+      utimesSync(file, stamp, stamp);
+      const second = await client.call("charset_read", { path: file, callerId: "reader" });
+      expect(second.text).toContain("int position = 200;");
+      expect(second.structured.version).not.toBe(first.structured.version);
+      const stale = await client.call("charset_write", { path: file, content: "int position = 300;\r\n", expectedVersion: first.structured.version, callerId: "reader" });
+      expect(stale.isError).toBe(true);
+      expect(stale.text).toContain("STALE");
+      expect(readFileSync(file, "utf8")).toBe("int position = 200;\r\n");
+    });
+
+    it.skipIf(process.platform === "win32")("keeps the original POSIX permission bits across a replacement", async () => {
+      const file = path.join(dir, "run.sh");
+      writeFileSync(file, "echo one\n");
+      chmodSync(file, 0o750);
+      const r = await client.call("charset_write", { path: file, content: "echo two\n" });
+      expect(r.isError, r.text).toBe(false);
+      expect(statSync(file).mode & 0o777).toBe(0o750);
     });
 
     it("still honours the documented LLM coercions: JSON-string arrays and single-object edits", async () => {
