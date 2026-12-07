@@ -43,15 +43,27 @@ function encodingCompatible(actual, expected, normalizeEncoding) {
   return false;
 }
 
-function collectFiles(targetPath, acc) {
+function collectFiles(targetPath, acc, readErrors) {
   let st;
-  try { st = fs.lstatSync(targetPath); } catch { return; }
+  try {
+    st = fs.lstatSync(targetPath);
+  } catch (e) {
+    readErrors?.push({ absPath: targetPath, error: e });
+    return;
+  }
   if (st.isSymbolicLink()) return;
   if (st.isFile()) { acc.push(targetPath); return; }
   if (!st.isDirectory()) return;
-  for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+  let entries;
+  try {
+    entries = fs.readdirSync(targetPath, { withFileTypes: true });
+  } catch (e) {
+    readErrors?.push({ absPath: targetPath, error: e });
+    return;
+  }
+  for (const entry of entries) {
     if (SKIP_DIRS.has(entry.name) || entry.name === CONFIG_NAME) continue;
-    collectFiles(path.join(targetPath, entry.name), acc);
+    collectFiles(path.join(targetPath, entry.name), acc, readErrors);
   }
 }
 
@@ -231,6 +243,7 @@ async function runCheck(args, core) {
   let items = [];
   let baseDir = cwd;
   let stagedAttrs = new Map();
+  const violations = [];
   if (staged) {
     try {
       const res = gitStagedBlobs(cwd);
@@ -253,12 +266,20 @@ async function runCheck(args, core) {
   } else {
     const roots = targets.length ? targets : [cwd];
     const files = [];
-    for (const r of roots) collectFiles(r, files);
+    const readErrors = [];
+    for (const r of roots) collectFiles(r, files, readErrors);
     baseDir = targets.length === 1 && fs.existsSync(targets[0]) && fs.statSync(targets[0]).isDirectory() ? targets[0] : cwd;
     items = files.map((absPath) => ({ absPath, relPath: path.relative(baseDir, absPath).replace(/\\/g, "/") }));
+    for (const errItem of readErrors) {
+      violations.push({
+        file: path.relative(baseDir, errItem.absPath).replace(/\\/g, "/") || errItem.absPath,
+        code: "READ_FAILED",
+        unchecked: true,
+        message: `Unchecked path: failed to inspect/read (${errItem.error?.message ?? String(errItem.error)})`,
+      });
+    }
   }
 
-  const violations = [];
   let checked = 0;
   for (const item of items) {
     const abs = item.absPath;
@@ -293,7 +314,13 @@ async function runCheck(args, core) {
       buf = staged && item.oid
         ? gitBuffer(item.topLevel, ["cat-file", "blob", item.oid])
         : fs.readFileSync(abs);
-    } catch {
+    } catch (e) {
+      violations.push({
+        file: item.relPath,
+        code: "READ_FAILED",
+        unchecked: true,
+        message: `Unchecked file: failed to read ${staged ? "staged blob" : "file"} (${e?.message ?? String(e)})`,
+      });
       continue;
     }
 
@@ -627,6 +654,176 @@ async function runSetupCmd(args, core) {
   process.exit(out.ok ? 0 : 1);
 }
 
+function detectProjectMcpShadowing(workspaceDir) {
+  const roots = [path.resolve(workspaceDir)];
+  try {
+    const top = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: workspaceDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (top) {
+      const absTop = path.resolve(top);
+      if (!roots.some((r) => r.toLowerCase() === absTop.toLowerCase())) roots.push(absTop);
+    }
+  } catch { /* not a git repo */ }
+
+  const candidates = [];
+  for (const root of roots) {
+    candidates.push(
+      { client: "agy", path: path.join(root, ".agents", "mcp_config.json") },
+      { client: "agy", path: path.join(root, ".agents", "config", "mcp_config.json") },
+    );
+  }
+
+  const findings = [];
+  for (const c of candidates) {
+    if (!fs.existsSync(c.path)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(c.path, "utf8"));
+      const servers = parsed && typeof parsed === "object" ? parsed.mcpServers : null;
+      if (servers && typeof servers === "object" && Object.prototype.hasOwnProperty.call(servers, "pi-charset")) {
+        findings.push({
+          client: c.client,
+          path: c.path,
+          shadowsGlobal: true,
+          detail: 'Defines mcpServers["pi-charset"], which shadows user-level AGY mcp_config.json.',
+        });
+      }
+    } catch (e) {
+      findings.push({
+        client: c.client,
+        path: c.path,
+        shadowsGlobal: false,
+        parseError: e instanceof Error ? e.message : String(e),
+        detail: "Project .agents MCP config exists but could not be parsed as JSON.",
+      });
+    }
+  }
+  return findings;
+}
+
+function buildHookConfigTemplate(client) {
+  const c = (client || "").toLowerCase();
+  if (c === "codex") {
+    return {
+      client: "codex",
+      readOnlyReference: true,
+      targetFile: ".codex/hooks.json (or ~/.codex/hooks.json)",
+      officialBoundaries: [
+        "Codex hooks only run in trusted projects; pi-charset never alters Codex trust state or overwrites user hooks.",
+        "External Node hook commands incur ~80ms+ process startup; keep hooks scoped to write/commit boundaries rather than every read.",
+        "Pair with `pi-charset install-hook` so Git pre-commit enforces fail-closed encoding/EOL checks on staged blobs.",
+      ],
+      snippet: {
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Bash",
+              hooks: [
+                {
+                  type: "command",
+                  command: "pi-charset check --staged --json",
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+  }
+  if (c === "claude") {
+    return {
+      client: "claude",
+      readOnlyReference: true,
+      targetFile: ".claude/settings.json (or ~/.claude/settings.json)",
+      officialBoundaries: [
+        "Claude Code PreToolUse hooks exit 2 (or return permissionDecision: 'deny') to block native Edit/Write/MultiEdit calls; confirm failure-mode flags (`onFailure`) against your installed Claude Code version.",
+        "This starter guard checks full-file bytes for invalid UTF-8, UTF-8/UTF-16 BOM, or CRLF; pure-ASCII files in legacy repos still rely on MCP tools and `pi-charset install-hook`.",
+        "External Node hook commands incur ~80ms+ process startup; never forge expectedVersion by reading live disk inside a hook.",
+      ],
+      snippet: {
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "Write|Edit|MultiEdit",
+              hooks: [
+                {
+                  type: "command",
+                  command:
+                    'node -e "const fs=require(\'fs\');const d=JSON.parse(fs.readFileSync(0,\'utf8\'));const p=d.tool_input?.file_path||d.tool_input?.path;if(p&&fs.existsSync(p)){const b=fs.readFileSync(p);const hasBom=(b.length>=3&&b[0]===0xef&&b[1]===0xbb&&b[2]===0xbf)||(b.length>=2&&((b[0]===0xff&&b[1]===0xfe)||(b[0]===0xfe&&b[1]===0xff)));const hasCrlf=b.includes(0x0d);const badUtf8=b.some(x=>x>0x7f)&&Buffer.from(b.toString(\'utf8\'),\'utf8\').compare(b)!==0;if(hasBom||hasCrlf||badUtf8){console.error(\'[pi-charset] Non-UTF-8/BOM/CRLF file detected; use charset_read / charset_edit / charset_write MCP tools.\');process.exit(2);}}"',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+  }
+  if (c === "agy" || c === "antigravity") {
+    return {
+      client: "agy",
+      readOnlyReference: true,
+      targetFile: ".agents/hooks.json (project) or ~/.gemini/antigravity/settings.json (user)",
+      officialBoundaries: [
+        "Project-level .agents/mcp_config.json or .agents/config/mcp_config.json shallowly overrides user-level mcpServers['pi-charset']; run `pi-charset doctor` to detect shadowing.",
+        "This starter guard checks full-file bytes for invalid UTF-8, UTF-8/UTF-16 BOM, or CRLF; pure-ASCII files in legacy repos still rely on MCP tools and `pi-charset install-hook`.",
+        "Antigravity command hooks spawn an external process per trigger (~80ms+ for Node); keep hooks focused on non-UTF-8 write guards or commit gates.",
+        "Only 3 core MCP tools (charset_read, charset_edit, charset_grep) set antigravity/alwaysLoad: true; all 7 tools remain stably discoverable.",
+      ],
+      snippet: {
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "write_to_file|replace_file_content|multi_replace_file_content",
+              hooks: [
+                {
+                  type: "command",
+                  command:
+                    'node -e "const fs=require(\'fs\');const d=JSON.parse(fs.readFileSync(0,\'utf8\'));const p=d.tool_input?.TargetFile||d.tool_input?.path;if(p&&fs.existsSync(p)){const b=fs.readFileSync(p);const hasBom=(b.length>=3&&b[0]===0xef&&b[1]===0xbb&&b[2]===0xbf)||(b.length>=2&&((b[0]===0xff&&b[1]===0xfe)||(b[0]===0xfe&&b[1]===0xff)));const hasCrlf=b.includes(0x0d);const badUtf8=b.some(x=>x>0x7f)&&Buffer.from(b.toString(\'utf8\'),\'utf8\').compare(b)!==0;if(hasBom||hasCrlf||badUtf8){console.error(\'[pi-charset] Non-UTF-8/BOM/CRLF file detected; use charset_read / charset_edit / charset_write MCP tools.\');process.exit(2);}}"',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+  }
+  return null;
+}
+
+function runHookConfig(args) {
+  let client = "";
+  let jsonOut = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--help" || a === "-h") {
+      console.log("Usage: pi-charset hook-config --client <codex|claude|agy> [--json]");
+      process.exit(0);
+    } else if (a === "--client") {
+      client = requireVal(args, a, i);
+      i++;
+    } else if (a === "--json") jsonOut = true;
+    else failArg(`Unknown option for hook-config: ${a}`);
+  }
+  if (!client) failArg("Missing required --client <codex|claude|agy>.");
+  const tpl = buildHookConfigTemplate(client);
+  if (!tpl) failArg(`Unsupported --client "${client}". Expected codex, claude, or agy.`);
+  if (jsonOut) {
+    console.log(JSON.stringify(tpl, null, 2));
+    process.exit(0);
+  }
+  console.log([
+    `# pi-charset read-only host hook reference (${tpl.client})`,
+    `# Target file: ${tpl.targetFile}`,
+    `# NOTE: This command does NOT modify any host config file.`,
+    ...tpl.officialBoundaries.map((b) => `# - ${b}`),
+    "",
+    JSON.stringify(tpl.snippet, null, 2),
+  ].join("\n"));
+  process.exit(0);
+}
+
 async function runDoctor(args, core) {
   let jsonOut = false;
   let fix = false;
@@ -667,6 +864,18 @@ async function runDoctor(args, core) {
     gitHook = { inGitRepo: true, hooksDir, customHooksPath, preCommitState };
   } catch { /* not a git repo */ }
 
+  const projectShadowing = detectProjectMcpShadowing(targetDir);
+  const registeredClients = clients.filter((c) => c.status === "registered").map((c) => c.id);
+  const protectionLayers = {
+    mcpRegistered: registeredClients.length > 0,
+    mcpRegisteredClients: registeredClients,
+    mcpHandshakeVerified: smoke.ok,
+    gitPreCommitEnforced: gitHook.preCommitState === "enforced_managed",
+    nativeToolGuard: "not_enforced_by_mcp",
+    nativeToolGuardNote:
+      "MCP registration and isolated handshake verification do not intercept host native read/edit/write/shell tools; use host hooks (`pi-charset hook-config --client <codex|claude|agy>`) and/or `pi-charset install-hook`.",
+  };
+
   const payload = {
     version: core.PLUGIN_VERSION,
     node: nodeReq.current,
@@ -677,6 +886,7 @@ async function runDoctor(args, core) {
     ripgrep: rg,
     gitHook,
     projectHints: hints,
+    projectShadowing,
     mcpSmoke: smoke,
     clients: clients.map((c) => ({
       ...c,
@@ -689,10 +899,11 @@ async function runDoctor(args, core) {
       incidentCount: incidents.length,
       networkUpload: false,
     },
+    protectionLayers,
     protectionSummary:
       gitHook.preCommitState === "enforced_managed"
-        ? "MCP registered + Git pre-commit staged-blob gate active"
-        : "MCP only (native client tools require host rules/hooks or `pi-charset install-hook`)",
+        ? "MCP registered + Git pre-commit staged-blob gate active (native host tools still require host hooks)"
+        : "MCP only (native host tools are NOT intercepted by MCP; use `pi-charset hook-config` and/or `pi-charset install-hook`)",
   };
 
   if (jsonOut) {
@@ -708,10 +919,17 @@ async function runDoctor(args, core) {
       `ripgrep:     ${payload.ripgrep ?? "NOT FOUND (grep will fail or fall back)"}`,
       `MCP smoke:   ${smoke.ok ? `OK — ${smoke.detail}` : `FAILED — ${smoke.detail}`}`,
       `Git hook:    ${gitHook.inGitRepo ? `${gitHook.hooksDir}${gitHook.customHooksPath ? ` (core.hooksPath=${gitHook.customHooksPath})` : ""} [${gitHook.preCommitState}]` : "not a git repository"}`,
+      ...(projectShadowing.length
+        ? [
+            `Shadowing:   WARNING — ${projectShadowing.length} project .agents MCP config(s) detected:`,
+            ...projectShadowing.map((s) => `  - [${s.client}] ${s.path} — ${s.detail}`),
+          ]
+        : []),
       `Clients:`,
       ...payload.clients.map((c) => `  - ${c.label.padEnd(16)} ${c.status.padEnd(19)} ${c.detail}`),
       ...(repaired.length ? [`Repaired:`, ...repaired.map((r) => `  - ${r.label}: ${r.action} (${r.detail})`)] : []),
       `Diagnostics: ${payload.diagnostics.enabled ? `local only (${payload.diagnostics.incidentCount} record(s) at ${payload.diagnostics.stateRoot})` : "disabled"}`,
+      `Layers:      mcpRegistered=${protectionLayers.mcpRegistered} | mcpHandshake=${protectionLayers.mcpHandshakeVerified} | gitPreCommit=${protectionLayers.gitPreCommitEnforced} | nativeToolGuard=${protectionLayers.nativeToolGuard}`,
       `Protection:  ${payload.protectionSummary}`,
       `Hints:       ${hints.length ? hints.map((h) => `${h.source}(${h.detail})`).join("; ") : "none"}`,
     ].join("\n"),
@@ -771,6 +989,7 @@ if (!cmd || cmd === "--help" || cmd === "-h") {
     "  pi-charset doctor [dir] [--json] [--fix]",
     "  pi-charset check [--staged | --diff <ref> | <paths...>] [--encoding <enc>] [--eol CRLF|LF] [--prefer-legacy] [--strict-eol] [--json]",
     "  pi-charset install-hook [--encoding <enc>] [--eol CRLF|LF] [--prefer-legacy] [--strict-eol] [--force]",
+    "  pi-charset hook-config --client <codex|claude|agy> [--json]",
     "  pi-charset mcp-config [--client codex|antigravity|cursor|windsurf|claude|generic] [--local] [--cwd <dir>] [...]",
     "  pi-charset feedback <list | preview <fp> | issue-url <fp> | prune | clear>",
     "  pi-charset explain <file>",
@@ -786,6 +1005,7 @@ if (cmd === "--version" || cmd === "-v") {
 }
 
 if (cmd === "install-hook") runInstallHook(rest);
+else if (cmd === "hook-config") runHookConfig(rest);
 else if (cmd === "mcp-config") runMcpConfig(rest);
 else if (cmd === "scan") {
   try {

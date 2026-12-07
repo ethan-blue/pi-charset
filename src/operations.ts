@@ -78,13 +78,48 @@ export function leadingBomLength(raw: Buffer, encoding: string): number {
  */
 export interface ReadScope {
   readonly baselines: Map<string, string>;
+  /** Per-caller SHA-1 read receipts keyed by callerId -> canonicalPath -> sha1. */
+  readonly callerBaselines?: Map<string, Map<string, string>>;
   epoch: number;
 }
-export const createReadScope = (): ReadScope => ({ baselines: new Map(), epoch: 0 });
+export const createReadScope = (): ReadScope => ({
+  baselines: new Map(),
+  callerBaselines: new Map(),
+  epoch: 0,
+});
 const defaultReadScope = createReadScope();
+
+function normalizeCallerId(callerId?: string): string | undefined {
+  if (typeof callerId !== "string") return undefined;
+  const trimmed = callerId.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
 
 function recordBaseline(scope: ReadScope, key: string, hash: string): void {
   scope.baselines.set(key, hash);
+}
+
+/** Record a per-caller read receipt so concurrent callers sharing one MCP process cannot mask each other's writes. */
+export function recordCallerBaseline(scope: ReadScope, callerId: string | undefined, key: string, hash: string): void {
+  const id = normalizeCallerId(callerId);
+  if (!id || !scope.callerBaselines) return;
+  let map = scope.callerBaselines.get(id);
+  if (!map) {
+    map = new Map();
+    scope.callerBaselines.set(id, map);
+  }
+  map.set(key, hash);
+}
+
+/**
+ * Look up the observed SHA-1 baseline for a canonical path.
+ * When `callerId` is supplied, inspect ONLY that caller's own receipt map so another caller's write
+ * never silently refreshes this caller's observed baseline.
+ */
+export function lookupObservedBaseline(scope: ReadScope, key: string, callerId?: string): string | undefined {
+  const id = normalizeCallerId(callerId);
+  if (id) return scope.callerBaselines?.get(id)?.get(key);
+  return scope.baselines.get(key);
 }
 
 /** Canonical identity of a path (parent realpath plus name, case-folded on Windows); shared by the undo journal. */
@@ -99,6 +134,7 @@ export async function rememberObserved(absPath: string, bytes: Buffer, scope: Re
 
 export function clearReadBaselines(scope = defaultReadScope): void {
   scope.baselines.clear();
+  scope.callerBaselines?.clear();
   scope.epoch++;
   clearDecodedReadCache();
 }
@@ -621,11 +657,16 @@ export async function writeFileDetailed(
   seam: WriteSeam = defaultWriteSeam,
   signal?: AbortSignal,
   capturedEpoch?: number,
+  callerId?: string,
 ): Promise<WriteOutcome> {
   const epoch = capturedEpoch ?? scope.epoch;
   checkEditAbort(signal);
   assertSessionEpoch(scope, epoch);
-  return withPathLock(absPath, () => writeEncodedLocked(absPath, utf8content, seam, scope, epoch, expectedVersion, signal), { signal });
+  return withPathLock(
+    absPath,
+    () => writeEncodedLocked(absPath, utf8content, seam, scope, epoch, expectedVersion, signal, callerId),
+    { signal },
+  );
 }
 
 async function writeEncoded(
@@ -654,6 +695,7 @@ async function writeEncodedLocked(
   epoch: number,
   expectedVersion?: string,
   signal?: AbortSignal,
+  callerId?: string,
 ): Promise<WriteOutcome> {
   checkEditAbort(signal);
   assertSessionEpoch(scope, epoch);
@@ -740,7 +782,7 @@ async function writeEncodedLocked(
   const { bytes, text, bomLen, provenLossless } = encodeForWrite(plan, g1.encoding, g1.text, absPath, prevRaw);
 
   if (expectedVersion === undefined) {
-    const remembered = scope.baselines.get(key);
+    const remembered = lookupObservedBaseline(scope, key, callerId);
     if (remembered !== undefined) {
       if (prevRaw === null) {
         throw new CharsetFault(
@@ -837,7 +879,10 @@ async function writeEncodedLocked(
     checkEditAbort(signal);
     assertSessionEpoch(scope, epoch);
     const version = sha1(prevRaw);
-    if (scope.epoch === epoch) recordBaseline(scope, key, version);
+    if (scope.epoch === epoch) {
+      recordBaseline(scope, key, version);
+      recordCallerBaseline(scope, callerId, key, version);
+    }
     return {
       applied: false,
       changed: false,
@@ -925,7 +970,7 @@ async function writeEncodedLocked(
     }
   }
   const commitRes = await autoCommit(absPath, plan.rule, "write", (note) => pushEncodingNote(absPath, note));
-  afterWrite(absPath, bytes, scope, key, epoch);
+  afterWrite(absPath, bytes, scope, key, epoch, callerId);
   return {
     applied: true,
     changed: prevRaw === null || !prevRaw.equals(bytes),
@@ -1005,11 +1050,25 @@ async function warmCacheAfterWrite(
   } catch { /* Non-fatal: cache simply stays cold on stat error. */ }
 }
 
-export function afterWrite(absPath: string, written: Buffer | null, scope: ReadScope, key: string, epoch: number): void {
+export function afterWrite(
+  absPath: string,
+  written: Buffer | null,
+  scope: ReadScope,
+  key: string,
+  epoch: number,
+  callerId?: string,
+): void {
   invalidatePathCaches(absPath);
   if (scope.epoch === epoch) {
-    if (written === null) scope.baselines.delete(key);
-    else recordBaseline(scope, key, sha1(written));
+    const normCaller = normalizeCallerId(callerId);
+    if (written === null) {
+      scope.baselines.delete(key);
+      if (normCaller) scope.callerBaselines?.get(normCaller)?.delete(key);
+    } else {
+      const hash = sha1(written);
+      recordBaseline(scope, key, hash);
+      if (normCaller) recordCallerBaseline(scope, normCaller, key, hash);
+    }
   }
 }
 
@@ -1243,6 +1302,7 @@ export interface FileSnapshot {
   readonly identity: FileIdentity;
   readonly verdict: Verdict;
   readonly explicitVersion?: boolean;
+  readonly callerId?: string;
 }
 
 function assertEditableFile(st: Stats, absPath: string): void {
@@ -1262,7 +1322,13 @@ function decodeExact(bytes: Buffer, encoding: string): string {
   return iconv.decode(bytes, encoding, { stripBOM: false });
 }
 
-export async function loadSnapshot(absPath: string, scope: ReadScope, expectedVersion?: string): Promise<FileSnapshot> {
+export async function loadSnapshot(
+  absPath: string,
+  scope: ReadScope,
+  expectedVersion?: string,
+  callerId?: string,
+): Promise<FileSnapshot> {
+  const normCaller = normalizeCallerId(callerId);
   const resolved = await canonicalTarget(absPath);
   const key = normalizePathKey(resolved);
   let raw: Buffer;
@@ -1311,7 +1377,7 @@ export async function loadSnapshot(absPath: string, scope: ReadScope, expectedVe
     }
   } catch (error) {
     if (error instanceof EditError) throw error;
-    if (isNotFound(error) && scope.baselines.has(key)) {
+    if (isNotFound(error) && lookupObservedBaseline(scope, key, normCaller) !== undefined) {
       throw new EditError("STALE_READ", `Previously read file is missing: ${absPath}. Re-read it before editing.`);
     }
     throw new EditError(isNotFound(error) ? "NOT_FOUND" : "UNSUPPORTED_FILE", `Cannot open ${absPath}: ${String(error)}`);
@@ -1325,7 +1391,7 @@ export async function loadSnapshot(absPath: string, scope: ReadScope, expectedVe
       );
     }
   } else {
-    const observed = scope.baselines.get(key);
+    const observed = lookupObservedBaseline(scope, key, normCaller);
     if (observed !== undefined && observed !== version) {
       throw new EditError("STALE_READ", `File changed after the last read: ${absPath}. Re-read it before editing.`);
     }
@@ -1387,6 +1453,7 @@ export async function loadSnapshot(absPath: string, scope: ReadScope, expectedVe
     verdict: plan.verdict,
     identity,
     ...(expectedVersion !== undefined ? { explicitVersion: true } : {}),
+    ...(normCaller ? { callerId: normCaller } : {}),
   };
 }
 
@@ -1404,8 +1471,9 @@ export async function prepareEditWithPlan(
   planner: (before: string) => PlannedText,
   scope: ReadScope,
   expectedVersion?: string,
+  callerId?: string,
 ) {
-  const snapshot = await loadSnapshot(absPath, scope, expectedVersion);
+  const snapshot = await loadSnapshot(absPath, scope, expectedVersion, callerId);
   return prepareEditOutput(snapshot, planner(snapshot.text));
 }
 
@@ -1556,7 +1624,7 @@ export async function commitPlanLocked(
     }
     checkEpochAndConfig();
     if (!s.explicitVersion) {
-      const observed = scope.baselines.get(s.key);
+      const observed = lookupObservedBaseline(scope, s.key, s.callerId);
       if (observed !== undefined && observed !== s.version) throw new EditError("STALE_READ", "Observed source version changed.");
     }
     checkEditAbort(signal);
@@ -1597,7 +1665,7 @@ export async function commitPlanLocked(
   const commitRes = skipAutoCommit
     ? { committed: false }
     : await autoCommit(abs, s.rule, "edit", (note) => pushEncodingNote(abs, note));
-  afterWrite(abs, bytes, scope, s.key, epoch);
+  afterWrite(abs, bytes, scope, s.key, epoch, s.callerId);
   if (bytes.length >= 64 * 1024 && s.verdict.kind !== "ascii") {
     await warmCacheAfterWrite(abs, s.key, bytes, plan.after, s.encoding, s.bomLength, s.rule, s.verdict);
   }

@@ -64,10 +64,22 @@ export function compactRangeDiff(plan: PlannedText): string {
   return out.join("\n");
 }
 
-async function assertPathAbsent(absPath: string): Promise<void> {
+export interface ExecuteApplyPatchOptions {
+  /** Optional map of target file paths (relative to cwd or absolute) to expected SHA-1 versions (or "absent" for new targets). */
+  readonly expectedVersions?: Readonly<Record<string, string>>;
+  /** Optional logical caller identifier for per-caller read-receipt isolation on a shared MCP dispatcher. */
+  readonly callerId?: string;
+}
+
+async function assertPathAbsent(absPath: string, expectAbsentConflict = false): Promise<void> {
   try {
     await lstat(absPath);
-    throw new EditError("INVALID_INPUT", `Destination path already exists: ${absPath}`);
+    throw new EditError(
+      expectAbsentConflict ? "STALE_READ" : "INVALID_INPUT",
+      expectAbsentConflict
+        ? `Expected absent file, but target already exists: ${absPath}. Re-read before retrying.`
+        : `Destination path already exists: ${absPath}`,
+    );
   } catch (e) {
     if (e instanceof EditError) throw e;
     if ((e as { code?: string })?.code !== "ENOENT") {
@@ -92,9 +104,25 @@ export async function executeApplyPatch(
   scope: ReadScope,
   signal?: AbortSignal,
   formatDiff: (displayPath: string, plan: PlannedText) => string = (_p, plan) => compactRangeDiff(plan),
+  opts?: ExecuteApplyPatchOptions,
 ): Promise<{ text: string; details: ApplyPatchDetails }> {
   checkEditAbort(signal);
   const rawOps = parseMultiFilePatch(patchText);
+  const expectedByKey = new Map<string, string>();
+  if (opts?.expectedVersions) {
+    for (const [rawKey, rawVer] of Object.entries(opts.expectedVersions)) {
+      if (typeof rawVer !== "string" || !rawVer.trim()) {
+        throw new EditError("INVALID_INPUT", `expectedVersions[${rawKey}] must be a non-empty SHA-1 string or "absent".`);
+      }
+      const canon = await canonicalKey(resolveEditPath(rawKey, cwd));
+      const trimmed = rawVer.trim();
+      const prev = expectedByKey.get(canon);
+      if (prev !== undefined && prev !== trimmed) {
+        throw new EditError("INVALID_INPUT", `Conflicting expectedVersions entries resolve to the same path: ${rawKey}`);
+      }
+      expectedByKey.set(canon, trimmed);
+    }
+  }
   const resolvedPaths: string[] = [];
   const resolvedOps = rawOps.map((op) => {
     const absPath = resolveEditPath(op.path, cwd);
@@ -129,24 +157,34 @@ export async function executeApplyPatch(
     for (const { op, absPath, destAbsPath } of resolvedOps) {
       checkEditAbort(signal);
       try {
+        const key = await canonicalKey(absPath);
+        const expectedVer = expectedByKey.get(key);
         if (op.type === "add") {
-          await assertPathAbsent(absPath);
+          if (expectedVer !== undefined && expectedVer !== "absent") {
+            throw new EditError("STALE_READ", `Expected version ${expectedVer} does not match absent target ${absPath}.`);
+          }
+          await assertPathAbsent(absPath, expectedVer === "absent");
           const prepared = await prepareNewFileWrite(absPath, op.content);
-          staged.push({ kind: "add", displayPath: op.path, absPath, key: await canonicalKey(absPath), prepared });
+          staged.push({ kind: "add", displayPath: op.path, absPath, key, prepared });
         } else if (op.type === "delete") {
-          const snapshot = await loadSnapshot(absPath, scope);
+          const snapshot = await loadSnapshot(absPath, scope, expectedVer, opts?.callerId);
           staged.push({ kind: "delete", displayPath: op.path, absPath: snapshot.absPath, snapshot });
         } else if (destAbsPath) {
-          await assertPathAbsent(destAbsPath);
-          const prepared = await prepareEditWithPlan(absPath, plannerForPatchOp(op), scope);
+          const destKey = await canonicalKey(destAbsPath);
+          const destExpectedVer = expectedByKey.get(destKey);
+          if (destExpectedVer !== undefined && destExpectedVer !== "absent") {
+            throw new EditError("STALE_READ", `Expected version ${destExpectedVer} does not match absent destination ${destAbsPath}.`);
+          }
+          await assertPathAbsent(destAbsPath, destExpectedVer === "absent");
+          const prepared = await prepareEditWithPlan(absPath, plannerForPatchOp(op), scope, expectedVer, opts?.callerId);
           const diff = formatDiff(op.moveTo!, prepared.plan);
           staged.push({
             kind: "move", displayPath: op.path, moveToDisplay: op.moveTo!,
-            absPath: prepared.snapshot.absPath, destAbsPath, destKey: await canonicalKey(destAbsPath),
+            absPath: prepared.snapshot.absPath, destAbsPath, destKey,
             prepared, diff, isHashline: !!op.hashlines,
           });
         } else {
-          const prepared = await prepareEditWithPlan(absPath, plannerForPatchOp(op), scope);
+          const prepared = await prepareEditWithPlan(absPath, plannerForPatchOp(op), scope, expectedVer, opts?.callerId);
           const diff = formatDiff(op.path, prepared.plan);
           staged.push({ kind: "update", displayPath: op.path, absPath: prepared.snapshot.absPath, prepared, diff, isHashline: !!op.hashlines });
         }
@@ -207,7 +245,7 @@ export async function executeApplyPatch(
             if (problem) throw new EditError("VERIFY_FAILED", `Post-write verification failed for ${item.displayPath}: ${problem}`, "unknown");
           }
           trackCommit(plan.rule, item.absPath);
-          afterWrite(item.absPath, bytes, scope, item.key, epoch);
+          afterWrite(item.absPath, bytes, scope, item.key, epoch, opts?.callerId);
           results.push({ action: "added", path: item.displayPath });
           summaryLines.push(`A ${item.displayPath}`);
         } else if (item.kind === "delete") {
@@ -217,7 +255,7 @@ export async function executeApplyPatch(
           await recordWrite(item.absPath, item.snapshot.raw, null, "delete", batchId);
           committedLabels.push(`D ${item.displayPath}`);
           trackCommit(item.snapshot.rule, item.absPath);
-          afterWrite(item.absPath, null, scope, item.snapshot.key, epoch);
+          afterWrite(item.absPath, null, scope, item.snapshot.key, epoch, opts?.callerId);
           results.push({ action: "deleted", path: item.displayPath });
           summaryLines.push(`D ${item.displayPath}`);
         } else {
@@ -233,7 +271,7 @@ export async function executeApplyPatch(
             if (!written?.equals(bytes)) throw new EditError("VERIFY_FAILED", `Post-write verification failed for moved destination ${item.moveToDisplay}.`, "unknown");
           }
           await recordWrite(item.destAbsPath, null, bytes, "add", batchId);
-          afterWrite(item.destAbsPath, bytes, scope, item.destKey, epoch);
+          afterWrite(item.destAbsPath, bytes, scope, item.destKey, epoch, opts?.callerId);
           const destLabelIdx = committedLabels.length;
           committedLabels.push(`A ${item.moveToDisplay}`);
           // Re-verify source identity, regular-file type, permissions, and exact bytes immediately before unlinking.
@@ -251,7 +289,7 @@ export async function executeApplyPatch(
           await recordWrite(item.absPath, snapshot.raw, null, "delete", batchId);
           committedLabels[destLabelIdx] = `R ${item.displayPath} -> ${item.moveToDisplay}`;
           trackCommit(snapshot.rule, item.absPath, item.destAbsPath);
-          afterWrite(item.absPath, null, scope, snapshot.key, epoch);
+          afterWrite(item.absPath, null, scope, snapshot.key, epoch, opts?.callerId);
           results.push({ action: "moved", path: item.displayPath, movedTo: item.moveToDisplay, diff: item.diff });
           if (item.isHashline && item.prepared.plan.changed) {
             const upd = formatUpdatedHashlines(item.prepared.plan, 8, 400);

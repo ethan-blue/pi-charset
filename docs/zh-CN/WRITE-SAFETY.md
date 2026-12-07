@@ -39,8 +39,12 @@ POSIX 与 NTFS 均不提供跨多个文件的硬件级原子事务。当 `apply_
 
 ## 4. MCP 协议与安装器安全
 
-- **取消与准入控制**：`startMcpStdioServer` 在入队瞬间即登记 `AbortController`（永不取消 `initialize`），将 `signal` 透传到所有写/改/维护/撤销路径；拒绝重复活跃请求 ID（`-32600`）且不覆盖原请求取消权；按 batch 成员数（`<= 64`）与总字节数（`<= 32 MiB`）限流，超限通知零响应。
-- **工具注解准确性**：写/改/补丁/修复工具均声明 `destructiveHint: true`；只读工具声明 `readOnlyHint: true, destructiveHint: false`。
+- **MCP 协议与多 Agent 并发版本绑定**：
+  - **取消与准入控制**：`startMcpStdioServer` 在入队瞬间即登记 `AbortController`（永不取消 `initialize`），将 `signal` 透传到所有写/改/维护/撤销路径；拒绝重复活跃请求 ID（`-32600`）且不覆盖原请求取消权；按 batch 成员数（`<= 64`）与总字节数（`<= 32 MiB`）限流，超限通知零响应。
+  - **按调用方隔离的读回执与多文件 `expectedVersions`**：`charset_read` 返回结构化 `readReceipt`（`{ path, version, callerId? }`）并在 `ReadScope.callerBaselines` 中按 `callerId` 独立维护基线，确保共享同一 MCP 进程的另一逻辑 Agent 写入后不会静默刷新当前调用方的基线；`charset_apply_patch` 支持逐文件 `expectedVersions`（SHA-1 或 `"absent"`）与 `callerId`，在预检阶段全量校验，任一冲突零文件改动。
+  - **三态路由判定（`src/routing.ts`）**：`evaluateEncodingRoute` 基于完整文件字节与项目规则返回 `native_safe`、`protected_required` 或 `insufficient_evidence`（绝不做定长前缀嗅探），确保 4 KiB/64 KiB ASCII 前缀 + GBK 尾注释、`preferSourceOverUtf8` 下的 `0xC2 0xA9` 双重合法序列，以及 GBK/CRLF 仓库中的纯 ASCII/空/新建文件均稳定走受保护路径。
+  - **CLI 失败关闭与 `doctor` 三层防护拆分**：`pi-charset check` 遇到不可读或缺失路径时记录 `READ_FAILED`（`unchecked: true`）并以退出码 `1` 失败关闭；`pi-charset doctor` 检测 AGY 项目级 `.agents` 配置覆盖并拆分输出 `protectionLayers`（`mcpRegistered`、`mcpHandshakeVerified`、`gitPreCommitEnforced`、`nativeToolGuard: "not_enforced_by_mcp"`）。
+  - **工具注解准确性**：写/改/补丁/修复工具均声明 `destructiveHint: true`；只读工具声明 `readOnlyHint: true, destructiveHint: false`。
 - **宿主安装器（`src/setup/adapters.ts`）**：
   - JSON 配置合并仅更新 `command`/`args`，完整保留未知字段（`env`/`cwd`/`timeout`/权限/附加参数），拒绝畸形或远程 URL 配置项。
   - Codex TOML 外科式更新仅修改 `command`/`args`，默认继承宿主审批策略（不再自动注入 `default_tools_approval_mode = "approve"`），正确跳过三引号多行字符串并尊重 `CODEX_HOME`，拒绝重复/内联/点号键/远程 URL 写法。

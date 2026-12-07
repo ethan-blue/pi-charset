@@ -31,6 +31,7 @@ import {
   createReadScope,
   makeReadOperations,
   prepareEditWithPlan,
+  recordCallerBaseline,
   withPathLock,
   writeFileDetailed,
   type ReadFileMeta,
@@ -47,10 +48,8 @@ const MAX_PENDING_BYTES = 32 * 1024 * 1024;
 const MAX_CONCURRENT_READS = 8;
 const READ_ONLY_TOOLS = new Set(["charset_read", "charset_grep", "charset_check"]);
 const MCP_INSTRUCTIONS =
-  "pi-charset-mcp works out-of-the-box with zero configuration (no .pi-charset.json needed). " +
-  "Use charset_read, charset_edit, charset_apply_patch, charset_write, charset_grep, charset_check, and charset_fix " +
-  "for all text file operations to preserve exact encodings (GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8), BOM, and CRLF/LF line endings. " +
-  "When multiple agents share a workspace, pass the `version` returned by charset_read as `expectedVersion` to charset_write/charset_edit.";
+  "Zero-config encoding-safe file tools (no .pi-charset.json needed): preserve GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8, BOM, and CRLF/LF. " +
+  "Pass charset_read's version as expectedVersion (or expectedVersions in charset_apply_patch) and optional callerId in multi-agent sessions.";
 
 class InputValidationError extends CharsetFault {
   constructor(message: string) {
@@ -180,6 +179,21 @@ interface ToolCallOutcome {
   structuredContent?: Record<string, unknown>;
 }
 
+function coerceStringRecord(val: unknown, key: string): Record<string, string> | undefined {
+  if (val === undefined) return undefined;
+  if (!val || typeof val !== "object" || Array.isArray(val)) {
+    throw new InputValidationError(`"${key}" must be an object mapping file paths to SHA-1 version strings (or "absent").`);
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (typeof v !== "string") {
+      throw new InputValidationError(`"${key}[${k}]" must be a string (received ${typeof v}).`);
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
 const HASHLINE_ITEM_SCHEMA = {
   type: "object",
   additionalProperties: false,
@@ -187,7 +201,7 @@ const HASHLINE_ITEM_SCHEMA = {
   properties: {
     op: { type: "string", enum: ["replace", "delete", "insert_after", "insert_before"] },
     start: { type: "string", description: "Start anchor (<line>:<2-hex>) for replace/delete." },
-    end: { type: "string", description: "Optional inclusive end anchor (<line>:<2-hex>) for multi-line replace/delete." },
+    end: { type: "string", description: "Inclusive end anchor (<line>:<2-hex>)." },
     anchor: { type: "string", description: "Anchor (<line>:<2-hex>) for insert_after/insert_before." },
     content: { type: "string", description: "Replacement or inserted text." },
   },
@@ -197,7 +211,7 @@ export const MCP_TOOLS = [
   {
     name: "charset_read",
     description:
-      "Read a text file preserving exact encoding/BOM/EOL (GBK, GB18030, Big5, Shift_JIS, EUC-KR, UTF-16, UTF-8) and return its SHA-1 version for safe edits. Supports outline=true, ranges=[[start,end],...], offset/limit, and hashlines=true. Output is strictly bounded.",
+      "Read text preserving encoding/BOM/EOL (GBK/GB18030/Big5/Shift_JIS/EUC-KR/UTF-16/UTF-8); returns SHA-1 version and readReceipt. Bounded output; supports outline, ranges, offset/limit, hashlines.",
     annotations: {
       title: "Read File (Encoding-Safe)",
       readOnlyHint: true,
@@ -210,25 +224,26 @@ export const MCP_TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        path: { type: "string", description: "Target file path (required unless file_path is given)." },
-        file_path: { type: "string", description: "Alias for path." },
+        path: { type: "string", description: "File path (or file_path)." },
+        file_path: { type: "string", description: "Path alias." },
         offset: { type: "number", description: "1-based start line." },
-        limit: { type: "number", description: "Maximum lines to read." },
+        limit: { type: "number", description: "Max lines." },
         ranges: {
           type: "array",
           items: { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 },
-          description: "Disjoint 1-based inclusive [[start, end], ...] line slices.",
+          description: "Disjoint 1-based inclusive [[start, end], ...] slices.",
         },
-        outline: { type: "boolean", description: "Return symbol outline with <line>:<2-hex>| anchors and [..endLine] ranges." },
-        hashlines: { type: "boolean", description: "Prefix lines with <line>:<2-hex>| Hashline anchors." },
-        cwd: { type: "string", description: "Optional workspace root override for relative paths." },
+        outline: { type: "boolean", description: "Symbol outline with <line>:<2-hex>| anchors." },
+        hashlines: { type: "boolean", description: "Prefix lines with <line>:<2-hex>| anchors." },
+        callerId: { type: "string", description: "Logical caller ID for per-caller read-receipt isolation." },
+        cwd: { type: "string", description: "Workspace root override." },
       },
     },
   },
   {
     name: "charset_write",
     description:
-      "Write a file through pi-charset's Gate 1/2/3 safety pipeline (preserves existing encoding/BOM/EOL or inherits sibling/config encoding, atomic temp-file replace with Windows lock retries, SHA-1 baseline & optional expectedVersion check, and session undo).",
+      "Write text via Gate 1/2/3 (preserves encoding/BOM/EOL or inherits sibling/config, atomic replace, SHA-1/expectedVersion/callerId guard, undo).",
     annotations: {
       title: "Write File (Encoding-Safe)",
       readOnlyHint: false,
@@ -241,21 +256,19 @@ export const MCP_TOOLS = [
       additionalProperties: false,
       required: ["content"],
       properties: {
-        path: { type: "string", description: "Target file path (required unless file_path is given)." },
-        file_path: { type: "string", description: "Alias for path." },
-        content: { type: "string", description: "Full UTF-8 text content to encode and write safely." },
-        expectedVersion: {
-          type: "string",
-          description: "Optional SHA-1 version from a prior read/write/edit (or 'absent' to assert new file) for multi-agent concurrency.",
-        },
-        cwd: { type: "string", description: "Optional workspace root override." },
+        path: { type: "string", description: "File path (or file_path)." },
+        file_path: { type: "string", description: "Path alias." },
+        content: { type: "string", description: "UTF-8 text to encode and write." },
+        expectedVersion: { type: "string", description: "Expected SHA-1 from prior read/write/edit, or 'absent' for new file." },
+        callerId: { type: "string", description: "Logical caller ID for per-caller read-receipt isolation." },
+        cwd: { type: "string", description: "Workspace root override." },
       },
     },
   },
   {
     name: "charset_edit",
     description:
-      "Edit a file atomically while preserving its exact encoding, BOM, line endings, and untouched bytes. Supply exactly one of: edits ([{oldText, newText}]), hashlines (anchored replace/delete/insert_after/insert_before), patch (unified/Codex/Aider diff), or wholeFile.",
+      "Atomic encoding/BOM/EOL-preserving edit. Pass exactly one of: edits ([{oldText, newText}]), hashlines, patch (unified/Codex/Aider), or wholeFile.",
     annotations: {
       title: "Edit File (Encoding-Safe)",
       readOnlyHint: false,
@@ -268,8 +281,8 @@ export const MCP_TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        path: { type: "string", description: "Target file path (required unless file_path is given)." },
-        file_path: { type: "string", description: "Alias for path." },
+        path: { type: "string", description: "File path (or file_path)." },
+        file_path: { type: "string", description: "Path alias." },
         edits: {
           type: "array",
           items: {
@@ -283,22 +296,20 @@ export const MCP_TOOLS = [
         hashlines: {
           type: "array",
           items: HASHLINE_ITEM_SCHEMA,
-          description: "Content-addressed Hashline ops ({op:'replace'|'delete'|'insert_after'|'insert_before', ...}).",
+          description: "Anchored Hashline ops (replace|delete|insert_after|insert_before).",
         },
-        patch: { type: "string", description: "Single-file unified diff, Codex patch, or Aider SEARCH/REPLACE block." },
-        wholeFile: { type: "string", description: "Complete replacement text for the file." },
-        expectedVersion: {
-          type: "string",
-          description: "Optional SHA-1 version from a prior read/write/edit for multi-agent optimistic concurrency.",
-        },
-        cwd: { type: "string", description: "Optional workspace root override." },
+        patch: { type: "string", description: "Single-file unified, Codex, or Aider diff." },
+        wholeFile: { type: "string", description: "Full replacement text." },
+        expectedVersion: { type: "string", description: "Expected SHA-1 from prior read/write/edit." },
+        callerId: { type: "string", description: "Logical caller ID for per-caller read-receipt isolation." },
+        cwd: { type: "string", description: "Workspace root override." },
       },
     },
   },
   {
     name: "charset_apply_patch",
     description:
-      "Pre-validate and apply a multi-file patch (Codex `*** Begin Patch` with Update/Hashline/Add/Delete/Move, Aider multi-file SEARCH/REPLACE, or unified `diff --git`) across mixed GBK/UTF-8 files with deadlock-free path locking and batch undo.",
+      "Pre-validate and apply multi-file patch (Codex `*** Begin Patch`, Aider SEARCH/REPLACE, or `diff --git`) with path locks, per-file expectedVersions/callerId checks, and batch undo.",
     annotations: {
       title: "Apply Multi-File Patch (Encoding-Safe)",
       readOnlyHint: false,
@@ -312,14 +323,20 @@ export const MCP_TOOLS = [
       required: ["patch"],
       properties: {
         patch: { type: "string", description: "Multi-file patch text." },
-        cwd: { type: "string", description: "Optional workspace root override." },
+        expectedVersions: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          description: "Map of target path to expected SHA-1 (or 'absent' for new files).",
+        },
+        callerId: { type: "string", description: "Logical caller ID for per-caller read-receipt isolation." },
+        cwd: { type: "string", description: "Workspace root override." },
       },
     },
   },
   {
     name: "charset_grep",
     description:
-      "Search files across UTF-8, GBK, GB18030, Big5, Shift_JIS, EUC-KR, EUC-JP, and UTF-16 using encoding-verified multi-pass ripgrep. Supports filesOnly=true and hashlines=true. Propagates ripgrep errors explicitly.",
+      "Multi-encoding ripgrep across UTF-8/GBK/GB18030/Big5/Shift_JIS/EUC-KR/EUC-JP/UTF-16. Supports filesOnly and hashlines; ripgrep errors propagate explicitly.",
     annotations: {
       title: "Search Files (Multi-Encoding)",
       readOnlyHint: true,
@@ -333,24 +350,24 @@ export const MCP_TOOLS = [
       additionalProperties: false,
       required: ["pattern"],
       properties: {
-        pattern: { type: "string", description: "Search pattern (regex by default, or literal when literal=true)." },
-        path: { type: "string", description: "Directory or file to search (default: workspace root)." },
-        file_path: { type: "string", description: "Alias for path." },
-        glob: { type: "string", description: "Optional ripgrep file glob filter (e.g. '*.c')." },
+        pattern: { type: "string", description: "Regex (or literal when literal=true)." },
+        path: { type: "string", description: "Search path (default: workspace root)." },
+        file_path: { type: "string", description: "Path alias." },
+        glob: { type: "string", description: "File glob filter (e.g. '*.c')." },
         ignoreCase: { type: "boolean" },
         literal: { type: "boolean" },
         context: { type: "number" },
         limit: { type: "number" },
-        hashlines: { type: "boolean", description: "Add <line>:<2-hex>| anchors to matching lines." },
-        filesOnly: { type: "boolean", description: "Return matching file paths and hit counts only." },
-        cwd: { type: "string", description: "Optional workspace root override." },
+        hashlines: { type: "boolean", description: "Prefix hits with <line>:<2-hex>| anchors." },
+        filesOnly: { type: "boolean", description: "Return matching paths and hit counts only." },
+        cwd: { type: "string", description: "Workspace root override." },
       },
     },
   },
   {
     name: "charset_check",
     description:
-      "Read-only encoding diagnostics: pass `path` to explain a single file's byte verdict, matched rule, BOM/EOL, and write status; omit `path` to run a workspace health scan for mixed line endings and damaged/unknown files.",
+      "Read-only encoding diagnostics: pass path to explain verdict/rule/BOM/EOL; omit path for workspace health scan.",
     annotations: {
       title: "Check Encoding & Health",
       readOnlyHint: true,
@@ -362,16 +379,16 @@ export const MCP_TOOLS = [
       type: "object",
       additionalProperties: false,
       properties: {
-        path: { type: "string", description: "Optional file path for detailed encoding rule explanation." },
-        file_path: { type: "string", description: "Alias for path." },
-        cwd: { type: "string", description: "Optional workspace root override." },
+        path: { type: "string", description: "File path to explain." },
+        file_path: { type: "string", description: "Path alias." },
+        cwd: { type: "string", description: "Workspace root override." },
       },
     },
   },
   {
     name: "charset_fix",
     description:
-      "Controlled, Gate-1/2-verified encoding maintenance & undo: normalize_eol (single file CRLF/LF), auto_fix_eol (batch mixed-EOL repair to majority style), convert (verified transcoding with BOM control), or undo (revert latest session write/batch; supports zero-side-effect dryRun=true preview).",
+      "Gate-1/2-verified maintenance: normalize_eol, auto_fix_eol, convert (with BOM), or undo (supports dryRun).",
     annotations: {
       title: "Fix Encoding / EOL / Undo",
       readOnlyHint: false,
@@ -385,13 +402,13 @@ export const MCP_TOOLS = [
       required: ["action"],
       properties: {
         action: { type: "string", enum: ["normalize_eol", "convert", "auto_fix_eol", "undo"] },
-        path: { type: "string", description: "Target file path (required for normalize_eol and convert; optional for auto_fix_eol)." },
-        file_path: { type: "string", description: "Alias for path." },
-        to: { type: "string", description: "Target EOL ('CRLF'|'LF') for normalize_eol, or target encoding ('UTF-8'|'GBK'|'GB18030'|...) for convert." },
-        bom: { type: "boolean", description: "Optional BOM override for convert." },
-        dryRun: { type: "boolean", description: "Preview change without modifying disk or consuming journal entries." },
-        target: { type: "string", description: "Optional undo target ('#<id>', 'b<batchId>', or file path)." },
-        cwd: { type: "string", description: "Optional workspace root override." },
+        path: { type: "string", description: "Target path (required for normalize_eol/convert)." },
+        file_path: { type: "string", description: "Path alias." },
+        to: { type: "string", description: "Target EOL ('CRLF'|'LF') or encoding ('UTF-8'|'GBK'|...)." },
+        bom: { type: "boolean", description: "BOM override for convert." },
+        dryRun: { type: "boolean", description: "Preview without disk/journal changes." },
+        target: { type: "string", description: "Undo target ('#<id>', 'b<batchId>', or path)." },
+        cwd: { type: "string", description: "Workspace root override." },
       },
     },
   },
@@ -479,6 +496,7 @@ export function createMcpDispatcher(
       const offsetArg = coerceNumberArg(args, "offset");
       const limitArg = coerceNumberArg(args, "limit");
       const rangesArg = coerceArrayArg<LineRange>(args.ranges, "ranges", false);
+      const callerId = coerceOptionalString(args, "callerId");
 
       const absPath = await resolveReadPathCompat(pathArg, baseCwd);
       const epoch = scope.epoch;
@@ -505,7 +523,10 @@ export function createMcpDispatcher(
           "read",
         );
       }
-      if (scope.epoch === epoch && observed) scope.baselines.set(observed.key, observed.version);
+      if (scope.epoch === epoch && observed) {
+        scope.baselines.set(observed.key, observed.version);
+        recordCallerBaseline(scope, callerId, observed.key, observed.version);
+      }
 
       const cfgHashlines =
         hashlinesOpt !== undefined
@@ -548,7 +569,16 @@ export function createMcpDispatcher(
         text: `${header}${body}${suffix}`,
         structuredContent: {
           path: absPath,
-          ...(observed ? { version: observed.version } : {}),
+          ...(observed
+            ? {
+                version: observed.version,
+                readReceipt: {
+                  path: absPath,
+                  version: observed.version,
+                  ...(callerId?.trim() ? { callerId: callerId.trim() } : {}),
+                },
+              }
+            : {}),
           ...(meta
             ? {
                 encoding: meta.encoding,
@@ -573,9 +603,10 @@ export function createMcpDispatcher(
         );
       }
       const expectedVersion = coerceOptionalString(args, "expectedVersion");
+      const callerId = coerceOptionalString(args, "callerId");
       const absPath = resolveEditPath(pathArg, baseCwd);
       // Parent directory creation happens inside writeFileDetailed ONLY after expectedVersion + Gate 1/3 pass.
-      const outcome = await writeFileDetailed(absPath, args.content, scope, expectedVersion, undefined, signal);
+      const outcome = await writeFileDetailed(absPath, args.content, scope, expectedVersion, undefined, signal, undefined, callerId);
       const suffix = notesToSuffix(drainEncodingNotes(absPath));
       const summary = !outcome.applied && !outcome.changed
         ? `No changes made to ${pathArg} (${outcome.bytesOnDisk}B, ${outcome.encoding}, ${outcome.eol})${suffix}`
@@ -596,6 +627,7 @@ export function createMcpDispatcher(
         );
       }
       const expectedVersion = coerceOptionalString(args, "expectedVersion");
+      const callerId = coerceOptionalString(args, "callerId");
       const presentModes = [
         args.edits !== undefined ? "edits" : null,
         args.hashlines !== undefined ? "hashlines" : null,
@@ -634,7 +666,7 @@ export function createMcpDispatcher(
             actionHint: "Retry the edit if it should still be applied.",
           });
         }
-        const prepared = await prepareEditWithPlan(absPath, planner, scope, expectedVersion);
+        const prepared = await prepareEditWithPlan(absPath, planner, scope, expectedVersion, callerId);
         const outcome = await commitPlanLocked(prepared, scope, epoch, signal);
         const suffix = notesToSuffix(drainEncodingNotes(absPath));
         if (!prepared.plan.changed) {
@@ -668,7 +700,9 @@ export function createMcpDispatcher(
           "apply_patch",
         );
       }
-      const res = await executeApplyPatch(baseCwd, args.patch, scope, signal);
+      const callerId = coerceOptionalString(args, "callerId");
+      const expectedVersions = coerceStringRecord(args.expectedVersions, "expectedVersions");
+      const res = await executeApplyPatch(baseCwd, args.patch, scope, signal, undefined, { expectedVersions, callerId });
       const anyChanged = res.details.files.some((f) => f.action !== "unchanged");
       return {
         text: res.text,

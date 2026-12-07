@@ -9,6 +9,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-07
+
+### Security, Reliability & Observability
+
+- **Fail-Closed `pi-charset check` on Unreadable/Missing Paths (`tools/pi-charset-cli.mjs`)**: Replaced silent `catch { continue; }` skips with explicit `READ_FAILED` (`unchecked: true`) violations and non-zero exit code `1` whenever a target file, directory, or staged Git blob cannot be inspected or read.
+- **Per-Caller Read Receipts & Multi-File `expectedVersions` (`src/operations.ts`, `src/edit/apply-patch-core.ts`, `src/mcp/server.ts`)**: Added `ReadScope.callerBaselines`, optional `callerId` across `charset_read`/`charset_write`/`charset_edit`/`charset_apply_patch`, structured `readReceipt` on `charset_read`, and per-target `expectedVersions` (SHA-1 or `"absent"`) on `executeApplyPatch` / `charset_apply_patch` so logical agents sharing one MCP dispatcher cannot silently overwrite each other.
+- **Pure Three-State Encoding Route Evaluator (`src/routing.ts`)**: Added `evaluateEncodingRoute` (`native_safe | protected_required | insufficient_evidence`) using full-file bytes and effective project policy (never prefix-only sniffing), with permanent counterexample regression tests in `test/review-routing-and-receipts.test.ts`.
+- **Compacted MCP Metadata, AGY `.agents` Shadowing Check & Read-Only Host Hook Templates (`src/mcp/server.ts`, `tools/pi-charset-cli.mjs`)**: Tightened repetitive MCP tool descriptions and instructions while keeping all 7 tools discoverable and preserving the 3 `antigravity/alwaysLoad` markers (`allTools + instructions`: `8,924 B -> 7,872 B`, -11.8% even with `callerId`/`expectedVersions` added); enhanced `pi-charset doctor` with `.agents` project shadowing detection and explicit `protectionLayers` (`mcpRegistered`, `mcpHandshakeVerified`, `gitPreCommitEnforced`, `nativeToolGuard`); added read-only `pi-charset hook-config --client <codex|claude|agy>`.
+
 ## [0.1.12] - 2026-12-07
 
 ### Fixed & Optimized

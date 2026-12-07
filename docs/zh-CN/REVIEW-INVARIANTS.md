@@ -15,6 +15,7 @@
 | 稀疏行索引与大纲 | `test/review-performance.test.ts` | 在 LF/CRLF、空行、代理对、孤立 `\r`、EOF 变体及 255/256/257/512 检查点边界上 span 逐字一致；正向与逆向全扫描满足线性扫描次数 O(N)，重复命中为 O(1)；300 个跨行 C 函数大纲跨检查点全部准确提取。 |
 | 宿主安装器矩阵 | `test/review-setup.test.ts` | 64 组生成 JSON 配置完整保留未知字段与用户参数；拒绝畸形/远程条目；覆盖 Codex TOML 引号×LF/CRLF、多行 `args`、三引号字符串内伪节头、非法 TOML 语法拒绝、`CODEX_HOME` 与隔离 `homeDir` 优先级、指纹校验回滚。 |
 | 64 位身份、失效会话与无变更写 | `test/review-write-hardening.test.ts` | 704 对 53–63 位相邻 `(dev, ino)` 身份去重 + 拒绝不精确 `Number`；失效会话排队与重命名前拦截（`STALE_PLAN` 保留外部新内容）；子进程旧 `v0.1.11` 目录锁与新 `wx` 单文件锁互斥及 BigInt 释放校验；完整验证无变更写（`applied: false, changed: false`、保 `mtime`/`ino`、连续 36 次 0 撤销字节、空新文件仍正常创建）；6 文件并发 Pi 结果隔离与取消透传；真实 stdio MCP 无变更 `charset_write` 与 `charset_apply_patch`。 |
+| 路由反例、多调用方回执与 CLI 门禁 | `test/review-routing-and-receipts.test.ts` | `evaluateEncodingRoute` 三态判定覆盖 4 KiB/64 KiB ASCII 前缀 + GBK 尾注释、跨 4096 字节 UTF-8 多字节字符、`0xC2 0xA9` 双重合法字节、GBK/CRLF 仓库纯 ASCII/空/新建文件、BOM/CRLF/混合换行、二进制/无法判定字节，以及 GBK 不可编码字符零 `?` 替换拒写；共享 MCP 的 `callerId` 读回执隔离与 `charset_apply_patch` 逐文件 `expectedVersions`（含 `"absent"`）；`pi-charset check` 不可读路径失败关闭（`READ_FAILED`/`unchecked: true`）、`doctor` 的 AGY `.agents` 覆盖检测与三层 `protectionLayers`，以及只读 `hook-config` 模板输出。 |
 
 ## 2. 显式前提条件：分类缓冲区的不可变所有权（`src/encoding/fast-codec.ts`）
 

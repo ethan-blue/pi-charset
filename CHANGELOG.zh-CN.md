@@ -8,6 +8,15 @@
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-07
+
+### 安全、可靠性与可观测性
+
+- **`pi-charset check` 不可读/缺失路径失败关闭（`tools/pi-charset-cli.mjs`）**：移除静默 `catch { continue; }` 跳过逻辑，遇到无法检查或读取的目标文件、目录或 Git 暂存 blob 时显式记录 `READ_FAILED`（`unchecked: true`）并以退出码 `1` 失败关闭。
+- **按调用方隔离的读回执与多文件 `expectedVersions`（`src/operations.ts`、`src/edit/apply-patch-core.ts`、`src/mcp/server.ts`）**：新增 `ReadScope.callerBaselines`、跨 `charset_read`/`charset_write`/`charset_edit`/`charset_apply_patch` 的可选 `callerId`、`charset_read` 结构化 `readReceipt`，以及 `executeApplyPatch` / `charset_apply_patch` 的逐文件 `expectedVersions`（SHA-1 或 `"absent"`），防止共享同一 MCP 进程的多个逻辑 Agent 静默互覆。
+- **纯函数三态编码路由评估器（`src/routing.ts`）**：新增基于完整文件字节与生效项目规则的 `evaluateEncodingRoute`（`native_safe | protected_required | insufficient_evidence`，绝不做定长前缀嗅探），并在 `test/review-routing-and-receipts.test.ts` 中固化 12 类路由反例与多 Agent 回归测试。
+- **MCP Schema 精简、AGY `.agents` 覆盖检测与只读宿主 Hook 模板（`src/mcp/server.ts`、`tools/pi-charset-cli.mjs`）**：在保持全部 7 个工具可发现且保留 3 个 `antigravity/alwaysLoad` 核心工具并新增 `callerId`/`expectedVersions` 参数的前提下，将 `MCP_TOOLS + instructions` 紧凑 JSON 体积从 `8,924 B` 降至 `7,872 B`（-11.8%）；在 `pi-charset doctor` 中新增项目级 `.agents` MCP 覆盖检测与三层 `protectionLayers` 诚实拆分；新增只读 `pi-charset hook-config --client <codex|claude|agy>` 宿主 Hook 参考模板命令。
+
 ## [0.1.12] - 2026-12-07
 
 ### 修复与性能优化

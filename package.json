@@ -1,6 +1,6 @@
 {
   "name": "pi-charset",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "description": "Encoding-aware read, write, edit, and grep extension for Pi",
   "type": "module",
   "license": "MIT",
