@@ -220,6 +220,7 @@ async function collectWorkspaceFilesAsync(rootDir: string, acc: string[]): Promi
     const cur = stack.pop()!;
     let entries: import("node:fs").Dirent[];
     try { entries = await readdir(cur, { withFileTypes: true }); } catch { continue; }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const e of entries) {
       if (acc.length >= MAX_HEALTH_FILES) break;
       if (e.isSymbolicLink()) continue;
@@ -279,6 +280,9 @@ export async function runQuickCharsetCheck(cwd: string, signal?: AbortSignal): P
     else if (detectLineEndingKind(buf, v.encoding) === "MIXED") mixedFiles.push(rel);
   }, signal);
 
+  mixedFiles.sort();
+  unknownFiles.sort();
+
   const dist = [...encCounts.entries()]
     .sort((a, b) => b[1] - a[1])
     .slice(0, 5)
@@ -331,6 +335,8 @@ export async function autoFixMixedLineEndings(
       toFix.push({ abs, style: dominantLineEndingStyle(buf, v.encoding) });
     }
   }, signal);
+
+  toFix.sort((a, b) => a.abs.localeCompare(b.abs));
 
   if (toFix.length === 0) {
     return {

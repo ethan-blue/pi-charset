@@ -9,6 +9,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-07
+
+### Fixed
+
+- **Deterministic Ordering in Async Workspace Maintenance (`src/maintenance.ts`)**: Sorted directory entries, `runQuickCharsetCheck` issue lists, and `autoFixMixedLineEndings` target paths lexicographically after bounded-concurrency async scanning so Linux/macOS/Windows always produce identical diagnostic order and deterministic partial-failure boundaries.
+
 ## [0.1.15] - 2026-12-07
 
 ### Performance, Concurrency & Token Efficiency

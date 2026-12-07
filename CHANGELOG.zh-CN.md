@@ -8,6 +8,12 @@
 
 ## [Unreleased]
 
+## [0.1.16] - 2026-12-07
+
+### 修复
+
+- **异步工作区维护结果的确定性排序（`src/maintenance.ts`）**：在 16 路并发异步扫描完成后，对目录项、`runQuickCharsetCheck` 告警清单与 `autoFixMixedLineEndings` 修复目标列表统一按路径字典序排序，保证 Linux/macOS/Windows 输出顺序与部分失败边界完全确定。
+
 ## [0.1.15] - 2026-12-07
 
 ### 性能、多并发与 Token 优化
