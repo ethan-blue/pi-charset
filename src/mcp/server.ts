@@ -352,6 +352,7 @@ export const MCP_TOOLS = [
         limit: { type: "number" },
         hashlines: { type: "boolean" },
         filesOnly: { type: "boolean" },
+        bypassIndex: { type: "boolean" },
         cwd: { type: "string" },
       },
     },

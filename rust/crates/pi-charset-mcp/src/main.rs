@@ -377,7 +377,15 @@ fn tool_err(message: String, fallback_code: &str) -> Value {
     }
     json!({
         "content": [{ "type": "text", "text": message }],
-        "structuredContent": { "ok": false, "code": code, "outcome": outcome, "message": message },
+        "structuredContent": {
+            "ok": false,
+            "applied": false,
+            "verified": false,
+            "committed": false,
+            "code": code,
+            "outcome": outcome,
+            "message": message
+        },
         "isError": true
     })
 }

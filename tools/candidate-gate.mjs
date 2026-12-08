@@ -15,15 +15,15 @@ const opt = Object.fromEntries(argv.map((a, i, arr) => (a.startsWith("--") ? [a.
 const artifact = opt.artifact ? path.resolve(ROOT, opt.artifact) : path.join(ROOT, "rust", "target", "release", process.platform === "win32" ? "pi-charset-mcp.exe" : "pi-charset-mcp");
 const artifactName = process.platform === "win32" ? "pi-charset-mcp-win32-x64.exe" : "pi-charset-mcp-linux-x64";
 const offline = opt.offline === true;
+const fail = (msg) => { console.error(`[candidate-gate] ERROR: ${msg}`); process.exit(1); };
+const MiB = 1024 * 1024;
+const BUDGET = { binaryBytes: 6 * MiB, tarballBytes: 8 * MiB };
+
 const bundledNpmCli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
 const npmCli = process.env.npm_execpath && fs.existsSync(process.env.npm_execpath) ? process.env.npm_execpath : fs.existsSync(bundledNpmCli) ? bundledNpmCli : null;
 if (!npmCli) fail("cannot locate the npm CLI (set npm_execpath)");
 const npm = (...args) => [npmCli, ...args];
 const skipTests = opt["skip-tests"] === true;
-
-const fail = (msg) => { console.error(`[candidate-gate] ERROR: ${msg}`); process.exit(1); };
-const MiB = 1024 * 1024;
-const BUDGET = { binaryBytes: 6 * MiB, tarballBytes: 8 * MiB };
 
 if (!fs.existsSync(artifact)) fail(`native binary not found at ${artifact}`);
 const artifactSize = fs.statSync(artifact).size;
@@ -73,8 +73,14 @@ console.log(`[candidate-gate] node backend: ${JSON.stringify(nodeInfo)}`);
 console.log(`[candidate-gate] rust backend: ${JSON.stringify(rustInfo)}`);
 if (skipTests) { console.log("[candidate-gate] OK (tests skipped)"); process.exit(0); }
 
-// 5. Contract + counterexample differentials, both backends started from the staged package.
-const suites = ["test/rust-differential.test.ts", "test/review-v021-differential.test.ts", "test/review-v021-search-freshness.test.ts"];
+// 5. Contract + counterexample + property differentials, both backends started from the staged package.
+const suites = [
+  "test/rust-differential.test.ts",
+  "test/review-v021-differential.test.ts",
+  "test/review-v021-search-freshness.test.ts",
+  "test/review-v021-properties.test.ts",
+  "test/pi-native-bridge.test.ts",
+];
 const vitest = spawnSync(process.execPath, [path.join(ROOT, "node_modules", "vitest", "vitest.mjs"), "run", ...suites], {
   cwd: ROOT, encoding: "utf8", windowsHide: true, timeout: 20 * 60 * 1000,
   env: { ...process.env, PI_CHARSET_REQUIRE_RUST: "1", PI_CHARSET_NODE_MCP_BIN: nodeBin, PI_CHARSET_RUST_MCP_BIN: rustBin },

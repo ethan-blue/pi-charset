@@ -133,17 +133,22 @@ export function decideFamilyFromBuffers(
       score += hangulRatio * ((hangul >= 8 && pure >= 0.35) || pure >= 0.5 ? 1.5 : 0.2);
       hasScriptEvidence = true;
     }
-    // Han-only disambiguation (e.g. GBK vs Big5) needs at least 3 Han characters so a 1-2 char comment
-    // cannot flip families on single-character frequency noise.
+    // Han-only disambiguation (e.g. GBK vs Big5) needs at least 3 Han characters unless the score
+    // itself is overwhelming (e.g. two top-frequency Hanzi whose other-family decode is pure mojibake).
     const enoughEvidence = hasScriptEvidence || han >= 3;
     scores.push([family, score, enoughEvidence]);
   }
   scores.sort((a, b) => b[1] - a[1]);
   const [best, bestScore, bestEnough] = scores[0] ?? [null, 0, false];
   const second = scores[1]?.[1] ?? 0;
+  const overwhelmingShort = bestScore >= 2.5 && bestScore - second >= 1.5;
   return {
     family: best,
-    confident: scores.length > 1 && bestEnough && bestScore >= CONFIDENT_SCORE && bestScore - second >= CONFIDENT_MARGIN,
+    confident:
+      scores.length > 1 &&
+      (bestEnough || overwhelmingShort) &&
+      bestScore >= CONFIDENT_SCORE &&
+      bestScore - second >= CONFIDENT_MARGIN,
   };
 }
 

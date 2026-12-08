@@ -538,7 +538,10 @@ pub fn decide_family(sample: &[u8], families: &[&'static str]) -> (Option<&'stat
     let second = scores.get(1).map(|s| s.1).unwrap_or(0.0);
     match best {
         Some((family, score, enough))
-            if scores.len() > 1 && enough && score >= CONFIDENT_SCORE && score - second >= CONFIDENT_MARGIN =>
+            if scores.len() > 1
+                && (enough || (score >= 2.5 && score - second >= 1.5))
+                && score >= CONFIDENT_SCORE
+                && score - second >= CONFIDENT_MARGIN =>
         {
             (Some(family), true)
         }
