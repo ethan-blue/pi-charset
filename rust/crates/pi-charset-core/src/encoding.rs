@@ -473,6 +473,7 @@ pub fn decide_family(sample: &[u8], families: &[&'static str]) -> (Option<&'stat
         start += 1;
     }
     let slice = &sample[start..sample.len().min(start + SCRIPT_SAMPLE_BYTES)];
+    let lut = common_scripts::bmp_flags();
     let mut scores: Vec<(&'static str, f64, bool)> = Vec::new();
     for &family in families {
         let Some(enc) = family_representative(family) else { continue };
@@ -487,19 +488,22 @@ pub fn decide_family(sample: &[u8], families: &[&'static str]) -> (Option<&'stat
                 p.kana += 1;
             } else if (0xAC00..=0xD7A3).contains(&c) {
                 p.hangul += 1;
-                if common_scripts::common_hangul().contains(&ch) {
+                if (lut[c as usize] & common_scripts::BIT_COMMON_HANGUL) != 0 {
                     p.common_hangul += 1;
                 }
             } else if (0x3400..=0x4DBF).contains(&c) || (0x4E00..=0x9FFF).contains(&c) || (0x20000..=0x3134F).contains(&c) {
                 p.han += 1;
-                if common_scripts::common_han().contains(&ch) {
-                    p.common += 1;
-                }
-                if common_scripts::top_han().contains(&ch) {
-                    p.top += 1;
-                }
-                if common_scripts::jp_kanji().contains(&ch) {
-                    p.jp_kanji += 1;
+                if c <= 0xFFFF {
+                    let b = lut[c as usize];
+                    if (b & common_scripts::BIT_COMMON_HAN) != 0 {
+                        p.common += 1;
+                    }
+                    if (b & common_scripts::BIT_TOP_HAN) != 0 {
+                        p.top += 1;
+                    }
+                    if (b & common_scripts::BIT_JP_KANJI) != 0 {
+                        p.jp_kanji += 1;
+                    }
                 }
             } else if c == 0xFFFD {
                 p.fffd += 1;
@@ -713,11 +717,16 @@ pub fn classify_bytes(raw: &[u8], preferred_legacy: Option<&str>, prefer_legacy_
 
     let mut matched: Vec<String> = Vec::new();
     let mut pass_families: Vec<&'static str> = Vec::new();
-    let scan_all = pref_norm.is_none() && (thin_evidence || raw.len() <= 512 * 1024);
+    // Only scan all 6 codecs when evidence is thin; once a confident family passes full round-trip, stop in 1 pass!
+    // If the chosen family fails full round-trip, automatically widen to `scan_all` for exact narrowed re-scoring.
+    let mut scan_all = pref_norm.is_none() && thin_evidence;
     for &cand in &order {
         if exact_round_trip(raw, cand) {
-            matched.push(cand.to_string());
             let fam = family_of(cand);
+            if !scan_all && pref_norm.is_none() && decided_family.is_some() && decided_family != Some(fam) {
+                scan_all = true;
+            }
+            matched.push(cand.to_string());
             if !pass_families.contains(&fam) {
                 pass_families.push(fam);
             }

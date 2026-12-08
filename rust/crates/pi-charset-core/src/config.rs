@@ -339,6 +339,13 @@ impl ConfigResolver {
             self.effective_rule(file_or_dir).and_then(|r| r.source_encoding)
         }
     }
+
+    /// True when the nearest `.pi-charset.json` governing `dir` declares any per-file `overrides`.
+    pub fn has_overrides_for_dir(&self, dir: &Path) -> bool {
+        self.find_root(dir)
+            .map(|r| !r.cfg.overrides.is_empty())
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(test)]

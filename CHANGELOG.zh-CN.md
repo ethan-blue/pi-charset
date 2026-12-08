@@ -8,6 +8,22 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-08
+
+### 正确性与并发加固
+
+- **双端主线程强类型参数校验（`src/mcp/validate.ts`、`rust/crates/pi-charset-mcp/src/main.rs`）**：在调度、加锁与触盘前按发布 `inputSchema` 严格校验类型、枚举、必填项、未知键及无 `properties` 场景的 `additionalProperties`（覆盖 `expectedVersions` 与 `edits.items`/`hashlines.items`）；非法 `dryRun:"true"`、`to:"banana"` 或非法 `expectedVersions` 均在零副作用下返回 `[INVALID_INPUT; not_applied]`，同时双端一致保留 JSON 字符串数组与 `x-single-object` LLM 兼容契约。
+- **Rust 与 Node 编码迁移策略及 CJK 家族消歧统一（`rust/crates/pi-charset-core/src/{config,encoding,common_scripts,store}.rs`、`src/encoding/classify.ts`、`src/operations.ts`）**：完整移植 `.pi-charset.json` 规则解析（`ConfigResolver` `HashMap` 缓存 + `mtime+size` 校验、`overrides` glob 特异性、`writeEncoding` 迁移意图、`force`、`protectUtf8`、`unmappable` 及双端一致的 BOM 写 GB 族拒写与 `force:true` 剥离），并同步跨编码家族打分逻辑（L1 常驻 64 KiB BMP 位图查找表 + 最小汉字证据门限）。
+- **热索引新鲜度、忽略规则一致与 Unicode 折叠完备（`rust/crates/pi-charset-core/src/search.rs`、`src/grep-core.ts`）**：补齐目录整树移入/移出清理、新增嵌套 `.pi-charset.json` 与祖先 `overrides` 重解码、按 `self.root` 祖先链评估 `.gitignore`/`.ignore` 目录规则且保留 `.github/ci.yml` 等点文件、以及 `k`↔`K`/`s`↔`ſ` Unicode simple-fold 在预筛/索引/Node 侧全链路覆盖且不误伤含元字符正则。
+- **普通读实时新鲜度与 POSIX 权限保持（`rust/crates/pi-charset-core/src/store.rs`）**：`charset_read` 复用解码缓存前核对磁盘实时字节，彻底消除“同长度外改且还原 `mtime`”读到旧文本/旧版本问题；Unix 原子替换在 rename 前同步保留原文件权限位。
+- **有界资源与运行中取消贯穿（`rust/crates/pi-charset-core/src/search.rs`、`rust/crates/pi-charset-mcp/src/main.rs`）**：建索引逐文档原子扣减预算、`tombstone_doc` 精确回收 `mem_bytes` 与旧 trigram/symbol 倒排、`WalkParallel` 严格受限于进程线程预算、热点单路径 `path_active_reads` 持续清理完成节点，并将 `notifications/cancelled` 贯穿至 `parallel_cold_scan`、`trigram_index` 与 `in_memory_parallel_regex`。
+
+### 新增与性能优化
+
+- **Pi 薄适配层接入常驻原生 Rust 核心（`src/native-client.ts`、`src/grep.ts`、`src/index.ts`）**：新增 `NativeCharsetClient` 单会话复用常驻 `pi-charset-mcp` 子进程，内置版本强握手、`AbortSignal` → `notifications/cancelled`、崩溃熔断、`os.tmpdir()` 启动避免 Windows 目录锁与 `PI_CHARSET_ENGINE=node` 无感回退；Pi 的 `grep` 与嵌入式 C `read({ symbol })` 直走常驻 Rust 核心，`/charset-status` 如实区分后端分工。
+- **64 KiB BMP 位图查找表、高置信单趟分类与读锁优先热搜（`rust/crates/pi-charset-core/src/{common_scripts,encoding,search}.rs`）**：用 64 KiB 扁平位图替代 SipHash `HashSet` 查找并在高置信家族判定后 1 趟回环即止（Windows 11 NTFS 实测 500 文件 `charset_check` 从 `163.5 ms → 62.1 ms`，1,500 文件冷建索引从 `560.6 ms → 311.5 ms`）；热索引搜索改为 `RwLock::read()` 读锁优先并发（16 个独立 Agent 进程并发压同仓稳态 p50 `3.29 ms`、p99 `7.94 ms`）。
+- **真实候选包 CI/发布门禁与 6 条核心性质测试（`tools/candidate-gate.mjs`、`.github/workflows/{ci,release}.yml`、`test/review-v021-*.test.ts`、`test/pi-native-bridge.test.ts`）**：每次合入与发布均打包真实 tarball 并装入预编译原生二进制，校验体积预算与双端握手，在 `PI_CHARSET_REQUIRE_RUST=1` 下跑完全部差分、新鲜度、Pi 桥接与 6 条核心性质不变量测试后才允许发布。
+
 ## [0.2.1] - 2026-12-07
 
 ### 正确性与并发加固

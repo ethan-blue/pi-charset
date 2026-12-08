@@ -587,7 +587,7 @@ impl RootIndex {
 
         let mut files: Vec<(PathBuf, FileStamp)> = Vec::new();
         let mut large_files: HashMap<String, PathBuf> = HashMap::new();
-        let mut has_nested_config = false;
+        let mut has_nested_config = store.map(|s| s.has_overrides_for_dir(root)).unwrap_or(false);
         for entry in WalkBuilder::new(root)
             .hidden(false)
             .git_ignore(true)
@@ -726,9 +726,25 @@ impl RootIndex {
         }
         ancestors.reverse();
 
+        // Match WalkBuilder's `require_git(true)` default: only apply `.gitignore` when inside a Git repository,
+        // while always applying `.ignore` files.
+        let in_git_repo = {
+            let mut probe = Some(self.root.as_path());
+            let mut found = false;
+            while let Some(d) = probe {
+                if d.join(".git").exists() {
+                    found = true;
+                    break;
+                }
+                probe = d.parent();
+            }
+            found
+        };
+
         let mut ignored = false;
         for dir in ancestors {
-            for ignore_file in [".gitignore", ".ignore"] {
+            let names: &[&str] = if in_git_repo { &[".gitignore", ".ignore"] } else { &[".ignore"] };
+            for ignore_file in names {
                 let path = dir.join(ignore_file);
                 if path.is_file() {
                     let mut builder = ignore::gitignore::GitignoreBuilder::new(&dir);
@@ -946,7 +962,7 @@ impl RootIndex {
             let mut live_keys: HashSet<String> = HashSet::new();
             let mut to_reload: Vec<PathBuf> = Vec::new();
             let mut new_large: HashMap<String, PathBuf> = HashMap::new();
-            let mut saw_nested_config = false;
+            let mut saw_nested_config = store.map(|s| s.has_overrides_for_dir(&self.root)).unwrap_or(false);
 
             for entry in WalkBuilder::new(&self.root)
                 .hidden(false)
@@ -1015,6 +1031,24 @@ impl RootIndex {
                 }
             }
         }
+        // If processing dirty paths discovered a newly moved-in `.pi-charset.json`, run the full
+        // rescan inside the same reconcile call so the very first query sees the new encoding.
+        if self.watcher.need_rescan.load(Ordering::Acquire) {
+            self.reconcile(store);
+        }
+    }
+
+    /// Cheap read-only check whether this index requires a write lock to reconcile before querying.
+    fn needs_write_reconcile(&self, store: Option<&CharsetStore>) -> bool {
+        if !self.watcher.active || self.watcher.need_rescan.load(Ordering::Acquire) {
+            return true;
+        }
+        if !self.dirty_ids.is_empty() || !self.watcher.dirty_paths.lock().is_empty() {
+            return true;
+        }
+        let cur_default = store.and_then(|s| s.default_encoding.as_deref());
+        let cur_pref = store.map(|s| s.prefer_legacy_over_utf8).unwrap_or(self.prefer_legacy);
+        cur_default != self.store_default_enc.as_deref() || cur_pref != self.prefer_legacy
     }
 
     fn ensure_fresh(&mut self, doc_id: u32, store: Option<&CharsetStore>) -> Option<&IndexedDoc> {
@@ -1245,6 +1279,127 @@ impl SearchEngine {
         }
 
         let idx_arc = self.get_or_build_root(&target, store);
+
+        // Read-lock-first fast path: when the OS watcher reports zero pending dirty events and all candidate
+        // files still match their live `FileStamp` on disk, concurrent hot trigram searches run in true
+        // lock-free parallel under `RwLock::read()` without ever serializing on `RwLock::write()`!
+        {
+            let idx_ro = idx_arc.read();
+            let can_use_trigrams_ro = !idx_ro.budget_exceeded
+                && !(query.ignore_case && branches.as_ref().map(|b| b.iter().any(|s| !s.is_ascii())).unwrap_or(false));
+            if can_use_trigrams_ro && !idx_ro.needs_write_reconcile(store) {
+                if let Some(ref br) = filter_branches {
+                    if let Some(cand_ids) = idx_ro.candidate_ids_for_branches(br) {
+                        if cancelled(&query.cancel) {
+                            return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+                        }
+                        let large_paths: Vec<PathBuf> = idx_ro.large_files.values().cloned().collect();
+                        let indexed_files = idx_ro.docs.len() + large_paths.len();
+                        let mem_bytes = idx_ro.mem_bytes;
+                        let mut checked = 0usize;
+                        let mut matched_docs: Vec<(IndexedDoc, Vec<usize>)> = Vec::new();
+                        let mut total_hits = 0usize;
+                        let mut hit_limit_early = false;
+                        let mut saw_stale = false;
+
+                        for doc_id in cand_ids {
+                            if cancelled(&query.cancel) {
+                                return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+                            }
+                            if (!query.files_only && total_hits >= limit) || (query.files_only && matched_docs.len() >= limit) {
+                                hit_limit_early = true;
+                                break;
+                            }
+                            let Some(doc) = idx_ro.docs.get(doc_id as usize).and_then(|d| d.as_ref()) else {
+                                continue;
+                            };
+                            if doc.dirty {
+                                saw_stale = true;
+                                break;
+                            }
+                            match fs::metadata(&doc.abs_path) {
+                                Ok(m) if FileStamp::from_meta(&m) == doc.stamp => {}
+                                _ => {
+                                    saw_stale = true;
+                                    break;
+                                }
+                            }
+                            if let Some(ref g) = compiled_glob {
+                                if !g.is_match(&doc.rel_path) {
+                                    continue;
+                                }
+                            }
+                            checked += 1;
+                            let rem = if query.files_only { 1 } else { limit - total_hits };
+                            let (lines, more) = collect_doc_matches(doc, finder.as_ref(), regex.as_ref(), rem);
+                            if more {
+                                hit_limit_early = true;
+                            }
+                            if !lines.is_empty() {
+                                total_hits += lines.len();
+                                matched_docs.push((doc.clone(), lines));
+                            }
+                        }
+
+                        if !saw_stale {
+                            drop(idx_ro);
+                            if !large_paths.is_empty() && !hit_limit_early {
+                                let mut buf = Vec::new();
+                                for lp in large_paths {
+                                    if cancelled(&query.cancel) {
+                                        return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+                                    }
+                                    if (!query.files_only && total_hits >= limit) || (query.files_only && matched_docs.len() >= limit) {
+                                        hit_limit_early = true;
+                                        break;
+                                    }
+                                    let rel = lp.strip_prefix(&target).unwrap_or(&lp).to_string_lossy().replace('\\', "/");
+                                    if let Some(ref g) = compiled_glob {
+                                        if !g.is_match(&rel) {
+                                            continue;
+                                        }
+                                    }
+                                    checked += 1;
+                                    if let Some((doc, lines, more)) = scan_single_disk_file(
+                                        &target,
+                                        lp,
+                                        &mut buf,
+                                        prefilter.as_ref(),
+                                        finder.as_ref(),
+                                        regex.as_ref(),
+                                        store,
+                                        if query.files_only { 1 } else { limit - total_hits },
+                                    ) {
+                                        if more {
+                                            hit_limit_early = true;
+                                        }
+                                        total_hits += lines.len();
+                                        matched_docs.push((doc, lines));
+                                    }
+                                }
+                            }
+                            matched_docs.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
+                            let refs: Vec<(&IndexedDoc, Vec<usize>)> = matched_docs.iter().map(|(d, l)| (d, l.clone())).collect();
+                            return Ok(format_search_output(
+                                &refs,
+                                query,
+                                limit,
+                                hit_limit_early,
+                                SearchStats {
+                                    mode: "trigram_index".into(),
+                                    indexed_files,
+                                    candidates_checked: checked,
+                                    total_matches: total_hits,
+                                    elapsed_us: t0.elapsed().as_micros() as u64,
+                                    index_mem_bytes: mem_bytes,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
         let mut idx = idx_arc.write();
         idx.reconcile(store);
 

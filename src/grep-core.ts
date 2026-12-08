@@ -228,6 +228,7 @@ export function buildEncodingPasses(found: FoundConfig | null, pattern: string, 
   // (which otherwise would have run a single UTF-8 pass). Regexes with metacharacters still need full CJK passes.
   const foldOnly = literalBranches !== null && !hasNonAscii && foldSensitive;
   const foldChars = `${/[kK]/.test(pattern) ? "\u212A" : ""}${/[sS]/.test(pattern) ? "\u017F" : ""}`;
+  const canEncodeAnyFold = (enc: string) => [...foldChars].some((ch) => canEncodeAll(ch, enc));
   if (!found) {
     if (!hasNonAscii && !foldOnly) {
       // Actual regex with metacharacters (e.g. `TODO.*fix` or `status.*ok`) needs all zero-config CJK passes.
@@ -235,7 +236,7 @@ export function buildEncodingPasses(found: FoundConfig | null, pattern: string, 
       return passes;
     }
     for (const enc of ZERO_CONFIG_CJK) {
-      if (foldOnly ? canEncodeAll(foldChars, enc) : isEncodingPassPossible(pattern, enc, !regex)) passes.push(enc);
+      if (foldOnly ? canEncodeAnyFold(enc) : isEncodingPassPossible(pattern, enc, !regex)) passes.push(enc);
     }
     if (passes.length === 1 && !foldOnly) passes.push(GB_SUPERSET);
     return passes;
@@ -263,7 +264,7 @@ export function buildEncodingPasses(found: FoundConfig | null, pattern: string, 
   const hasSuperset = declared.has(GB_SUPERSET);
   for (const enc of [...declared].sort()) {
     if (hasSuperset && GB_FAMILY.has(enc)) continue;
-    if (foldOnly && !canEncodeAll(foldChars, enc)) continue;
+    if (foldOnly && !canEncodeAnyFold(enc)) continue;
     passes.push(enc);
   }
   return passes;

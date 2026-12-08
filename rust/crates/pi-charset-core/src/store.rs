@@ -520,6 +520,10 @@ impl CharsetStore {
             .or_else(|| self.default_encoding.clone())
     }
 
+    pub fn has_overrides_for_dir(&self, dir: &Path) -> bool {
+        self.config.has_overrides_for_dir(dir)
+    }
+
     /// Infer dominant legacy encoding and EOL from sibling files in `dir` for new/pure-ASCII files.
     pub fn infer_sibling_convention(&self, dir: &Path, ext: &str) -> (String, Option<LineEndingKind>) {
         if matches!(
@@ -750,12 +754,12 @@ impl CharsetStore {
         };
 
         // Gate 3: reject leading U+FEFF (BOM) headed into a GB-family codec across ALL branches unless forced;
-        // when forced, strip the leading BOM so GBK/GB18030 encoding does not turn it into '?' or fail Gate 1.
+        // always strip leading U+FEFF before encoding when add_bom is true (re-added at byte level by encode_strict)
+        // or when force-converting into GB so callers never get double BOMs or Gate 1 U+FEFF failures.
         reject_if_bom_into_gb(utf8_content, &target_enc, rule.force)?;
-        let content_for_encode = if rule.force
-            && matches!(target_enc.as_str(), "GBK" | "GB18030" | "GB2312")
-            && content_starts_with_bom(utf8_content)
-        {
+        let strip_leading_bom = content_starts_with_bom(utf8_content)
+            && (add_bom || (rule.force && matches!(target_enc.as_str(), "GBK" | "GB18030" | "GB2312")));
+        let content_for_encode = if strip_leading_bom {
             utf8_content.strip_prefix('\u{feff}').unwrap_or(utf8_content)
         } else {
             utf8_content
@@ -1198,7 +1202,7 @@ impl CharsetStore {
             if raw.is_empty() || raw.len() > 2 * 1024 * 1024 || is_image_header(&raw) {
                 continue;
             }
-            let cfg = self.find_config_hint(p.parent().unwrap_or(&p));
+            let cfg = self.find_config_hint(&p);
             let pref = cfg.as_deref().or(self.default_encoding.as_deref());
             let v = classify_bytes(&raw, pref, self.prefer_legacy_over_utf8);
             if v.kind == FileKind::Binary || v.kind == FileKind::Unknown {
