@@ -20,7 +20,9 @@ import { createEncodingGrepDefinition } from "./grep";
 import { createCharsetEditDefinition, resolveEditPath, resolveReadPathCompat } from "./edit/tool";
 import { createApplyPatchDefinition } from "./edit/apply-patch";
 import { formatHashlines } from "./edit/hashline";
-import { buildFileOutline, formatLineRanges, type LineRange } from "./read-view";
+import { buildFileOutline, extractSymbolView, formatLineRanges, type LineRange } from "./read-view";
+import { NativeCharsetClient } from "./native-client";
+import { normalizePathKey } from "./path-key";
 import { clearConfigCache, findNearestConfig, resolveLocale, shellRuleFor, CONFIG_FILENAME } from "./config";
 import { clearClassifyCache, containsNul } from "./encoding/classify";
 import { detectSupportedImageMimeType } from "./encoding/mime";
@@ -91,6 +93,7 @@ export default function (pi: ExtensionAPI) {
   const cwd = process.cwd();
 
   const scope = createReadScope();
+  const nativeClient = new NativeCharsetClient(cwd);
   const read = createReadToolDefinition(cwd);
   const readParams = Type.Object({
     path: Type.String(),
@@ -102,6 +105,7 @@ export default function (pi: ExtensionAPI) {
       }),
     ),
     outline: Type.Optional(Type.Boolean({ description: "Symbols with <line>:<2-hex>| anchors" })),
+    symbol: Type.Optional(Type.String({ description: "Extract exact symbol/function range + #if guards" })),
     hashlines: Type.Optional(Type.Boolean({ description: "Add <line>:<2-hex>| anchors" })),
   });
   pi.registerTool({
@@ -128,6 +132,7 @@ export default function (pi: ExtensionAPI) {
         limit?: number;
         ranges?: LineRange[];
         outline?: boolean;
+        symbol?: string;
         hashlines?: boolean;
       } | undefined;
       const baseCwd = args[4]?.cwd || cwd;
@@ -135,6 +140,67 @@ export default function (pi: ExtensionAPI) {
       const cfgHashlines = rawInput?.hashlines !== undefined
         ? rawInput.hashlines
         : (await findNearestConfig(absPath ? path.dirname(absPath) : baseCwd))?.config.hashlines === true;
+
+      // Embedded-C / multi-language direct symbol read: prefers persistent native Rust core, with full TS fallback.
+      if (absPath && typeof rawInput?.symbol === "string" && rawInput.symbol.trim().length > 0) {
+        if (args[2]?.aborted) throw new Error("Operation aborted");
+        const nativeRes = await nativeClient.callTool(
+          "charset_read",
+          { cwd: baseCwd, path: absPath, symbol: rawInput.symbol.trim(), hashlines: cfgHashlines },
+          args[2],
+        );
+        if (nativeRes) {
+          if (nativeRes.isError) throw new Error(nativeRes.text || "Native charset_read(symbol) failed");
+          const ver = typeof nativeRes.structuredContent?.version === "string" ? nativeRes.structuredContent.version : null;
+          if (!args[2]?.aborted && scope.epoch === epoch && ver) {
+            scope.baselines.set(normalizePathKey(absPath), ver);
+          }
+          const content = [{ type: "text" as const, text: nativeRes.text }];
+          const enc = typeof nativeRes.structuredContent?.encoding === "string" ? nativeRes.structuredContent.encoding : undefined;
+          const eol = typeof nativeRes.structuredContent?.eol === "string" ? nativeRes.structuredContent.eol : undefined;
+          const bom = nativeRes.structuredContent?.bom === true;
+          const bytesOnDisk = typeof nativeRes.structuredContent?.bytesOnDisk === "number" ? nativeRes.structuredContent.bytesOnDisk : 0;
+          const meta: ReadFileMeta | undefined = enc && eol
+            ? {
+                encoding: enc,
+                lineEnding: eol as ReadFileMeta["lineEnding"],
+                bom,
+                kind: enc === "UTF-8" ? (bom ? "utf8-bom" : "utf8") : enc.startsWith("UTF-16") ? "utf16le" : "cjk",
+                transcoded: enc !== "UTF-8",
+                bytesOnDisk,
+              }
+            : undefined;
+          const badge = formatCharsetBadge(meta);
+          const charsetDetail = badge && meta ? { charset: { encoding: meta.encoding, lineEnding: meta.lineEnding, bom: meta.bom, badge } } : undefined;
+          return {
+            content,
+            details: charsetDetail as typeof read.execute extends (...a: any[]) => Promise<infer R> ? R extends { details?: infer D } ? D : undefined : undefined,
+            structuredContent: toReadStructuredContent(content),
+          };
+        }
+        const buf = await readOps.readFile(absPath);
+        if (args[2]?.aborted) throw new Error("Operation aborted");
+        if (!detectSupportedImageMimeType(buf) && !containsNul(buf)) {
+          if (!args[2]?.aborted && scope.epoch === epoch && observed) {
+            scope.baselines.set(observed.key, observed.version);
+          }
+          const decoded = buf.toString("utf-8");
+          const badge = formatCharsetBadge(fileMeta);
+          const view = extractSymbolView(decoded, absPath, rawInput.symbol.trim(), {
+            hashlines: cfgHashlines,
+            encodingLabel: badge,
+          });
+          const suffix = notesToSuffix(notes);
+          const text = suffix ? view.text + suffix : view.text;
+          const content = [{ type: "text" as const, text }];
+          const charsetDetail = badge && fileMeta ? { charset: { encoding: fileMeta.encoding, lineEnding: fileMeta.lineEnding, bom: fileMeta.bom, badge } } : undefined;
+          return {
+            content,
+            details: charsetDetail as typeof read.execute extends (...a: any[]) => Promise<infer R> ? R extends { details?: infer D } ? D : undefined : undefined,
+            structuredContent: toReadStructuredContent(content),
+          };
+        }
+      }
 
       // Token-efficient views (`outline` or multi-range `ranges`) run in one encoding-safe pass without Pi's full-slice overhead.
       if (absPath && (rawInput?.outline === true || rawInput?.ranges !== undefined)) {
@@ -260,7 +326,7 @@ export default function (pi: ExtensionAPI) {
   pi.registerTool(createCharsetEditDefinition(cwd, scope));
   pi.registerTool(createApplyPatchDefinition(cwd, scope));
 
-  pi.registerTool(createEncodingGrepDefinition(cwd));
+  pi.registerTool(createEncodingGrepDefinition(cwd, nativeClient));
 
   let notePromise: Promise<string | null> | null = null;
   const noteOnce = () => {
@@ -286,23 +352,26 @@ export default function (pi: ExtensionAPI) {
     const found = await findNearestConfig(baseCwd);
     const isEn = resolveLocale(found?.config.locale) === "en";
     const cfgFile = found ? (found.configPath ?? path.join(found.configDir, CONFIG_FILENAME)) : null;
+    const st = nativeClient.status();
     const lines = isEn
       ? [
           `pi-charset v${PLUGIN_VERSION} (Pi ${VERSION})`,
+          `Engine: ${st.engine} (${st.reason})`,
           `cwd: ${baseCwd}`,
           cfgFile
             ? `Config: ${cfgFile}`
             : `Config: zero-config adaptive mode (no ${CONFIG_FILENAME}; deterministic byte classification + sibling inference)`,
-          "Tools: read (outline, ranges, hashlines) / write / edit (edits, hashlines, patch, wholeFile) / apply_patch / grep (multi-encoding)",
+          "Tools: read (outline, symbol, ranges, hashlines) / write / edit (edits, hashlines, patch, wholeFile) / apply_patch / grep (multi-encoding)",
           "Commands: /charset-status | /charset-explain <path> | /charset-normalize-eol <path> --to crlf|lf | /charset-convert <path> --to <enc> | /charset-undo | /charset-scan | /charset-init",
         ]
       : [
           `pi-charset v${PLUGIN_VERSION}（Pi ${VERSION}）`,
+          `核心引擎: ${st.engine}（${st.reason}）`,
           `cwd: ${baseCwd}`,
           cfgFile
             ? `配置: ${cfgFile}`
             : `配置: 零配置自适应模式（未放置 ${CONFIG_FILENAME}，按文件字节与同目录上下文自动读写）`,
-          "接管: read（支持 outline、ranges、hashlines）/ write / edit（Search/Replace、Hashline、Patch、Whole File）/ apply_patch / grep（多编码搜索）",
+          "接管: read（支持 outline、symbol、ranges、hashlines）/ write / edit（Search/Replace、Hashline、Patch、Whole File）/ apply_patch / grep（多编码搜索）",
           `命令: /charset-status | /charset-explain <路径> | /charset-normalize-eol <路径> --to crlf|lf | /charset-convert <路径> --to <编码> | /charset-undo | /charset-scan | /charset-init`,
         ];
     if (found?.config.transcodeBash && !registeredShellTools) {
@@ -514,10 +583,14 @@ export default function (pi: ExtensionAPI) {
     warnedBashMojibake = false;
     resetAllCaches();
   });
+  pi.on("session_shutdown", async () => {
+    await nativeClient.close();
+  });
   pi.on("resources_discover", async (event) => {
     if (event.reason === "reload") {
       warnedBashMojibake = false;
       resetAllCaches();
+      await nativeClient.reset();
     }
   });
 

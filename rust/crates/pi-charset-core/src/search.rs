@@ -74,6 +74,8 @@ pub struct SearchOutput {
     pub text: String,
     pub match_count: usize,
     pub truncated: bool,
+    pub match_limit_reached: bool,
+    pub bytes_limit_reached: bool,
     pub stats: SearchStats,
 }
 
@@ -1654,23 +1656,26 @@ fn format_search_output(
             text: "No matches found".into(),
             match_count: 0,
             truncated: false,
+            match_limit_reached: false,
+            bytes_limit_reached: false,
             stats,
         };
     }
 
     let mut out = String::new();
     let mut match_count = 0usize;
-    let mut truncated = truncated_upstream;
+    let mut match_limit_reached = truncated_upstream;
+    let mut bytes_limit_reached = false;
 
     if query.files_only {
         for (doc, lines) in docs {
             if match_count >= limit {
-                truncated = true;
+                match_limit_reached = true;
                 break;
             }
             let row = format!("{} ({})", doc.rel_path, lines.len());
             if out.len() + row.len() + 1 > MAX_GREP_BYTES {
-                truncated = true;
+                bytes_limit_reached = true;
                 break;
             }
             if !out.is_empty() {
@@ -1679,24 +1684,28 @@ fn format_search_output(
             out.push_str(&row);
             match_count += 1;
         }
+        let truncated = match_limit_reached || bytes_limit_reached;
         stats.total_matches = match_count;
-        return SearchOutput { text: out, match_count, truncated, stats };
+        return SearchOutput {
+            text: out,
+            match_count,
+            truncated,
+            match_limit_reached,
+            bytes_limit_reached,
+            stats,
+        };
     }
 
     'outer: for (doc, lines) in docs {
         let total_l = doc.line_count();
-        let mut emitted_in_file: HashSet<usize> = HashSet::new();
         for &ln in lines {
             if match_count >= limit {
-                truncated = true;
+                match_limit_reached = true;
                 break 'outer;
             }
             let ctx_start = ln.saturating_sub(query.context).max(1);
             let ctx_end = (ln + query.context).min(total_l);
             for cur_ln in ctx_start..=ctx_end {
-                if cur_ln != ln && emitted_in_file.contains(&cur_ln) {
-                    continue;
-                }
                 let Some(raw_line) = doc.line_text(cur_ln) else { continue };
                 let body = if raw_line.len() > MAX_GREP_LINE_LEN {
                     let mut end = MAX_GREP_LINE_LEN;
@@ -1706,28 +1715,43 @@ fn format_search_output(
                     raw_line.to_string()
                 };
                 let sep = if cur_ln == ln { ':' } else { '-' };
+                let hsep = if cur_ln == ln { '|' } else { '-' };
                 let row = if query.hashlines {
-                    format!("{}:{cur_ln}:{}{sep} {body}", doc.rel_path, line_hash(raw_line))
+                    format!("{}:{cur_ln}:{}{hsep} {body}", doc.rel_path, line_hash(raw_line))
                 } else {
                     format!("{}{sep}{cur_ln}{sep} {body}", doc.rel_path)
                 };
                 if out.len() + row.len() + 1 > MAX_GREP_BYTES {
-                    truncated = true;
+                    bytes_limit_reached = true;
                     break 'outer;
                 }
                 if !out.is_empty() {
                     out.push('\n');
                 }
                 out.push_str(&row);
-                emitted_in_file.insert(cur_ln);
             }
             match_count += 1;
         }
     }
 
-    if truncated {
-        out.push_str(&format!("\n\n[{limit} matches or 50KB output limit reached]"));
+    if match_count >= limit {
+        match_limit_reached = true;
+    }
+    let truncated = match_limit_reached || bytes_limit_reached;
+    if match_limit_reached && bytes_limit_reached {
+        out.push_str(&format!("\n\n[{limit} matches limit reached; 50KB output limit reached]"));
+    } else if match_limit_reached {
+        out.push_str(&format!("\n\n[{limit} matches limit reached]"));
+    } else if bytes_limit_reached {
+        out.push_str("\n\n[50KB output limit reached]");
     }
     stats.total_matches = match_count;
-    SearchOutput { text: out, match_count, truncated, stats }
+    SearchOutput {
+        text: out,
+        match_count,
+        truncated,
+        match_limit_reached,
+        bytes_limit_reached,
+        stats,
+    }
 }

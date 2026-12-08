@@ -786,6 +786,8 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
                     json!({
                         "matchCount": out.match_count,
                         "truncated": out.truncated,
+                        "matchLimitReached": out.match_limit_reached,
+                        "bytesLimitReached": out.bytes_limit_reached,
                         "stats": out.stats,
                     }),
                 ),

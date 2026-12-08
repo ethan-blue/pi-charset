@@ -12,6 +12,7 @@ import { clearClassifyCache } from "../src/encoding/classify";
 import { clearEncodingNotes } from "../src/notify";
 import { clearJournal, undoWrite } from "../src/journal";
 import { clearReadBaselines, createReadScope } from "../src/operations";
+import { disposeAllNativeClients } from "../src/native-client";
 import { formatUpdatedHashlines, lineHash, planHashlineEdits } from "../src/edit/hashline";
 import { executeApplyPatch } from "../src/edit/apply-patch";
 import { resolveReadPathCompat } from "../src/edit/tool";
@@ -59,7 +60,8 @@ beforeEach(() => {
   process.chdir(root);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await disposeAllNativeClients();
   process.chdir(prevCwd);
   rmSync(root, { recursive: true, force: true });
 });

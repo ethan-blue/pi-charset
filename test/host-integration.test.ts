@@ -13,6 +13,7 @@ import { PLUGIN_VERSION } from "../src/version";
 import { clearConfigCache } from "../src/config";
 import { clearClassifyCache } from "../src/encoding/classify";
 import { clearReadBaselines } from "../src/operations";
+import { disposeAllNativeClients } from "../src/native-client";
 import { clearEncodingNotes } from "../src/notify";
 
 const pi = await import("@earendil-works/pi-coding-agent");
@@ -69,7 +70,8 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "charset-host-"));
   process.chdir(root);
 });
-afterEach(() => {
+afterEach(async () => {
+  await disposeAllNativeClients();
   process.chdir(prevCwd);
   rmSync(root, { recursive: true, force: true });
 });
@@ -289,6 +291,9 @@ it.skipIf(!process.env.CHARSET_LOOKUP_TIMINGS)("measures literal grep and host f
 }, 120_000);
 
 it("keeps Chinese grep paths intact across UTF-8 byte boundaries", async () => {
+  // Explicitly exercises the Node `rg --json` stream decoder with 1-byte stdout chunking.
+  const prevEngine = process.env.PI_CHARSET_ENGINE;
+  process.env.PI_CHARSET_ENGINE = "node";
   const { piStub, tools } = makeFakePi();
   register(piStub as never);
   writeFileSync(join(root, "控制.c"), "第一行\r\n控制 NEEDLE\r\n");
@@ -317,10 +322,16 @@ it("keeps Chinese grep paths intact across UTF-8 byte boundaries", async () => {
     expect(result.content).toEqual([{type: "text", text: "控制.c:2: 控制 NEEDLE"}]);
   } finally {
     probe.mockRestore();
+    if (prevEngine === undefined) delete process.env.PI_CHARSET_ENGINE;
+    else process.env.PI_CHARSET_ENGINE = prevEngine;
   }
 });
 
 it("checks dense grep context against independently rendered blocks", async () => {
+  // White-box checks Node `rg --json` + `pi.truncateHead` details parity.
+  const prevEngine = process.env.PI_CHARSET_ENGINE;
+  process.env.PI_CHARSET_ENGINE = "node";
+  try {
   const {piStub, tools} = makeFakePi();
   register(piStub as never);
   const files = ["a控制.c", "b模块.c", "c数据.c"];
@@ -393,6 +404,10 @@ it("checks dense grep context against independently rendered blocks", async () =
     }
   }
   if (profile) writeFileSync(profile, JSON.stringify(samples));
+  } finally {
+    if (prevEngine === undefined) delete process.env.PI_CHARSET_ENGINE;
+    else process.env.PI_CHARSET_ENGINE = prevEngine;
+  }
 }, 120_000);
 
 it("exercises the tools on isolated repository samples", async () => {
