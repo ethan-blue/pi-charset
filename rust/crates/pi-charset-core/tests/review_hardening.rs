@@ -280,8 +280,8 @@ fn apply_patch_preflight_is_all_or_nothing_blocks_existing_move_dest_and_ambiguo
     let f1 = dir.path().join("a.c");
     let f2 = dir.path().join("b.c");
     let existing_dest = dir.path().join("dest.c");
-    fs::write(&f1, encode_strict("// 中文A\r\nint a = 1;\r\n", "GBK", false).unwrap()).unwrap();
-    fs::write(&f2, encode_strict("// 中文B\r\nint b = 1;\r\n", "GBK", false).unwrap()).unwrap();
+    fs::write(&f1, encode_strict("// 电机位置控制A\r\nint a = 1;\r\n", "GBK", false).unwrap()).unwrap();
+    fs::write(&f2, encode_strict("// 电机位置控制B\r\nint b = 1;\r\n", "GBK", false).unwrap()).unwrap();
     fs::write(&existing_dest, "existing dest\n").unwrap();
 
     let store = CharsetStore::new();
@@ -300,7 +300,7 @@ fn apply_patch_preflight_is_all_or_nothing_blocks_existing_move_dest_and_ambiguo
 *** End Patch";
     let err = execute_apply_patch(&store, dir.path(), bad_patch, None, None).unwrap_err();
     assert!(err.contains("UNMAPPABLE"), "unexpected err: {err}");
-    assert_eq!(fs::read(&f1).unwrap(), encode_strict("// 中文A\r\nint a = 1;\r\n", "GBK", false).unwrap());
+    assert_eq!(fs::read(&f1).unwrap(), encode_strict("// 电机位置控制A\r\nint a = 1;\r\n", "GBK", false).unwrap());
 
     // 2. Move into already-existing dest.c MUST be rejected without modifying a.c or dest.c!
     let move_patch = "\

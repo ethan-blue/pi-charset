@@ -3,6 +3,7 @@
 //! symbol extraction, single-pass parallel multi-encoding search, and bounded trigram indexing.
 
 pub mod edit;
+pub mod common_scripts;
 pub mod config;
 pub mod encoding;
 pub mod hashline;

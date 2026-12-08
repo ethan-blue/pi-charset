@@ -715,7 +715,7 @@ impl CharsetStore {
             Some(EffectiveRule::adaptive(&source, if snap_opt.is_none() { sib_eol.or(self.default_eol) } else { None }))
         });
         let rule = pref.unwrap_or_else(|| EffectiveRule::adaptive("UTF-8", self.default_eol));
-        let pref_label = rule.source_encoding.clone().or_else(|| self.default_encoding.clone());
+        let is_adaptive = rule.config_dir.is_none() && self.default_encoding.is_none();
         let target = rule
             .write_encoding
             .clone()
@@ -737,7 +737,12 @@ impl CharsetStore {
                 if v.kind == FileKind::Unknown {
                     return Err(format!("[UNKNOWN_ENCODING; not_applied] Gate 3 refused unknown encoding: {}", validated.display()));
                 }
-                if v.cross_family_ambiguous && pref_label.is_some() && rule.write_intent.is_none() && !rule.force {
+                let non_ascii_changed = snap
+                    .text
+                    .chars()
+                    .filter(|c| !c.is_ascii())
+                    .ne(utf8_content.chars().filter(|c| !c.is_ascii()));
+                if v.cross_family_ambiguous && is_adaptive && non_ascii_changed && !rule.force {
                     return Err(format!(
                         "[AMBIGUOUS_ENCODING; not_applied] Gate 3 refused cross-family ambiguous file ({}): {}",
                         v.candidates.join("/"),

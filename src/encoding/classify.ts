@@ -95,7 +95,7 @@ export function decideFamilyFromBuffers(
 ): { family: string | null; confident: boolean } {
   const slices = samples.map((b) => firstNonAsciiSlice(b, perBufferLimit)).filter((s) => s.length > 0);
   if (slices.length === 0) return { family: null, confident: false };
-  const scores: [string, number][] = [];
+  const scores: [string, number, boolean][] = [];
   for (const [family, enc] of FAMILY_REPRESENTATIVES) {
     if (!families.has(family)) continue;
     let han = 0, common = 0, top = 0, jpKanji = 0, kana = 0, hangul = 0, commonHangul = 0, fffd = 0, other = 0;
@@ -111,7 +111,7 @@ export function decideFamilyFromBuffers(
     }
     if (!ok) continue;
     const nonAscii = han + kana + hangul + fffd + other;
-    if (!nonAscii) { scores.push([family, 0]); continue; }
+    if (!nonAscii) { scores.push([family, 0, false]); continue; }
     const kanaRatio = kana / nonAscii, hangulRatio = hangul / nonAscii;
     // Common hanzi are strong evidence, but GBK hanzi rows overlap the Hangul rows of EUC-KR, so script
     // bonuses only count when the decoded script itself looks real: kana capped below a strong hanzi score,
@@ -121,21 +121,30 @@ export function decideFamilyFromBuffers(
     // Hangul plus 2-3 stray Hanja) cannot double-count 100% Hanzi + Hangul bonus above 100% total weight.
     const hanWeight = hangul > 0 ? 1 - hangulRatio : 1;
     let score = hanWeight * (common / Math.max(1, han) + (2 * top) / Math.max(1, han)) - (2 * fffd) / nonAscii;
+    let hasScriptEvidence = false;
     // Script bonuses need enough evidence: a handful of noise syllables can hit the common set by chance.
     if ((family === "Shift_JIS" || family === "EUC-JP") && kana >= 4) {
       // Kana rows are shared with GB2312, so the kanji decide: real Japanese kanji are common words.
       score += Math.min(kanaRatio, 0.5) + jpKanji / Math.max(1, han);
+      hasScriptEvidence = true;
     }
     if (family === "EUC-KR" && hangul >= 3) {
       const pure = commonHangul / hangul;
       score += hangulRatio * ((hangul >= 8 && pure >= 0.35) || pure >= 0.5 ? 1.5 : 0.2);
+      hasScriptEvidence = true;
     }
-    scores.push([family, score]);
+    // Han-only disambiguation (e.g. GBK vs Big5) needs at least 3 Han characters so a 1-2 char comment
+    // cannot flip families on single-character frequency noise.
+    const enoughEvidence = hasScriptEvidence || han >= 3;
+    scores.push([family, score, enoughEvidence]);
   }
   scores.sort((a, b) => b[1] - a[1]);
-  const [best, bestScore] = scores[0] ?? [null, 0];
+  const [best, bestScore, bestEnough] = scores[0] ?? [null, 0, false];
   const second = scores[1]?.[1] ?? 0;
-  return { family: best, confident: scores.length > 1 && bestScore >= CONFIDENT_SCORE && bestScore - second >= CONFIDENT_MARGIN };
+  return {
+    family: best,
+    confident: scores.length > 1 && bestEnough && bestScore >= CONFIDENT_SCORE && bestScore - second >= CONFIDENT_MARGIN,
+  };
 }
 
 /** Score every candidate family by decoding a sample of the first non-ASCII bytes under each. */

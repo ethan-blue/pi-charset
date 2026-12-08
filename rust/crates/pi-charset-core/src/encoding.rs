@@ -435,6 +435,123 @@ pub fn exact_round_trip(raw: &[u8], norm: &str) -> bool {
 }
 
 /// Deterministic in-process byte classifier aligned with `src/encoding/classify.ts`.
+const SCRIPT_SAMPLE_BYTES: usize = 8192;
+const CONFIDENT_SCORE: f64 = 0.25;
+const CONFIDENT_MARGIN: f64 = 0.15;
+
+fn family_representative(family: &str) -> Option<&'static encoding_rs::Encoding> {
+    match family {
+        "GB" => Some(encoding_rs::GB18030),
+        "BIG5" => Some(encoding_rs::BIG5),
+        "SJIS" => Some(encoding_rs::SHIFT_JIS),
+        "EUCKR" => Some(encoding_rs::EUC_KR),
+        "EUCJP" => Some(encoding_rs::EUC_JP),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct ScriptProfile {
+    han: usize,
+    common: usize,
+    top: usize,
+    jp_kanji: usize,
+    kana: usize,
+    hangul: usize,
+    common_hangul: usize,
+    fffd: usize,
+    other: usize,
+}
+
+/// Score every candidate family by decoding a sample of the first non-ASCII bytes under each, exactly as
+/// src/encoding/classify.ts does: common and frequent Han characters for the Chinese families, kana plus
+/// common kanji for Japanese, frequency-skewed Hangul for Korean, with minimum evidence for script bonuses.
+pub fn decide_family(sample: &[u8], families: &[&'static str]) -> (Option<&'static str>, bool) {
+    use crate::common_scripts;
+    let mut start = 0usize;
+    while start < sample.len() && sample[start] < 0x80 {
+        start += 1;
+    }
+    let slice = &sample[start..sample.len().min(start + SCRIPT_SAMPLE_BYTES)];
+    let mut scores: Vec<(&'static str, f64, bool)> = Vec::new();
+    for &family in families {
+        let Some(enc) = family_representative(family) else { continue };
+        let Some(text) = enc.decode_without_bom_handling_and_without_replacement(slice) else { continue };
+        let mut p = ScriptProfile::default();
+        for ch in text.chars() {
+            let c = ch as u32;
+            if c < 0x80 {
+                continue;
+            }
+            if (0x3040..=0x30FF).contains(&c) {
+                p.kana += 1;
+            } else if (0xAC00..=0xD7A3).contains(&c) {
+                p.hangul += 1;
+                if common_scripts::common_hangul().contains(&ch) {
+                    p.common_hangul += 1;
+                }
+            } else if (0x3400..=0x4DBF).contains(&c) || (0x4E00..=0x9FFF).contains(&c) || (0x20000..=0x3134F).contains(&c) {
+                p.han += 1;
+                if common_scripts::common_han().contains(&ch) {
+                    p.common += 1;
+                }
+                if common_scripts::top_han().contains(&ch) {
+                    p.top += 1;
+                }
+                if common_scripts::jp_kanji().contains(&ch) {
+                    p.jp_kanji += 1;
+                }
+            } else if c == 0xFFFD {
+                p.fffd += 1;
+            } else {
+                p.other += 1;
+            }
+        }
+        let non_ascii = (p.han + p.kana + p.hangul + p.fffd + p.other) as f64;
+        if non_ascii == 0.0 {
+            scores.push((family, 0.0, false));
+            continue;
+        }
+        let han = p.han.max(1) as f64;
+        let kana = p.kana as f64 / non_ascii;
+        let hangul = p.hangul as f64 / non_ascii;
+        let han_weight = if p.hangul > 0 { 1.0 - hangul } else { 1.0 };
+        // Frequency carries twice the weight of commonness: GBK text read as Big5 still looks "common".
+        let mut score = han_weight * (p.common as f64 / han + 2.0 * p.top as f64 / han) - 2.0 * p.fffd as f64 / non_ascii;
+        let mut has_script_evidence = false;
+        // Script bonuses need enough evidence: a handful of noise syllables can hit the common set by chance.
+        if (family == "SJIS" || family == "EUCJP") && p.kana >= 4 {
+            // Kana rows are shared with GB2312, so the kanji decide: real Japanese kanji are common words.
+            score += kana.min(0.5) + p.jp_kanji as f64 / han;
+            has_script_evidence = true;
+        }
+        if family == "EUCKR" && p.hangul >= 3 {
+            let pure = p.common_hangul as f64 / p.hangul as f64;
+            score += hangul * if (p.hangul >= 8 && pure >= 0.35) || pure >= 0.5 { 1.5 } else { 0.2 };
+            has_script_evidence = true;
+        }
+        let enough_evidence = has_script_evidence || p.han >= 3;
+        scores.push((family, score, enough_evidence));
+    }
+    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let best = scores.first().copied();
+    let second = scores.get(1).map(|s| s.1).unwrap_or(0.0);
+    match best {
+        Some((family, score, enough))
+            if scores.len() > 1 && enough && score >= CONFIDENT_SCORE && score - second >= CONFIDENT_MARGIN =>
+        {
+            (Some(family), true)
+        }
+        other => (other.map(|(f, _, _)| f), false),
+    }
+}
+
+/// Reorder candidates so the chosen family comes first; stable, so narrowest-first order holds inside it.
+fn prefer_family(order: &mut Vec<&'static str>, family: &str) {
+    let (chosen, rest): (Vec<&'static str>, Vec<&'static str>) = order.iter().partition(|c| family_of(c) == family);
+    *order = chosen.into_iter().chain(rest).collect();
+}
+
 pub fn classify_bytes(raw: &[u8], preferred_legacy: Option<&str>, prefer_legacy_over_utf8: bool) -> Verdict {
     if raw.is_empty() {
         return Verdict {
@@ -565,18 +682,46 @@ pub fn classify_bytes(raw: &[u8], preferred_legacy: Option<&str>, prefer_legacy_
         }
     }
 
+    // Without a declared preference, the decoded sample chooses the family before the round-trip loop;
+    // a thin margin marks the bytes ambiguous instead of guessing (the TS core does the same).
+    let mut decided_family: Option<&'static str> = None;
+    let mut thin_evidence = false;
+    let pref_norm = preferred_legacy.and_then(|p| normalize_encoding(p).ok());
+    if pref_norm.is_none() {
+        let mut families: Vec<&'static str> = Vec::new();
+        for &c in &order {
+            let fam = family_of(c);
+            if !families.contains(&fam) {
+                families.push(fam);
+            }
+        }
+        if families.len() > 1 {
+            let (family, confident) = decide_family(raw, &families);
+            if confident {
+                if let Some(f) = family {
+                    decided_family = Some(f);
+                    prefer_family(&mut order, f);
+                }
+            } else {
+                thin_evidence = true;
+            }
+        }
+    }
+
     let mut matched: Vec<String> = Vec::new();
-    let mut families: Vec<&'static str> = Vec::new();
+    let mut pass_families: Vec<&'static str> = Vec::new();
+    let scan_all = pref_norm.is_none() && (thin_evidence || raw.len() <= 512 * 1024);
     for &cand in &order {
         if exact_round_trip(raw, cand) {
             matched.push(cand.to_string());
             let fam = family_of(cand);
-            if !families.contains(&fam) {
-                families.push(fam);
+            if !pass_families.contains(&fam) {
+                pass_families.push(fam);
             }
-            // In zero-config narrowest-first mode (or once the preferred legacy encoding matches),
-            // stop immediately at the first lossless round-trip match (matches TS `exhaustive: false`).
-            if preferred_legacy.is_none() || preferred_legacy.and_then(|p| normalize_encoding(p).ok()) == Some(cand) {
+            if pref_norm == Some(cand) {
+                break;
+            }
+            if !scan_all {
                 break;
             }
         }
@@ -592,13 +737,37 @@ pub fn classify_bytes(raw: &[u8], preferred_legacy: Option<&str>, prefer_legacy_
         };
     }
 
+    let mut cross_family_ambiguous = thin_evidence && pref_norm.is_none();
+    if let Some(df) = decided_family {
+        if !pass_families.contains(&df) {
+            cross_family_ambiguous = true;
+        }
+    }
+    if scan_all && cross_family_ambiguous {
+        if pass_families.len() <= 1 {
+            // Only a single encoding family round-tripped losslessly; impossible families cannot cause ambiguity.
+            cross_family_ambiguous = false;
+        } else {
+            // Re-score strictly among families that actually passed lossless round-trip.
+            let (narrowed_fam, narrowed_conf) = decide_family(raw, &pass_families);
+            if narrowed_conf {
+                if let Some(f) = narrowed_fam {
+                    cross_family_ambiguous = false;
+                    let (chosen_part, rest_part): (Vec<String>, Vec<String>) =
+                        matched.into_iter().partition(|c| family_of(c) == f);
+                    matched = chosen_part.into_iter().chain(rest_part).collect();
+                }
+            }
+        }
+    }
+
     let chosen = matched[0].clone();
     Verdict {
         kind: FileKind::Cjk,
         encoding: chosen,
         bom: false,
         candidates: matched,
-        cross_family_ambiguous: families.len() > 1 && preferred_legacy.is_none(),
+        cross_family_ambiguous,
     }
 }
 
