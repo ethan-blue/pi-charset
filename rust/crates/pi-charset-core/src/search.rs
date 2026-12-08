@@ -726,6 +726,36 @@ impl RootIndex {
         !found
     }
 
+    /// Remove an indexed document, reclaiming its exact `mem_bytes` and pruning stale trigram/symbol postings.
+    fn tombstone_doc(&mut self, doc_id: u32) {
+        let Some(old) = self.docs.get_mut(doc_id as usize).and_then(Option::take) else {
+            return;
+        };
+        let old_tris = extract_doc_trigrams(&old.text);
+        let est_old = old.text.len() + old.line_starts.len() * 8 + old_tris.len() * 4;
+        self.mem_bytes = self.mem_bytes.saturating_sub(est_old);
+        for tri in old_tris {
+            if let Some(list) = self.trigrams.get_mut(&tri) {
+                if let Ok(pos) = list.binary_search(&doc_id) {
+                    list.remove(pos);
+                }
+                if list.is_empty() {
+                    self.trigrams.remove(&tri);
+                }
+            }
+        }
+        if !old.symbols.is_empty() {
+            for sym in &old.symbols {
+                if let Some(list) = self.symbols.get_mut(&sym.name) {
+                    list.retain(|(id, _, _)| *id != doc_id);
+                    if list.is_empty() {
+                        self.symbols.remove(&sym.name);
+                    }
+                }
+            }
+        }
+    }
+
     /// Re-index or remove a single path from live disk bytes (used for watcher events & internal mutations).
     /// Directories are walked so a tree moved into the root is indexed as a whole.
     fn upsert_or_remove_path(&mut self, abs_path: &Path, store: Option<&CharsetStore>) {
@@ -745,7 +775,7 @@ impl RootIndex {
         if self.is_excluded(&canon) {
             self.large_files.remove(&key);
             if let Some(&id) = self.path_to_id.get(&key) {
-                self.docs[id as usize] = None;
+                self.tombstone_doc(id);
             }
             return;
         }
@@ -754,7 +784,7 @@ impl RootIndex {
                 if meta.len() > MAX_INDEX_FILE_BYTES {
                     self.large_files.insert(key.clone(), canon);
                     if let Some(&id) = self.path_to_id.get(&key) {
-                        self.docs[id as usize] = None;
+                        self.tombstone_doc(id);
                     }
                     return;
                 }
@@ -772,11 +802,15 @@ impl RootIndex {
                         let tris = extract_doc_trigrams(&fresh.text);
                         let est_mem = fresh.text.len() + fresh.line_starts.len() * 8 + tris.len() * 4;
                         if let Some(&doc_id) = self.path_to_id.get(&key) {
+                            self.tombstone_doc(doc_id);
+                            if self.mem_bytes + est_mem > self.max_mem_bytes {
+                                self.budget_exceeded = true;
+                                return;
+                            }
                             for tri in tris {
                                 let list = self.trigrams.entry(tri).or_default();
-                                if list.binary_search(&doc_id).is_err() {
-                                    list.push(doc_id);
-                                    list.sort_unstable();
+                                if let Err(pos) = list.binary_search(&doc_id) {
+                                    list.insert(pos, doc_id);
                                 }
                             }
                             for sym in &fresh.symbols {
@@ -786,6 +820,7 @@ impl RootIndex {
                                     entry.push(tuple);
                                 }
                             }
+                            self.mem_bytes += est_mem;
                             self.docs[doc_id as usize] = Some(fresh);
                         } else if !self.budget_exceeded && self.mem_bytes + est_mem <= self.max_mem_bytes {
                             let doc_id = self.docs.len() as u32;
@@ -807,7 +842,7 @@ impl RootIndex {
                     }
                     None => {
                         if let Some(&id) = self.path_to_id.get(&key) {
-                            self.docs[id as usize] = None;
+                            self.tombstone_doc(id);
                         }
                     }
                 }
@@ -816,7 +851,7 @@ impl RootIndex {
                 // Deleted or became a directory
                 self.large_files.remove(&key);
                 if let Some(&id) = self.path_to_id.get(&key) {
-                    self.docs[id as usize] = None;
+                    self.tombstone_doc(id);
                 }
             }
         }
@@ -893,7 +928,7 @@ impl RootIndex {
                 }
             }
             self.large_files = new_large;
-            // Tombstone deleted docs
+            // Tombstone deleted docs (reclaiming mem_bytes and pruning stale trigram postings)
             let dead_ids: Vec<u32> = self
                 .path_to_id
                 .iter()
@@ -901,7 +936,7 @@ impl RootIndex {
                 .map(|(_, &id)| id)
                 .collect();
             for id in dead_ids {
-                self.docs[id as usize] = None;
+                self.tombstone_doc(id);
             }
             for p in to_reload {
                 self.upsert_or_remove_path(&p, store);
@@ -987,6 +1022,7 @@ pub struct SearchEngine {
     roots: RwLock<HashMap<String, Arc<RwLock<RootIndex>>>>,
     max_index_mem_bytes: usize,
     scan_threads: usize,
+    active_cold_scans: AtomicUsize,
 }
 
 impl Default for SearchEngine {
@@ -1001,6 +1037,7 @@ impl SearchEngine {
             roots: RwLock::new(HashMap::new()),
             max_index_mem_bytes,
             scan_threads: scan_threads.clamp(1, 16),
+            active_cold_scans: AtomicUsize::new(0),
         }
     }
 
@@ -1340,9 +1377,20 @@ impl SearchEngine {
         limit: usize,
         t0: Instant,
     ) -> Result<SearchOutput, String> {
-        // Streaming single-pass early-exit for small `limit` (e.g. `limit=1`): inspects ONLY up to the first
-        // matching file(s) without walking or reading the rest of the workspace!
-        if limit <= 4 {
+        // Track concurrent cold scans so total OS scan workers stay within the process thread budget.
+        struct ScanGuard<'a>(&'a AtomicUsize);
+        impl Drop for ScanGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        let active_scans = self.active_cold_scans.fetch_add(1, Ordering::AcqRel) + 1;
+        let _scan_guard = ScanGuard(&self.active_cold_scans);
+        let allowed_threads = (self.scan_threads / active_scans).max(1);
+
+        // Streaming single-pass early-exit for small `limit` (e.g. `limit=1`) OR when the process thread budget
+        // allows only 1 scan worker (0 extra OS threads spawned beyond the worker pool!).
+        if limit <= 4 || allowed_threads <= 1 {
             let mut matched: Vec<(IndexedDoc, Vec<usize>)> = Vec::new();
             let mut checked = 0usize;
             let mut total_hits = 0usize;
@@ -1442,7 +1490,7 @@ impl SearchEngine {
             .hidden(false)
             .git_ignore(true)
             .ignore(true)
-            .threads(self.scan_threads)
+            .threads(allowed_threads)
             .build_parallel();
 
         walker.run(|| {
