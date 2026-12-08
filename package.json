@@ -1,6 +1,6 @@
 {
   "name": "pi-charset",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Encoding-aware read, write, edit, and grep extension for Pi",
   "type": "module",
   "license": "MIT",
@@ -83,10 +83,18 @@
     "typebox": "*"
   },
   "peerDependenciesMeta": {
-    "@earendil-works/pi-ai": { "optional": true },
-    "@earendil-works/pi-coding-agent": { "optional": true },
-    "@earendil-works/pi-tui": { "optional": true },
-    "typebox": { "optional": true }
+    "@earendil-works/pi-ai": {
+      "optional": true
+    },
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-tui": {
+      "optional": true
+    },
+    "typebox": {
+      "optional": true
+    }
   },
   "dependencies": {
     "iconv-lite": "^0.6.3",
@@ -94,7 +102,9 @@
   },
   "overrides": {
     "undici": "^8.12.3",
-    "@earendil-works/pi-coding-agent@1.8.0": { "minimatch": "11.0.10" }
+    "@earendil-works/pi-coding-agent@1.8.0": {
+      "minimatch": "11.0.10"
+    }
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.8.0",

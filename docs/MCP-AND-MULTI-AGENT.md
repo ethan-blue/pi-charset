@@ -6,7 +6,7 @@ When a team maintains a permanent legacy-encoded codebase (such as GBK embedded 
 
 `pi-charset` solves this with **one shared core, two runtime form factors, and one Git commit gate** reading the same repository `.pi-charset.json`:
 
-1. **Native Pi Extension (`src/index.ts`)**: Runs in-process with zero MCP overhead and full `shellGuard` interception.
+1. **Native Pi Extension (`src/index.ts`)**: Preserves Pi’s built-in tool names and `shellGuard` interception. Uses the Rust bridge for eligible searches and read views when the binary is available, with the TypeScript backend covering regular reads and mutations.
 2. **Same-Core Stdio MCP Server (`pi-charset-mcp`)**: Ships compiled standard ESM in `dist/` (runs cleanly when installed inside `node_modules/pi-charset/` with **no external MCP SDK dependencies** and **optional Pi peer dependencies** so standalone installs do not pull in Pi). Exposes the exact same deterministic byte classifier, Gate 1/2/3 write protection, SHA-1 baselines & request-level `expectedVersion` concurrency, Windows atomic retry replacement, 4 edit modes, multi-file `apply_patch`, multi-encoding `grep`, bounded views, controlled EOL/encoding repair, and zero-side-effect dry-run undo to **Codex**, **Antigravity**, **Claude Code**, **Cursor**, and **Windsurf**.
 3. **Git Pre-Commit Encoding Gate (`pi-charset install-hook`)**: Runs on the exact same compiled core (`dist/`), inspects actual Git index stage-0 blobs (`--staged`, handling Chinese/special paths via `-z` and honoring `.gitattributes` + `core.hooksPath`), and blocks damaged bytes, mixed CRLF/LF, or encoding drift before they enter Git history.
 
@@ -87,6 +87,12 @@ All 7 tools share one in-memory session `ReadScope` (SHA-1 read baselines + boun
 | `charset_grep` | Multi-encoding ripgrep (`UTF-8`, `GB18030`, `GBK`, `Big5`, `Shift_JIS`, `EUC-KR`, `EUC-JP`, `UTF-16`) with explicit failure propagation (`isError: true` on invalid regex) |
 | `charset_check` | Read-only file rule trace (`path` provided) or workspace health scan (`path` omitted) |
 | `charset_fix` | Controlled `normalize_eol`, `auto_fix_eol`, `convert`, and `undo` (with zero-side-effect `dryRun: true` preview) without touching shell scripts |
+
+`charset_read` and `charset_grep` include the displayed text in `structuredContent.text` as well as in the standard MCP text block. Clients that prefer structured output can still see source text and matching lines. A file edit should use the `version` returned by the read as `expectedVersion`.
+
+For a union of exact strings, pass `patterns` with up to 16 literals in place of `pattern`. Each matching line is returned once. For pagination, start with `page: {}` and a `limit` of up to 100. Continue with `page` set to the returned `nextCursor` and keep the same query, scope, and options. Pages use relative path and line order, require `context: 0`, and return matching lines. A cursor resumes a live query, so changes to the project can affect later pages.
+
+Multi-file patches preflight their inputs and atomically replace individual files. A failure after one replacement can leave already applied operations on disk. Inspect the per-operation results and use the batch undo entry when supplied.
 
 ---
 

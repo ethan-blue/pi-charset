@@ -8,6 +8,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ---
 
 ## [Unreleased]
+## [0.2.3] - 2026-12-08
+
+### Fixed & Hardened
+
+- **Windows snapshot cache never hit + post-write cache population (rust/crates/pi-charset-core/src/store.rs)**: unified FileStamp construction between the read cache and the write path (from_win_handle_info / from_meta_and_id) so the warm cache actually hits on Windows; the cache is populated directly from the Gate 2 read-back handle with a verdict.bom == plan.add_bom guard (a written literal leading U+FEFF keeps the cached text BOM-stripped).
+- **0x80 (€) misclassified as a GBK two-byte lead (rust/crates/pi-charset-core/src/encoding.rs)**: contains_gb18030_four_byte now requires a strict four-byte sequence, so the single-byte euro sign no longer forces the GB18030 path.
+- **Schema minItems/maxItems parity and in-place MCP validation (src/mcp/validate.ts, rust/crates/pi-charset-mcp/src/main.rs)**: both validators enforce array bounds; Rust caches tool schemas (OnceLock), validates batch members in place, and deserializes edits/expectedVersions without re-cloning.
+- **Paged search correctness and performance (rust/crates/pi-charset-core/src/search.rs)**: bypassIndex paged scans now use a parallel walk with per-worker buffers and a BTreeMap merge — the cold 300-file first page measured 282 ms serial vs 41 ms parallel (6.9x), 2.1x faster than the Node reference (86 ms); the indexed cold page (52 ms) also beats it. The bypassIndex schema description documents the tradeoff so clients can choose.
+
+### Optimized
+
+- **Single-pass O(1) CJK codecs (rust/crates/pi-charset-core/src/fast_codec.rs)**: per-codec lookup tables built in one pass replace the O(N x 24k) encoder scans for exact_round_trip and encode_strict, verified byte-for-byte across all 65,536 BMP code points and 6 CJK codecs; restore_line_endings_cow returns a borrowed view when line endings already match. On Windows NTFS: 1 MiB GBK read 152.6 -> 8.0 ms, write 83.8 -> 18.1 ms, 4-file patch 64.8 -> 19.1 ms.
+- **Index budget as a hard peak, LRU roots, watcher resilience (rust/crates/pi-charset-core/src/search.rs)**: per-document atomic reservation while decoding (peak near the budget instead of accounting after), full single-root budget with LRU eviction, Arc<IndexedDoc> zero-clone formatting, trigram/symbol posting reclamation on tombstone, and the watcher stays active when ancestor non-recursive watches fail.
+- **Lock and staging overhead (rust/crates/pi-charset-core/src/{lock,store,edit,config}.rs)**: single-canonicalize locking, single-handle open/verify/read-back on Windows, a stamp-validated sibling-inference cache, Arc-shared undo bytes, and parallel temp-file staging with sync_all across 2+ non-move patch files (std::thread::scope, RAII cleanup).
+- **Optional release signing (.github/workflows/release.yml)**: the Windows native binary is signed when WINDOWS_CERT_BASE64 / WINDOWS_CERT_PASSWORD secrets exist; unsigned builds document the ~1 ms per-file Defender inspection penalty.
+
+### Added
+
+- **Real host-client acceptance (test/pi-cli-end-to-end.test.ts, test/pi-native-bridge.test.ts)**: a real Pi CLI runs search, read, and edit against the packaged candidate with byte verification; the native bridge keeps the child process referenced while requests are pending; structuredContent.text now carries grep/read bodies so Claude Code's model-visible results include match lines.
+- **Paged-grep benchmark record (test/perf/native-review-v022.mjs, test/perf/results/windows-native-review-v022.json)**: A/B/A/B matrices for read/write/edit/patch/hot grep across the installed v0.2.2 binary, the candidate, and the Node reference.
+
 
 ## [0.2.2] - 2026-12-08
 

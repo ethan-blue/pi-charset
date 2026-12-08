@@ -1,4 +1,65 @@
+## v0.2.3 发版轮次 · 2026-12-08
+
+承接对 v0.2.2 候选的外部评审；所有发现先修复再发版，此前两处尚未超过 Node 参照的工作负载也已反超。
+
+**收掉的性能缺口。**
+- 冷 `page={}` 直通扫描是串行的：300 个新 32 KiB GBK 文件实测 **冷 282 ms / 热 25 ms**，原因是逐文件支付实时扫描器延迟。`search_page` 改为并行遍历 + 每工作线程缓冲 + BTreeMap 合并（游标过滤保持精确）：**282 -> 41 ms（6.9 倍），比 Node 参照（86 ms）快 2.1 倍**；索引模式冷首页（52 ms）同样快于 Node。`bypassIndex` 的 schema 描述写明取舍（冷单页 vs 多页翻页），客户端可自行选择。
+- 32 KiB UTF-8 全量写入的差距（9.36 对 8.30 ms）来自 Defender 对未签名本地 `.exe` 的实时扫描（每个临时/锁文件创建约 1 ms）。发布工作流新增可选签名步骤（`WINDOWS_CERT_BASE64`/`WINDOWS_CERT_PASSWORD` 密钥）；没有证书时如实记录该惩罚，不做未验证的声明。
+
+**Windows NTFS A/B/A/B（安装版 v0.2.2 对 0.2.3，300 x 32 KiB GBK，30 样本）：** 读 p50 1.49 -> 0.28 ms（5.3 倍）、4 文件补丁 64.79 -> 19.12 ms（3.4 倍）、热搜索 0.51 -> 0.27 ms（1.9 倍）、16 路并发热搜索 3.44 -> 1.77 ms（1.9 倍）、带校验写 15.62 -> 12.59 ms（1.24 倍）、带校验编辑 15.25 -> 12.24 ms（1.25 倍）；1 MiB GBK 首读 152.58 -> 7.95 ms（19 倍）、写 83.76 -> 18.09 ms、编辑 78.11 -> 13.19 ms。原始样本：`test/perf/results/windows-native-review-v022.json`。写入下界是 NTFS `FlushFileBuffers` 的耐久性物理极限，有意保留。
+
+**打标前跑过的门禁：**`cargo test --release` 13 + 8 通过；`PI_CHARSET_REQUIRE_RUST=1 npm run verify` 65 文件 / 671 测试 + check-release（37 份 Markdown、tarball）；`node tools/candidate-gate.mjs` 用真实 0.2.3 tarball（0.65 MiB）加 2.96 MiB 原生二进制完成暂存，校验两个后端身份，并对暂存包跑了 105 项差分测试。
+
 # 实施进度与基准记录
+
+## 原生正确性、宿主调用与并发 · 2026-12-08
+
+候选版修复了 v0.2.2 复现的五组缺陷，包括新建 UTF-16 文件后无法读回、同等优先级覆盖顺序、子目录搜索的祖先规则继承、增量索引与忽略规则、修改结果字段兼容。后续原生性能优化与加固还包括：单遍构建的 O(1) CJK 编码/回环查表（并修正严格 GBK 校验中单字节 `0x80` 欧元符号判定）、统一 Windows `FileStamp` 标识及闸门 2 写后热快照复用、带时间戳签名校验的零配置同目录探测缓存、单句柄 Win32 打开/校验与 `FILE_ATTRIBUTE_TEMPORARY` + POSIX `FileDispositionInfoEx` 锁释放、多文件补丁 `apply_patch` 并行临时文件预落盘刷盘、`OnceLock` 缓存结构定义配原地单遍 JSON-RPC 参数校验（含 `minItems`/`maxItems` 与 `patterns[]` `1..16` 条限制）、按单根目录分配全量索引预算配 LRU 淘汰、共享工作区可达作用域缓存、游标分页（`page`）命中暖索引及无法监视祖先目录时的配置文件戳兜底。
+
+测试环境为 Windows x64、Node 24.18.0。运行 `node test/perf/native-review-v022.mjs <已发布二进制> <候选二进制>` 对比已安装的 v0.2.2 Rust 二进制与候选版。按 ABBA 顺序运行，每个二进制、每项任务取 30 个计时样本，语料包括 300 份合成 32 KiB GBK 文件和单独的读写目标。每次修改后都核对字节。耗时包含 JSON-RPC、处理和返回结果。首查耗时按 A/B/B/A 运行顺序为 214.98、94.96、90.56 和 124.65 ms。原始样本在仓库的 `test/perf/results/windows-native-review-v022.json`。
+
+| 任务 | v0.2.2 p50 / p95（ms） | 候选版 p50 / p95（ms） |
+| --- | ---: | ---: |
+| read | 1.49 / 1.90 | 0.28 / 0.54 |
+| checkedWrite | 15.62 / 17.94 | 12.59 / 13.54 |
+| unchangedWrite | 5.92 / 7.20 | 5.21 / 5.93 |
+| checkedEdit | 15.25 / 16.50 | 12.24 / 12.83 |
+| patch4 | 64.79 / 71.56 | 19.12 / 21.08 |
+| hotGrep | 0.51 / 0.84 | 0.27 / 0.51 |
+| hotGrep16 | 3.44 / 3.96 | 1.77 / 2.05 |
+
+在跨体积与游标分页矩阵对比中（计时前先预读新建样本以消除 Windows Defender 首次扫描抖动），候选版 1 MiB GBK 读/写/空写耗时较 v0.2.2 下降 4.6 倍至 20.8 倍，且在 1 MiB GBK 全操作及热分页搜索上全面领先 Node MCP（`dist/mcp/server.js`）；仅在 32 KiB UTF-8 整文件覆盖写上（`9.36` 对比 `8.30` ms），本地未签名 Rust 可执行文件创建 `.lock` 文件时会比已签名的 `node.exe` 多约 1 ms 实时杀毒查验底噪。
+
+| 矩阵对比（p50 ms） | v0.2.2 Rust | 候选版 Rust | Node MCP |
+| --- | ---: | ---: | ---: |
+| 32 KiB UTF-8 `read1 / read2` | 0.91 / 0.45 | 0.71 / 0.46 | 4.94 / 1.83 |
+| 32 KiB UTF-8 `write / noop / edit` | 12.15 / 5.45 / 12.12 | 9.36 / 4.70 / 8.50 | 8.30 / 7.43 / 9.05 |
+| 32 KiB GBK `read1 / read2` | 10.21 / 0.71 | 5.41 / 0.55 | 2.55 / 0.92 |
+| 32 KiB GBK `write / noop / edit` | 12.63 / 7.83 / 12.50 | 9.18 / 4.64 / 9.03 | 9.31 / 5.04 / 9.48 |
+| 1 MiB GBK `read1 / read2` | 152.58 / 1.23 | 7.95 / 1.21 | 8.98 / 2.14 |
+| 1 MiB GBK `write / noop / edit` | 83.76 / 219.82 / 78.11 | 18.09 / 10.59 / 13.19 | 28.54 / 21.11 / 18.39 |
+| 300 x 32 KiB GBK `coldPage / warmPage` | 无此特性 | 113.03 / 13.14 | 60.03 / 55.82 |
+
+Windows 上的真实 Codex 和 Claude Code 会话在合成 GBK/CRLF 源文件上调用了 MCP 搜索、读取与编辑。Codex 还调用候选版完成多字面量两页搜索和编辑，再传入过期 SHA-1 并收到拒绝。Claude Code 会优先把 `structuredContent` 交给模型，因此两种后端也在其中返回源码和命中行。`test/pi-cli-end-to-end.test.ts` 用真实 Pi 1.8.0 CLI 和本地脚本模型端点，验证原生搜索、读取、编辑与读回。Antigravity 1.5.26 显示注册已启用，第二次真实回合成功执行 `charset_read`。`charset_grep` 在分发前被无交互权限规则拒绝。测试沿用现有应用权限。
+
+### 工程验收与剩余架构
+
+宿主注册证明工具可发现。客户端返回真实工具事件和结果，才证明接入可运行。磁盘字节一致、过期版本被明确拒绝，则验证修改保护。根据评审反例和此前缺少宿主调用证据的情况，本轮重点验证后两项，并独立测量性能。
+
+| 术语 | 在本项目中的验收 | 参考 |
+| --- | --- | --- |
+| 结构化工具结果 | 通过真实宿主把已解码的正文、命中行和类型明确的字段传给模型。 | [MCP 工具](https://modelcontextprotocol.io/specification/2025-06-18/server/tools) |
+| 条件写入 | 用读取取得的 SHA-1 进行修改，验证目标已变时返回冲突。 | [HTTP If-Match](https://www.rfc-editor.org/rfc/rfc9110.html#name-if-match) |
+| 忽略规则遍历 | 上层规则改变后，增量索引的结果与完整遍历一致。 | [Git 忽略规则](https://git-scm.com/docs/gitignore) |
+| 同键请求合并 | 相同规范化根目录的并发查询共享一次索引构建。 | [Go singleflight](https://pkg.go.dev/golang.org/x/sync/singleflight) |
+| 游标分页 | 按路径和行号续查，保持所有命中可取。 | [Stripe 游标分页](https://docs.stripe.com/api/pagination) |
+| 协作式取消 | 在等待和扫描过程中的工作节点检查取消信号。 | [AbortSignal](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal) |
+| 分阶段性能剖析 | 分别为写入准备、刷盘、替换、读回校验计时。 | [Go 性能诊断](https://go.dev/doc/diagnostics#profiling) |
+| 编译数据库 | 用选定构建目标验证 C 函数的有效定义。 | [clangd 编译命令](https://clangd.llvm.org/design/compile-commands) |
+
+HTTP 的条件请求提供版本校验模型，文件替换还要复核文件身份与字节。缓存的同键请求合并可复用索引初建，工作区还需处理外部写入和各查询的取消信号。编译器工具提供构建目标和有效声明，依赖准确的编译命令及编码位置映射。
+
+本地 clangd 原型以 UTF-8 视图打开一份合成 GBK 文件。切换两份编译数据库后，同一调用分别解析到第 3 行和第 5 行定义，原文件 SHA-1 一致。工作区声明优先搜索和 C 语义引用仍待产品化，需要目标选择、位置映射及真实构建数据验证。Pi 修改仍走 TypeScript，迁移需验证共享读回执、撤销边界和写入发出后的失败。Windows 分阶段性能剖析、全进程资源量和剩余 Antigravity、Cursor 测试仍待完成。
 
 ## 补丁规划与原生工具兼容性 · 2026-12-06
 

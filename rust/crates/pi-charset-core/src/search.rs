@@ -13,7 +13,7 @@
 
 use crate::encoding::{classify_bytes, decode_strict, is_image_header, FileKind};
 use crate::hashline::line_hash;
-use crate::lock::{canonical_lock_key, canonical_lock_path};
+use crate::lock::{canonical_lock_path, normalize_path_key};
 use crate::read_view::{extract_all_symbols, SymbolEntry};
 use crate::store::{CharsetStore, FileStamp};
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
@@ -24,19 +24,20 @@ use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_GREP_BYTES: usize = 50 * 1024;
 const MAX_GREP_LINE_LEN: usize = 500;
 const MAX_INDEX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const DEFAULT_MAX_INDEX_MEM_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INDEX_ROOTS: usize = 4;
 
 #[derive(Debug, Clone, Default)]
 pub struct SearchQuery {
@@ -49,14 +50,19 @@ pub struct SearchQuery {
     pub limit: Option<usize>,
     pub files_only: bool,
     pub hashlines: bool,
+    pub page: Option<SearchCursor>,
     /// When true, bypasses the hot trigram index and runs SIMD-prefiltered live disk scan.
     pub bypass_index: bool,
     /// Observed between files and between candidates so a cancelled search stops burning CPU.
     pub cancel: Option<std::sync::Arc<AtomicBool>>,
 }
 
-fn cancelled(cancel: &Option<std::sync::Arc<AtomicBool>>) -> bool {
-    cancel.as_ref().map(|c| c.load(Ordering::Acquire)).unwrap_or(false)
+fn cancelled(cancel: &Option<Arc<AtomicBool>>) -> bool {
+    cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
+}
+
+fn check_cancel(cancel: &Option<Arc<AtomicBool>>) -> Result<(), String> {
+    if cancelled(cancel) { Err("[CANCELLED; not_applied] Search cancelled.".into()) } else { Ok(()) }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +75,13 @@ pub struct SearchStats {
     pub index_mem_bytes: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SearchCursor {
+    pub after_path: Option<String>,
+    pub after_line: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchOutput {
     pub text: String,
@@ -76,6 +89,8 @@ pub struct SearchOutput {
     pub truncated: bool,
     pub match_limit_reached: bool,
     pub bytes_limit_reached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<SearchCursor>,
     pub stats: SearchStats,
 }
 
@@ -171,6 +186,14 @@ struct IndexedDoc {
 }
 
 impl IndexedDoc {
+    fn relative_to<'a>(&'a self, scope: &Path, workspace: &Path) -> Option<std::borrow::Cow<'a, str>> {
+        if scope == workspace {
+            return Some(std::borrow::Cow::Borrowed(&self.rel_path));
+        }
+        let rel = self.abs_path.strip_prefix(scope).ok()?;
+        Some(std::borrow::Cow::Owned(rel.to_string_lossy().replace('\\', "/")))
+    }
+
     fn from_raw_bytes(
         root: &Path,
         abs_path: PathBuf,
@@ -500,11 +523,20 @@ struct LiveWatcher {
     active: bool,
     need_rescan: Arc<AtomicBool>,
     dirty_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    has_unwatched_ancestors: bool,
+    unwatched_ancestors: Mutex<Vec<(PathBuf, Option<(u64, u128)>)>>,
     _watcher: Option<RecommendedWatcher>,
+}
+
+fn policy_file_stamp(path: &Path) -> Option<(u64, u128)> {
+    fs::metadata(path)
+        .ok()
+        .map(|m| (m.len(), FileStamp::from_meta(&m).mtime_ns))
 }
 
 impl LiveWatcher {
     fn start(root: &Path) -> Self {
+        let watched_root = root.to_path_buf();
         let need_rescan = Arc::new(AtomicBool::new(false));
         let dirty_paths = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
         let need_cb = Arc::clone(&need_rescan);
@@ -524,6 +556,17 @@ impl LiveWatcher {
                             continue;
                         }
                     }
+                    if p == watched_root {
+                        if matches!(ev.kind, notify::EventKind::Remove(_) | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))) {
+                            need_cb.store(true, Ordering::Release);
+                        }
+                        continue;
+                    }
+                    let temporary = p.file_name().and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains(".pi-charset.") && n.ends_with(".tmp"));
+                    if temporary || !p.starts_with(&watched_root) {
+                        continue;
+                    }
                     if set.len() >= 1024 {
                         set.clear();
                         need_cb.store(true, Ordering::Release);
@@ -538,10 +581,22 @@ impl LiveWatcher {
         });
 
         let mut active = false;
+        let mut fallback_stamps = Vec::new();
         let _watcher = match watcher_res {
             Ok(mut w) => {
                 if w.watch(root, RecursiveMode::Recursive).is_ok() {
+                    // WalkBuilder and the encoding resolver both inherit policy from ancestors.
+                    // If watching an ancestor fails (e.g. drive root or restricted dir), keep recursive
+                    // root watching active and track ancestor policy-file stamps instead.
                     active = true;
+                    for dir in root.ancestors().skip(1) {
+                        if w.watch(dir, RecursiveMode::NonRecursive).is_err() {
+                            for name in [".pi-charset.json", ".gitignore", ".ignore"] {
+                                let p = dir.join(name);
+                                fallback_stamps.push((p.clone(), policy_file_stamp(&p)));
+                            }
+                        }
+                    }
                     Some(w)
                 } else {
                     None
@@ -549,24 +604,59 @@ impl LiveWatcher {
             }
             Err(_) => None,
         };
+        let has_unwatched_ancestors = !fallback_stamps.is_empty();
         Self {
             active,
             need_rescan,
             dirty_paths,
+            has_unwatched_ancestors,
+            unwatched_ancestors: Mutex::new(fallback_stamps),
             _watcher,
+        }
+    }
+
+    fn unwatched_policy_changed(&self) -> bool {
+        if !self.has_unwatched_ancestors {
+            return false;
+        }
+        let list = self.unwatched_ancestors.lock();
+        list.iter().any(|(p, prev)| policy_file_stamp(p) != *prev)
+    }
+
+    fn refresh_unwatched_stamps(&self) {
+        if !self.has_unwatched_ancestors {
+            return;
+        }
+        let mut list = self.unwatched_ancestors.lock();
+        for (p, prev) in list.iter_mut() {
+            *prev = policy_file_stamp(p);
         }
     }
 }
 
+fn search_walk_reaches(root: &Path, target: &Path) -> bool {
+    let scope = target.to_path_buf();
+    WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .ignore(true)
+        .filter_entry(move |entry| scope.starts_with(entry.path()))
+        .build()
+        .flatten()
+        .any(|entry| entry.path() == target)
+}
+
 struct RootIndex {
     root: PathBuf,
-    docs: Vec<Option<IndexedDoc>>,
+    docs: Vec<Option<Arc<IndexedDoc>>>,
+    free_ids: Vec<u32>,
     path_to_id: HashMap<String, u32>,
     /// Files > MAX_INDEX_FILE_BYTES tracked separately so they are NEVER excluded from search!
     large_files: HashMap<String, PathBuf>,
     trigrams: HashMap<u32, Vec<u32>>,
     symbols: HashMap<String, Vec<(u32, usize, usize)>>,
     dirty_ids: HashSet<u32>,
+    reachable_scopes: Mutex<HashMap<PathBuf, bool>>,
     mem_bytes: usize,
     max_mem_bytes: usize,
     budget_exceeded: bool,
@@ -579,9 +669,23 @@ struct RootIndex {
 }
 
 impl RootIndex {
-    fn build(root: &Path, max_mem_bytes: usize, store: Option<&CharsetStore>) -> Self {
+    fn is_scope_reachable(&self, target: &Path) -> bool {
+        if let Some(&cached) = self.reachable_scopes.lock().get(target) {
+            return cached;
+        }
+        let reachable = search_walk_reaches(&self.root, target);
+        let mut map = self.reachable_scopes.lock();
+        if map.len() >= 256 {
+            map.clear();
+        }
+        map.insert(target.to_path_buf(), reachable);
+        reachable
+    }
+
+    fn build(root: &Path, max_mem_bytes: usize, store: Option<&CharsetStore>, cancel: &Option<Arc<AtomicBool>>) -> Result<Self, String> {
+        check_cancel(cancel)?;
         let watcher = LiveWatcher::start(root);
-        let root_enc_hint = store.and_then(|s| s.effective_encoding_hint(root));
+        let root_enc_hint = store.and_then(|s| s.effective_encoding_hint_for_dir(root));
         let store_default_enc = store.and_then(|s| s.default_encoding.clone());
         let prefer_legacy = store.map(|s| s.prefer_legacy_over_utf8).unwrap_or(false);
 
@@ -595,6 +699,7 @@ impl RootIndex {
             .build()
             .flatten()
         {
+            check_cancel(cancel)?;
             if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 if entry.file_name() == ".pi-charset.json" {
                     has_nested_config = true;
@@ -605,7 +710,7 @@ impl RootIndex {
                     continue;
                 }
                 if m.len() > MAX_INDEX_FILE_BYTES {
-                    large_files.insert(canonical_lock_key(&p), p);
+                    large_files.insert(normalize_path_key(&p), p);
                     continue;
                 }
                 files.push((p, FileStamp::from_meta(&m)));
@@ -621,9 +726,12 @@ impl RootIndex {
         let parsed: Vec<(IndexedDoc, Vec<u32>)> = files
             .into_par_iter()
             .filter_map(|(p, stamp)| {
+                if cancelled(cancel) || exceeded.load(Ordering::Acquire) {
+                    return None;
+                }
                 let pref = if has_nested_config {
                     store
-                        .and_then(|s| s.effective_encoding_hint(&p))
+                        .and_then(|s| s.effective_encoding_hint_for_file(&p))
                         .or_else(|| root_enc_hint.clone())
                 } else {
                     root_enc_hint.clone()
@@ -653,7 +761,7 @@ impl RootIndex {
             })
             .collect();
 
-        let mut docs: Vec<Option<IndexedDoc>> = Vec::with_capacity(parsed.len());
+        let mut docs: Vec<Option<Arc<IndexedDoc>>> = Vec::with_capacity(parsed.len());
         let mut path_to_id: HashMap<String, u32> = HashMap::with_capacity(parsed.len());
         let mut trigrams: HashMap<u32, Vec<u32>> = HashMap::new();
         let symbols: HashMap<String, Vec<(u32, usize, usize)>> = HashMap::new();
@@ -661,25 +769,29 @@ impl RootIndex {
         let budget_exceeded = exceeded.load(Ordering::Acquire);
 
         for (doc, tris) in parsed {
+            check_cancel(cancel)?;
             let est_doc_mem = doc.text.len() + doc.line_starts.len() * 8 + tris.len() * 4;
             let doc_id = docs.len() as u32;
-            let key = canonical_lock_key(&doc.abs_path);
+            let key = normalize_path_key(&doc.abs_path);
             path_to_id.insert(key, doc_id);
             for tri in tris {
                 trigrams.entry(tri).or_default().push(doc_id);
             }
             mem_bytes += est_doc_mem;
-            docs.push(Some(doc));
+            docs.push(Some(Arc::new(doc)));
         }
 
-        Self {
+        check_cancel(cancel)?;
+        Ok(Self {
             root: root.to_path_buf(),
             docs,
+            free_ids: Vec::new(),
             path_to_id,
             large_files,
             trigrams,
             symbols,
             dirty_ids: HashSet::new(),
+            reachable_scopes: Mutex::new(HashMap::new()),
             mem_bytes,
             max_mem_bytes,
             budget_exceeded,
@@ -688,10 +800,10 @@ impl RootIndex {
             store_default_enc,
             prefer_legacy,
             has_nested_config,
-        }
+        })
     }
 
-    fn mark_dirty(&mut self, abs_path: &Path) {
+    fn mark_dirty(&self, abs_path: &Path) {
         let canon = canonical_lock_path(abs_path);
         if let Some(name) = canon.file_name().and_then(|n| n.to_str()) {
             if matches!(name, ".gitignore" | ".ignore" | ".pi-charset.json") {
@@ -704,62 +816,9 @@ impl RootIndex {
         }
     }
 
-    /// True when the walk that built the index would have skipped this path: `.git` internals or any
-    /// `.gitignore` / `.ignore` rule along the ancestor chain from `self.root` down to `canon`'s parent
-    /// (including directory rules like `ignored_dir/` on `ignored_dir/secret.c`, while keeping dotfiles like
-    /// `.github/workflows/ci.yml` consistent with `.hidden(false)`).
+    /// Use the same parent rules and directory reachability as the full walk.
     fn is_excluded(&self, canon: &Path) -> bool {
-        let rel = canon.strip_prefix(&self.root).unwrap_or(canon);
-        if rel.components().any(|c| matches!(c, std::path::Component::Normal(name) if name == ".git")) {
-            return true;
-        }
-        // Collect ancestor directories from `self.root` down to `canon.parent()` so parent directory ignore
-        // rules apply before deeper negation rules, matching `ignore::WalkBuilder`.
-        let mut ancestors: Vec<PathBuf> = Vec::new();
-        let mut cur = canon.parent();
-        while let Some(dir) = cur {
-            ancestors.push(dir.to_path_buf());
-            if dir == self.root {
-                break;
-            }
-            cur = dir.parent();
-        }
-        ancestors.reverse();
-
-        // Match WalkBuilder's `require_git(true)` default: only apply `.gitignore` when inside a Git repository,
-        // while always applying `.ignore` files.
-        let in_git_repo = {
-            let mut probe = Some(self.root.as_path());
-            let mut found = false;
-            while let Some(d) = probe {
-                if d.join(".git").exists() {
-                    found = true;
-                    break;
-                }
-                probe = d.parent();
-            }
-            found
-        };
-
-        let mut ignored = false;
-        for dir in ancestors {
-            let names: &[&str] = if in_git_repo { &[".gitignore", ".ignore"] } else { &[".ignore"] };
-            for ignore_file in names {
-                let path = dir.join(ignore_file);
-                if path.is_file() {
-                    let mut builder = ignore::gitignore::GitignoreBuilder::new(&dir);
-                    let _ = builder.add(&path);
-                    if let Ok(gi) = builder.build() {
-                        match gi.matched_path_or_any_parents(canon, false) {
-                            ignore::Match::Ignore(_) => ignored = true,
-                            ignore::Match::Whitelist(_) => ignored = false,
-                            ignore::Match::None => {}
-                        }
-                    }
-                }
-            }
-        }
-        ignored
+        !search_walk_reaches(&self.root, canon)
     }
 
     /// Remove an indexed document, reclaiming its exact `mem_bytes` and pruning stale trigram/symbol postings.
@@ -767,6 +826,8 @@ impl RootIndex {
         let Some(old) = self.docs.get_mut(doc_id as usize).and_then(Option::take) else {
             return;
         };
+        self.path_to_id.remove(&normalize_path_key(&old.abs_path));
+        self.free_ids.push(doc_id);
         let old_tris = extract_doc_trigrams(&old.text);
         let est_old = old.text.len() + old.line_starts.len() * 8 + old_tris.len() * 4;
         self.mem_bytes = self.mem_bytes.saturating_sub(est_old);
@@ -800,6 +861,9 @@ impl RootIndex {
             return;
         }
         if canon.is_dir() {
+            if self.is_excluded(&canon) {
+                return;
+            }
             let mut saw_config = false;
             for entry in WalkBuilder::new(&canon).hidden(false).git_ignore(true).ignore(true).build().flatten() {
                 if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
@@ -825,12 +889,9 @@ impl RootIndex {
             }
             self.watcher.need_rescan.store(true, Ordering::Release);
         }
-        let key = canonical_lock_key(&canon);
-        if self.is_excluded(&canon) {
-            self.large_files.remove(&key);
-            if let Some(&id) = self.path_to_id.get(&key) {
-                self.tombstone_doc(id);
-            }
+        let key = normalize_path_key(&canon);
+        if canon.is_file() && !self.path_to_id.contains_key(&key) && !self.large_files.contains_key(&key)
+            && self.is_excluded(&canon) {
             return;
         }
         match fs::metadata(&canon) {
@@ -845,7 +906,7 @@ impl RootIndex {
                 self.large_files.remove(&key);
                 let pref = if self.has_nested_config {
                     store
-                        .and_then(|s| s.effective_encoding_hint(&canon))
+                        .and_then(|s| s.effective_encoding_hint_for_file(&canon))
                         .or_else(|| self.root_enc_hint.clone())
                 } else {
                     self.root_enc_hint.clone()
@@ -857,42 +918,27 @@ impl RootIndex {
                         let est_mem = fresh.text.len() + fresh.line_starts.len() * 8 + tris.len() * 4;
                         if let Some(&doc_id) = self.path_to_id.get(&key) {
                             self.tombstone_doc(doc_id);
-                            if self.mem_bytes + est_mem > self.max_mem_bytes {
-                                self.budget_exceeded = true;
-                                return;
-                            }
-                            for tri in tris {
-                                let list = self.trigrams.entry(tri).or_default();
-                                if let Err(pos) = list.binary_search(&doc_id) {
-                                    list.insert(pos, doc_id);
-                                }
-                            }
-                            for sym in &fresh.symbols {
-                                let entry = self.symbols.entry(sym.name.clone()).or_default();
-                                let tuple = (doc_id, sym.start_line, sym.end_line);
-                                if !entry.contains(&tuple) {
-                                    entry.push(tuple);
-                                }
-                            }
-                            self.mem_bytes += est_mem;
-                            self.docs[doc_id as usize] = Some(fresh);
-                        } else if !self.budget_exceeded && self.mem_bytes + est_mem <= self.max_mem_bytes {
-                            let doc_id = self.docs.len() as u32;
-                            for tri in tris {
-                                self.trigrams.entry(tri).or_default().push(doc_id);
-                            }
-                            for sym in &fresh.symbols {
-                                self.symbols
-                                    .entry(sym.name.clone())
-                                    .or_default()
-                                    .push((doc_id, sym.start_line, sym.end_line));
-                            }
-                            self.path_to_id.insert(key, doc_id);
-                            self.mem_bytes += est_mem;
-                            self.docs.push(Some(fresh));
-                        } else {
-                            self.budget_exceeded = true;
                         }
+                        if self.budget_exceeded || self.mem_bytes + est_mem > self.max_mem_bytes {
+                            self.budget_exceeded = true;
+                            return;
+                        }
+                        let doc_id = self.free_ids.pop().unwrap_or_else(|| {
+                            let id = self.docs.len() as u32;
+                            self.docs.push(None);
+                            id
+                        });
+                        for tri in tris {
+                            let list = self.trigrams.entry(tri).or_default();
+                            let pos = list.partition_point(|id| *id < doc_id);
+                            list.insert(pos, doc_id);
+                        }
+                        for sym in &fresh.symbols {
+                            self.symbols.entry(sym.name.clone()).or_default().push((doc_id, sym.start_line, sym.end_line));
+                        }
+                        self.path_to_id.insert(key, doc_id);
+                        self.mem_bytes += est_mem;
+                        self.docs[doc_id as usize] = Some(Arc::new(fresh));
                     }
                     None => {
                         if let Some(&id) = self.path_to_id.get(&key) {
@@ -928,24 +974,31 @@ impl RootIndex {
 
     /// Reconcile index against OS watcher events (sub-microsecond when nothing changed; incremental on dirty paths;
     /// full stat-reconcile on `need_rescan` overflow or inactive watcher).
-    fn reconcile(&mut self, store: Option<&CharsetStore>) {
+    fn reconcile(&mut self, store: Option<&CharsetStore>, cancel: &Option<Arc<AtomicBool>>) -> Result<(), String> {
+        check_cancel(cancel)?;
         // Fast in-memory check whether store runtime defaults changed (0 syscalls!).
         let cur_default = store.and_then(|s| s.default_encoding.clone());
         let cur_pref = store.map(|s| s.prefer_legacy_over_utf8).unwrap_or(self.prefer_legacy);
         if cur_default != self.store_default_enc || cur_pref != self.prefer_legacy {
-            *self = Self::build(&self.root, self.max_mem_bytes, store);
-            return;
+            *self = Self::build(&self.root, self.max_mem_bytes, store, cancel)?;
+            return Ok(());
         }
 
-        let need_full = !self.watcher.active || self.watcher.need_rescan.swap(false, Ordering::AcqRel);
+        let unwatched_dirty = self.watcher.unwatched_policy_changed();
+        let need_full = !self.watcher.active
+            || self.watcher.need_rescan.swap(false, Ordering::AcqRel)
+            || unwatched_dirty;
         if need_full {
+            self.reachable_scopes.lock().clear();
+            self.watcher.refresh_unwatched_stamps();
             if let Some(s) = store {
                 s.invalidate_config_cache();
             }
-            let cur_hint = store.and_then(|s| s.effective_encoding_hint(&self.root));
+            let cur_hint = store.and_then(|s| s.effective_encoding_hint_for_dir(&self.root));
             if cur_hint != self.root_enc_hint {
-                *self = Self::build(&self.root, self.max_mem_bytes, store);
-                return;
+                self.watcher.need_rescan.store(true, Ordering::Release);
+                *self = Self::build(&self.root, self.max_mem_bytes, store, cancel)?;
+                return Ok(());
             }
         }
         let dirty: Vec<PathBuf> = {
@@ -971,6 +1024,10 @@ impl RootIndex {
                 .build()
                 .flatten()
             {
+                if let Err(err) = check_cancel(cancel) {
+                    self.watcher.need_rescan.store(true, Ordering::Release);
+                    return Err(err);
+                }
                 if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                     continue;
                 }
@@ -978,17 +1035,20 @@ impl RootIndex {
                     saw_nested_config = true;
                 }
                 let p = entry.into_path();
-                let key = canonical_lock_key(&p);
+                let key = normalize_path_key(&p);
                 live_keys.insert(key.clone());
                 let Ok(meta) = fs::metadata(&p) else { continue };
                 if meta.len() > MAX_INDEX_FILE_BYTES {
+                    if let Some(&id) = self.path_to_id.get(&key) {
+                        self.tombstone_doc(id);
+                    }
                     new_large.insert(key, p);
                     continue;
                 }
                 let stamp = FileStamp::for_path(&p, &meta);
                 // A changed .pi-charset.json in any ancestor alters the decode hint: such files re-decode
                 // even though their bytes and mtime did not change.
-                let cur_hint = store.and_then(|s| s.effective_encoding_hint(&p));
+                let cur_hint = store.and_then(|s| s.effective_encoding_hint_for_file(&p));
                 let up_to_date = self
                     .path_to_id
                     .get(&key)
@@ -1013,14 +1073,22 @@ impl RootIndex {
                 self.tombstone_doc(id);
             }
             for p in to_reload {
+                if let Err(err) = check_cancel(cancel) {
+                    self.watcher.need_rescan.store(true, Ordering::Release);
+                    return Err(err);
+                }
                 self.upsert_or_remove_path(&p, store);
             }
             self.dirty_ids.clear();
-            return;
+            return check_cancel(cancel);
         }
 
         // Fast incremental path: process only watcher-reported dirty paths + internal dirty_ids!
         for p in dirty {
+            if let Err(err) = check_cancel(cancel) {
+                self.watcher.need_rescan.store(true, Ordering::Release);
+                return Err(err);
+            }
             self.upsert_or_remove_path(&p, store);
         }
         if !self.dirty_ids.is_empty() {
@@ -1034,8 +1102,9 @@ impl RootIndex {
         // If processing dirty paths discovered a newly moved-in `.pi-charset.json`, run the full
         // rescan inside the same reconcile call so the very first query sees the new encoding.
         if self.watcher.need_rescan.load(Ordering::Acquire) {
-            self.reconcile(store);
+            return self.reconcile(store, cancel);
         }
+        check_cancel(cancel)
     }
 
     /// Cheap read-only check whether this index requires a write lock to reconcile before querying.
@@ -1046,12 +1115,15 @@ impl RootIndex {
         if !self.dirty_ids.is_empty() || !self.watcher.dirty_paths.lock().is_empty() {
             return true;
         }
+        if self.watcher.unwatched_policy_changed() {
+            return true;
+        }
         let cur_default = store.and_then(|s| s.default_encoding.as_deref());
         let cur_pref = store.map(|s| s.prefer_legacy_over_utf8).unwrap_or(self.prefer_legacy);
         cur_default != self.store_default_enc.as_deref() || cur_pref != self.prefer_legacy
     }
 
-    fn ensure_fresh(&mut self, doc_id: u32, store: Option<&CharsetStore>) -> Option<&IndexedDoc> {
+    fn ensure_fresh(&mut self, doc_id: u32, store: Option<&CharsetStore>) -> Option<&Arc<IndexedDoc>> {
         let idx = doc_id as usize;
         let need_reload = match self.docs.get(idx)?.as_ref() {
             None => return None,
@@ -1109,12 +1181,20 @@ impl RootIndex {
     }
 }
 
+struct RootEntry {
+    index: Arc<RwLock<RootIndex>>,
+    last_used: AtomicU64,
+    mem_bytes: AtomicUsize,
+}
+
 /// Multi-root bounded search & symbol index engine shared across all concurrent MCP calls.
 pub struct SearchEngine {
-    roots: RwLock<HashMap<String, Arc<RwLock<RootIndex>>>>,
+    roots: RwLock<HashMap<String, Arc<RootEntry>>>,
+    build_gate: Mutex<()>,
+    access_seq: AtomicU64,
     max_index_mem_bytes: usize,
     scan_threads: usize,
-    active_cold_scans: AtomicUsize,
+    parallel_scan_gate: Mutex<()>,
 }
 
 impl Default for SearchEngine {
@@ -1127,16 +1207,18 @@ impl SearchEngine {
     pub fn new(max_index_mem_bytes: usize, scan_threads: usize) -> Self {
         Self {
             roots: RwLock::new(HashMap::new()),
+            build_gate: Mutex::new(()),
+            access_seq: AtomicU64::new(1),
             max_index_mem_bytes,
             scan_threads: scan_threads.clamp(1, 16),
-            active_cold_scans: AtomicUsize::new(0),
+            parallel_scan_gate: Mutex::new(()),
         }
     }
 
     pub fn invalidate_path(&self, abs_path: &Path) {
         let roots = self.roots.read();
-        for idx_arc in roots.values() {
-            idx_arc.write().mark_dirty(abs_path);
+        for entry in roots.values() {
+            entry.index.read().mark_dirty(abs_path);
         }
     }
 
@@ -1144,26 +1226,102 @@ impl SearchEngine {
         self.roots.write().clear();
     }
 
-    fn get_or_build_root(&self, root: &Path, store: Option<&CharsetStore>) -> Arc<RwLock<RootIndex>> {
+    fn touch_entry(&self, entry: &RootEntry) {
+        let seq = self.access_seq.fetch_add(1, Ordering::Relaxed);
+        entry.last_used.store(seq, Ordering::Relaxed);
+    }
+
+    fn get_or_build_root(
+        &self, root: &Path, store: Option<&CharsetStore>, cancel: &Option<Arc<AtomicBool>>,
+    ) -> Result<Arc<RootEntry>, String> {
+        check_cancel(cancel)?;
+        if let Some(existing) = self.roots.read().get(&normalize_path_key(root)) {
+            self.touch_entry(existing);
+            return Ok(Arc::clone(existing));
+        }
         let canon = canonical_lock_path(root);
-        let key = canonical_lock_key(&canon);
+        let key = normalize_path_key(&canon);
         if let Some(existing) = self.roots.read().get(&key) {
-            return Arc::clone(existing);
+            self.touch_entry(existing);
+            return Ok(Arc::clone(existing));
         }
-        let built = Arc::new(RwLock::new(RootIndex::build(&canon, self.max_index_mem_bytes, store)));
+        let _build = loop {
+            check_cancel(cancel)?;
+            if let Some(guard) = self.build_gate.try_lock_for(Duration::from_millis(10)) {
+                break guard;
+            }
+        };
+        if let Some(existing) = self.roots.read().get(&key) {
+            self.touch_entry(existing);
+            return Ok(Arc::clone(existing));
+        }
+        let built_idx = RootIndex::build(&canon, self.max_index_mem_bytes, store, cancel)?;
+        let built_mem = built_idx.mem_bytes;
+        let entry = Arc::new(RootEntry {
+            index: Arc::new(RwLock::new(built_idx)),
+            last_used: AtomicU64::new(self.access_seq.fetch_add(1, Ordering::Relaxed)),
+            mem_bytes: AtomicUsize::new(built_mem),
+        });
         let mut map = self.roots.write();
-        if map.len() >= 4 && !map.contains_key(&key) {
-            map.clear();
+        map.remove(&key);
+        let mut total_mem: usize = map.values().map(|e| e.mem_bytes.load(Ordering::Relaxed)).sum();
+        while map.len() >= MAX_INDEX_ROOTS || (!map.is_empty() && total_mem + built_mem > self.max_index_mem_bytes) {
+            let Some(victim_key) = map
+                .iter()
+                .min_by_key(|(_, e)| e.last_used.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = map.remove(&victim_key) {
+                total_mem = total_mem.saturating_sub(removed.mem_bytes.load(Ordering::Relaxed));
+            }
         }
-        map.entry(key).or_insert_with(|| Arc::clone(&built));
-        built
+        map.insert(key, Arc::clone(&entry));
+        Ok(entry)
+    }
+
+    fn resolve_scope_index(
+        &self,
+        default_root: &Path,
+        target: &Path,
+        store: Option<&CharsetStore>,
+        cancel: &Option<Arc<AtomicBool>>,
+    ) -> Result<(PathBuf, PathBuf, Arc<RootEntry>), String> {
+        if target == default_root {
+            let entry = self.get_or_build_root(target, store, cancel)?;
+            let ws = entry.index.read().root.clone();
+            return Ok((ws.clone(), ws, entry));
+        }
+        let target_canon = canonical_lock_path(target);
+        let ws_canon = canonical_lock_path(default_root);
+        if target_canon != ws_canon
+            && target_canon.starts_with(&ws_canon)
+            && (ws_canon.join(".git").exists() || ws_canon.join(".pi-charset.json").is_file())
+        {
+            let ws_entry = self.get_or_build_root(&ws_canon, store, cancel)?;
+            let needs_rec = ws_entry.index.read().needs_write_reconcile(store);
+            if needs_rec {
+                let mut idx = ws_entry.index.write();
+                idx.reconcile(store, cancel)?;
+                ws_entry.mem_bytes.store(idx.mem_bytes, Ordering::Relaxed);
+            }
+            if ws_entry.index.read().is_scope_reachable(&target_canon) {
+                let ws = ws_entry.index.read().root.clone();
+                return Ok((target_canon, ws, ws_entry));
+            }
+        }
+        let entry = self.get_or_build_root(&target_canon, store, cancel)?;
+        let ws = entry.index.read().root.clone();
+        Ok((ws.clone(), ws, entry))
     }
 
     /// Instant workspace-wide symbol lookup using the watcher-validated symbol index.
     pub fn lookup_symbol(&self, root: &Path, symbol_name: &str) -> Vec<(PathBuf, usize, usize)> {
-        let idx_arc = self.get_or_build_root(root, None);
-        let mut idx = idx_arc.write();
-        idx.reconcile(None);
+        let Ok(entry) = self.get_or_build_root(root, None, &None) else { return Vec::new(); };
+        let mut idx = entry.index.write();
+        if idx.reconcile(None, &None).is_err() { return Vec::new(); }
+        entry.mem_bytes.store(idx.mem_bytes, Ordering::Relaxed);
         let raw_hits = match idx.symbols.get(symbol_name) {
             Some(v) => v.clone(),
             None => return Vec::new(),
@@ -1195,6 +1353,7 @@ impl SearchEngine {
         store: Option<&CharsetStore>,
     ) -> Result<SearchOutput, String> {
         let t0 = Instant::now();
+        check_cancel(&query.cancel)?;
         let target = match &query.path {
             Some(p) if p.is_absolute() => p.clone(),
             Some(p) => default_root.join(p),
@@ -1233,9 +1392,44 @@ impl SearchEngine {
         let filter_branches = branches.as_deref().and_then(|b| icase_branch_variants(b, query.ignore_case));
         let prefilter = filter_branches.as_deref().and_then(|b| RawBytePrefilter::build(b, query.ignore_case));
 
+        if let Some(cursor) = &query.page {
+            if !meta.is_file() && !query.bypass_index {
+                if let Some(res) = self.search_page_indexed(
+                    default_root,
+                    &target,
+                    query,
+                    cursor,
+                    compiled_glob.as_ref(),
+                    branches.as_deref(),
+                    filter_branches.as_deref(),
+                    prefilter.as_ref(),
+                    finder.as_ref(),
+                    regex.as_ref(),
+                    store,
+                    limit.min(100),
+                    t0,
+                )? {
+                    return Ok(res);
+                }
+            }
+            return search_page(
+                &target,
+                meta.is_file(),
+                query,
+                cursor,
+                compiled_glob.as_ref(),
+                prefilter.as_ref(),
+                finder.as_ref(),
+                regex.as_ref(),
+                store,
+                limit.min(100),
+                t0,
+            );
+        }
+
         // Single-file search fast path (supports > 2 MiB files too!)
         if meta.is_file() {
-            let pref = store.and_then(|s| s.effective_encoding_hint(&target));
+            let pref = store.and_then(|s| s.effective_encoding_hint_for_file(&target));
             let prefer_legacy = store.map(|s| s.prefer_legacy_over_utf8).unwrap_or(false);
             let doc = IndexedDoc::from_disk(
                 target.parent().unwrap_or(&target),
@@ -1246,9 +1440,11 @@ impl SearchEngine {
                 false,
             )
             .ok_or_else(|| "[BINARY_FILE; not_applied] Target file is binary or unreadable.".to_string())?;
+            check_cancel(&query.cancel)?;
             let (hits, more_in_file) = collect_doc_matches(&doc, finder.as_ref(), regex.as_ref(), limit);
+            check_cancel(&query.cancel)?;
             return Ok(format_search_output(
-                &[(&doc, hits)],
+                &[(&doc, &doc.rel_path, &hits)],
                 query,
                 limit,
                 more_in_file,
@@ -1278,7 +1474,8 @@ impl SearchEngine {
             );
         }
 
-        let idx_arc = self.get_or_build_root(&target, store);
+        let (target, workspace, entry) = self.resolve_scope_index(default_root, &target, store, &query.cancel)?;
+        let idx_arc = &entry.index;
 
         // Read-lock-first fast path: when the OS watcher reports zero pending dirty events and all candidate
         // files still match their live `FileStamp` on disk, concurrent hot trigram searches run in true
@@ -1293,11 +1490,15 @@ impl SearchEngine {
                         if cancelled(&query.cancel) {
                             return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
                         }
-                        let large_paths: Vec<PathBuf> = idx_ro.large_files.values().cloned().collect();
+                        let large_paths: Vec<PathBuf> = if idx_ro.large_files.is_empty() {
+                            Vec::new()
+                        } else {
+                            idx_ro.large_files.values().filter(|p| p.starts_with(&target)).cloned().collect()
+                        };
                         let indexed_files = idx_ro.docs.len() + large_paths.len();
                         let mem_bytes = idx_ro.mem_bytes;
                         let mut checked = 0usize;
-                        let mut matched_docs: Vec<(IndexedDoc, Vec<usize>)> = Vec::new();
+                        let mut matched_docs: Vec<(Arc<IndexedDoc>, Option<String>, Vec<usize>)> = Vec::new();
                         let mut total_hits = 0usize;
                         let mut hit_limit_early = false;
                         let mut saw_stale = false;
@@ -1313,6 +1514,7 @@ impl SearchEngine {
                             let Some(doc) = idx_ro.docs.get(doc_id as usize).and_then(|d| d.as_ref()) else {
                                 continue;
                             };
+                            let Some(relative) = doc.relative_to(&target, &workspace) else { continue };
                             if doc.dirty {
                                 saw_stale = true;
                                 break;
@@ -1325,7 +1527,7 @@ impl SearchEngine {
                                 }
                             }
                             if let Some(ref g) = compiled_glob {
-                                if !g.is_match(&doc.rel_path) {
+                                if !g.is_match(&relative) {
                                     continue;
                                 }
                             }
@@ -1337,7 +1539,11 @@ impl SearchEngine {
                             }
                             if !lines.is_empty() {
                                 total_hits += lines.len();
-                                matched_docs.push((doc.clone(), lines));
+                                let scoped = match relative {
+                                    std::borrow::Cow::Borrowed(_) => None,
+                                    std::borrow::Cow::Owned(s) => Some(s),
+                                };
+                                matched_docs.push((Arc::clone(doc), scoped, lines));
                             }
                         }
 
@@ -1374,12 +1580,19 @@ impl SearchEngine {
                                             hit_limit_early = true;
                                         }
                                         total_hits += lines.len();
-                                        matched_docs.push((doc, lines));
+                                        matched_docs.push((Arc::new(doc), None, lines));
                                     }
                                 }
                             }
-                            matched_docs.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
-                            let refs: Vec<(&IndexedDoc, Vec<usize>)> = matched_docs.iter().map(|(d, l)| (d, l.clone())).collect();
+                            matched_docs.sort_by(|a, b| {
+                                let ra = a.1.as_deref().unwrap_or(&a.0.rel_path);
+                                let rb = b.1.as_deref().unwrap_or(&b.0.rel_path);
+                                ra.cmp(rb)
+                            });
+                            let refs: Vec<(&IndexedDoc, &str, &[usize])> = matched_docs
+                                .iter()
+                                .map(|(d, rel, l)| (&**d, rel.as_deref().unwrap_or(&d.rel_path), l.as_slice()))
+                                .collect();
                             return Ok(format_search_output(
                                 &refs,
                                 query,
@@ -1401,10 +1614,15 @@ impl SearchEngine {
         }
 
         let mut idx = idx_arc.write();
-        idx.reconcile(store);
+        idx.reconcile(store, &query.cancel)?;
+        entry.mem_bytes.store(idx.mem_bytes, Ordering::Relaxed);
 
         // Helper to also scan tracked >2 MiB files on the fly so large files are NEVER missed!
-        let large_paths: Vec<PathBuf> = idx.large_files.values().cloned().collect();
+        let large_paths: Vec<PathBuf> = if idx.large_files.is_empty() {
+            Vec::new()
+        } else {
+            idx.large_files.values().filter(|p| p.starts_with(&target)).cloned().collect()
+        };
         let can_use_trigrams = !idx.budget_exceeded
             && !(query.ignore_case && branches.as_ref().map(|b| b.iter().any(|s| !s.is_ascii())).unwrap_or(false));
 
@@ -1417,7 +1635,7 @@ impl SearchEngine {
                     let indexed_files = idx.docs.len() + large_paths.len();
                     let mem_bytes = idx.mem_bytes;
                     let mut checked = 0usize;
-                    let mut matched_docs: Vec<(IndexedDoc, Vec<usize>)> = Vec::new();
+                    let mut matched_docs: Vec<(Arc<IndexedDoc>, Option<String>, Vec<usize>)> = Vec::new();
                     let mut total_hits = 0usize;
                     let mut hit_limit_early = false;
 
@@ -1429,21 +1647,26 @@ impl SearchEngine {
                             hit_limit_early = true;
                             break;
                         }
-                        if let Some(doc) = idx.ensure_fresh(doc_id, store) {
+                        if let Some(doc) = idx.ensure_fresh(doc_id, store).cloned() {
+                            let Some(relative) = doc.relative_to(&target, &workspace) else { continue };
                             if let Some(ref g) = compiled_glob {
-                                if !g.is_match(&doc.rel_path) {
+                                if !g.is_match(&relative) {
                                     continue;
                                 }
                             }
                             checked += 1;
                             let rem = if query.files_only { 1 } else { limit - total_hits };
-                            let (lines, more) = collect_doc_matches(doc, finder.as_ref(), regex.as_ref(), rem);
+                            let (lines, more) = collect_doc_matches(&doc, finder.as_ref(), regex.as_ref(), rem);
                             if more {
                                 hit_limit_early = true;
                             }
                             if !lines.is_empty() {
                                 total_hits += lines.len();
-                                matched_docs.push((doc.clone(), lines));
+                                let scoped = match relative {
+                                    std::borrow::Cow::Borrowed(_) => None,
+                                    std::borrow::Cow::Owned(s) => Some(s),
+                                };
+                                matched_docs.push((doc, scoped, lines));
                             }
                         }
                     }
@@ -1481,13 +1704,20 @@ impl SearchEngine {
                                     hit_limit_early = true;
                                 }
                                 total_hits += lines.len();
-                                matched_docs.push((doc, lines));
+                                matched_docs.push((Arc::new(doc), None, lines));
                             }
                         }
                     }
 
-                    matched_docs.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
-                    let refs: Vec<(&IndexedDoc, Vec<usize>)> = matched_docs.iter().map(|(d, l)| (d, l.clone())).collect();
+                    matched_docs.sort_by(|a, b| {
+                        let ra = a.1.as_deref().unwrap_or(&a.0.rel_path);
+                        let rb = b.1.as_deref().unwrap_or(&b.0.rel_path);
+                        ra.cmp(rb)
+                    });
+                    let refs: Vec<(&IndexedDoc, &str, &[usize])> = matched_docs
+                        .iter()
+                        .map(|(d, rel, l)| (&**d, rel.as_deref().unwrap_or(&d.rel_path), l.as_slice()))
+                        .collect();
                     return Ok(format_search_output(
                         &refs,
                         query,
@@ -1517,27 +1747,36 @@ impl SearchEngine {
                 .docs
                 .iter()
                 .enumerate()
-                .filter_map(|(i, d)| d.as_ref().map(|_| i as u32))
+                .filter_map(|(i, d)| d.as_ref().filter(|doc| doc.abs_path.starts_with(&target)).map(|_| i as u32))
                 .collect();
-            let mut docs_snapshot: Vec<IndexedDoc> = Vec::with_capacity(live_ids.len());
+            let mut docs_snapshot: Vec<(Arc<IndexedDoc>, Option<String>)> = Vec::with_capacity(live_ids.len());
             for doc_id in live_ids {
                 if cancelled(&query.cancel) {
                     return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
                 }
-                if let Some(doc) = idx.ensure_fresh(doc_id, store) {
-                    docs_snapshot.push(doc.clone());
+                if let Some(doc) = idx.ensure_fresh(doc_id, store).cloned() {
+                    if let Some(relative) = doc.relative_to(&target, &workspace) {
+                        let scoped = match relative {
+                            std::borrow::Cow::Borrowed(_) => None,
+                            std::borrow::Cow::Owned(s) => Some(s),
+                        };
+                        docs_snapshot.push((doc, scoped));
+                    }
                 }
             }
             drop(idx);
 
             let any_more = AtomicBool::new(false);
-            let mut matched: Vec<(IndexedDoc, Vec<usize>)> = docs_snapshot
+            let mut matched: Vec<(Arc<IndexedDoc>, Option<String>, Vec<usize>)> = docs_snapshot
                 .into_par_iter()
-                .filter(|doc| {
+                .filter(|(doc, scoped)| {
                     !cancelled(&query.cancel)
-                        && compiled_glob.as_ref().map(|g| g.is_match(&doc.rel_path)).unwrap_or(true)
+                        && compiled_glob
+                            .as_ref()
+                            .map(|g| g.is_match(scoped.as_deref().unwrap_or(&doc.rel_path)))
+                            .unwrap_or(true)
                 })
-                .filter_map(|doc| {
+                .filter_map(|(doc, scoped)| {
                     if cancelled(&query.cancel) {
                         return None;
                     }
@@ -1545,7 +1784,7 @@ impl SearchEngine {
                     if more {
                         any_more.store(true, Ordering::Relaxed);
                     }
-                    if lines.is_empty() { None } else { Some((doc, lines)) }
+                    if lines.is_empty() { None } else { Some((doc, scoped, lines)) }
                 })
                 .collect();
             if cancelled(&query.cancel) {
@@ -1575,14 +1814,21 @@ impl SearchEngine {
                         if more {
                             any_more.store(true, Ordering::Relaxed);
                         }
-                        matched.push((doc, lines));
+                        matched.push((Arc::new(doc), None, lines));
                     }
                 }
             }
 
-            matched.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
-            let total_hits: usize = matched.iter().map(|(_, l)| l.len()).sum();
-            let refs: Vec<(&IndexedDoc, Vec<usize>)> = matched.iter().map(|(d, l)| (d, l.clone())).collect();
+            matched.sort_by(|a, b| {
+                let ra = a.1.as_deref().unwrap_or(&a.0.rel_path);
+                let rb = b.1.as_deref().unwrap_or(&b.0.rel_path);
+                ra.cmp(rb)
+            });
+            let total_hits: usize = matched.iter().map(|(_, _, l)| l.len()).sum();
+            let refs: Vec<(&IndexedDoc, &str, &[usize])> = matched
+                .iter()
+                .map(|(d, rel, l)| (&**d, rel.as_deref().unwrap_or(&d.rel_path), l.as_slice()))
+                .collect();
             return Ok(format_search_output(
                 &refs,
                 query,
@@ -1613,6 +1859,241 @@ impl SearchEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn search_page_indexed(
+        &self,
+        default_root: &Path,
+        target: &Path,
+        query: &SearchQuery,
+        cursor: &SearchCursor,
+        glob: Option<&CompiledGlob>,
+        branches: Option<&[String]>,
+        filter_branches: Option<&[String]>,
+        prefilter: Option<&RawBytePrefilter>,
+        finder: Option<&memmem::Finder<'_>>,
+        regex: Option<&regex::Regex>,
+        store: Option<&CharsetStore>,
+        limit: usize,
+        start: Instant,
+    ) -> Result<Option<SearchOutput>, String> {
+        let (scope, workspace, entry) = self.resolve_scope_index(default_root, target, store, &query.cancel)?;
+        let idx_arc = &entry.index;
+
+        // Read-lock fast path for warm paged queries
+        {
+            let idx_ro = idx_arc.read();
+            if idx_ro.budget_exceeded {
+                return Ok(None);
+            }
+            let can_use_trigrams_ro = !(query.ignore_case
+                && branches.as_ref().map(|b| b.iter().any(|s| !s.is_ascii())).unwrap_or(false));
+            if !idx_ro.needs_write_reconcile(store) {
+                let cand_opt: Option<Vec<u32>> = if can_use_trigrams_ro {
+                    filter_branches.and_then(|br| idx_ro.candidate_ids_for_branches(br))
+                } else {
+                    None
+                };
+                let mut hits = BTreeMap::new();
+                let mut checked = 0usize;
+                let mut saw_stale = false;
+                let indexed_files = idx_ro.docs.len() + idx_ro.large_files.len();
+                let mem_bytes = idx_ro.mem_bytes;
+                let large_paths: Vec<PathBuf> = if idx_ro.large_files.is_empty() {
+                    Vec::new()
+                } else {
+                    idx_ro.large_files.values().filter(|p| p.starts_with(&scope)).cloned().collect()
+                };
+
+                let iter_ids: Vec<u32> = match cand_opt {
+                    Some(ids) => ids,
+                    None => idx_ro
+                        .docs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, d)| d.as_ref().map(|_| i as u32))
+                        .collect(),
+                };
+                for doc_id in iter_ids {
+                    check_cancel(&query.cancel)?;
+                    let Some(doc) = idx_ro.docs.get(doc_id as usize).and_then(|d| d.as_ref()) else {
+                        continue;
+                    };
+                    if doc.dirty {
+                        saw_stale = true;
+                        break;
+                    }
+                    match fs::metadata(&doc.abs_path) {
+                        Ok(m) if FileStamp::from_meta(&m) == doc.stamp => {}
+                        _ => {
+                            saw_stale = true;
+                            break;
+                        }
+                    }
+                    let Some(relative) = doc.relative_to(&scope, &workspace) else { continue };
+                    if glob.is_some_and(|g| !g.is_match(&relative)) {
+                        continue;
+                    }
+                    checked += 1;
+                    push_paged_doc_hits(
+                        &relative,
+                        doc,
+                        cursor,
+                        finder,
+                        regex,
+                        query.hashlines,
+                        limit,
+                        &query.cancel,
+                        &mut hits,
+                    )?;
+                }
+
+                if !saw_stale {
+                    let mode = if can_use_trigrams_ro && filter_branches.is_some() {
+                        "trigram_page"
+                    } else {
+                        "in_memory_page"
+                    };
+                    drop(idx_ro);
+                    if !large_paths.is_empty() {
+                        let mut buf = Vec::new();
+                        for lp in large_paths {
+                            check_cancel(&query.cancel)?;
+                            let rel = lp.strip_prefix(&scope).unwrap_or(&lp).to_string_lossy().replace('\\', "/");
+                            if glob.is_some_and(|g| !g.is_match(&rel)) {
+                                continue;
+                            }
+                            if let Some(after) = cursor.after_path.as_deref() {
+                                if rel.as_str() < after {
+                                    continue;
+                                }
+                            }
+                            checked += 1;
+                            let Some(doc) = load_search_doc(&scope, lp, &mut buf, prefilter, store) else {
+                                continue;
+                            };
+                            push_paged_doc_hits(
+                                &rel,
+                                &doc,
+                                cursor,
+                                finder,
+                                regex,
+                                query.hashlines,
+                                limit,
+                                &query.cancel,
+                                &mut hits,
+                            )?;
+                        }
+                    }
+                    return Ok(Some(finish_paged_output(
+                        hits,
+                        limit,
+                        mode,
+                        indexed_files,
+                        checked,
+                        mem_bytes,
+                        start,
+                    )));
+                }
+            }
+        }
+
+        // Write-reconciled warm path
+        let mut idx = idx_arc.write();
+        idx.reconcile(store, &query.cancel)?;
+        entry.mem_bytes.store(idx.mem_bytes, Ordering::Relaxed);
+        if idx.budget_exceeded {
+            return Ok(None);
+        }
+        let can_use_trigrams = !(query.ignore_case
+            && branches.as_ref().map(|b| b.iter().any(|s| !s.is_ascii())).unwrap_or(false));
+        let cand_opt = if can_use_trigrams {
+            filter_branches.and_then(|br| idx.candidate_ids_for_branches(br))
+        } else {
+            None
+        };
+        let mode = if cand_opt.is_some() { "trigram_page" } else { "in_memory_page" };
+        let indexed_files = idx.docs.len() + idx.large_files.len();
+        let mem_bytes = idx.mem_bytes;
+        let large_paths: Vec<PathBuf> = if idx.large_files.is_empty() {
+            Vec::new()
+        } else {
+            idx.large_files.values().filter(|p| p.starts_with(&scope)).cloned().collect()
+        };
+        let iter_ids: Vec<u32> = match cand_opt {
+            Some(ids) => ids,
+            None => idx
+                .docs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| d.as_ref().map(|_| i as u32))
+                .collect(),
+        };
+        let mut hits = BTreeMap::new();
+        let mut checked = 0usize;
+        for doc_id in iter_ids {
+            check_cancel(&query.cancel)?;
+            let Some(doc) = idx.ensure_fresh(doc_id, store).cloned() else {
+                continue;
+            };
+            let Some(relative) = doc.relative_to(&scope, &workspace) else { continue };
+            if glob.is_some_and(|g| !g.is_match(&relative)) {
+                continue;
+            }
+            checked += 1;
+            push_paged_doc_hits(
+                &relative,
+                &doc,
+                cursor,
+                finder,
+                regex,
+                query.hashlines,
+                limit,
+                &query.cancel,
+                &mut hits,
+            )?;
+        }
+        drop(idx);
+        if !large_paths.is_empty() {
+            let mut buf = Vec::new();
+            for lp in large_paths {
+                check_cancel(&query.cancel)?;
+                let rel = lp.strip_prefix(&scope).unwrap_or(&lp).to_string_lossy().replace('\\', "/");
+                if glob.is_some_and(|g| !g.is_match(&rel)) {
+                    continue;
+                }
+                if let Some(after) = cursor.after_path.as_deref() {
+                    if rel.as_str() < after {
+                        continue;
+                    }
+                }
+                checked += 1;
+                let Some(doc) = load_search_doc(&scope, lp, &mut buf, prefilter, store) else {
+                    continue;
+                };
+                push_paged_doc_hits(
+                    &rel,
+                    &doc,
+                    cursor,
+                    finder,
+                    regex,
+                    query.hashlines,
+                    limit,
+                    &query.cancel,
+                    &mut hits,
+                )?;
+            }
+        }
+        Ok(Some(finish_paged_output(
+            hits,
+            limit,
+            mode,
+            indexed_files,
+            checked,
+            mem_bytes,
+            start,
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn parallel_cold_scan(
         &self,
         root: &Path,
@@ -1625,16 +2106,13 @@ impl SearchEngine {
         limit: usize,
         t0: Instant,
     ) -> Result<SearchOutput, String> {
-        // Track concurrent cold scans so total OS scan workers stay within the process thread budget.
-        struct ScanGuard<'a>(&'a AtomicUsize);
-        impl Drop for ScanGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
-        let active_scans = self.active_cold_scans.fetch_add(1, Ordering::AcqRel) + 1;
-        let _scan_guard = ScanGuard(&self.active_cold_scans);
-        let allowed_threads = (self.scan_threads / active_scans).max(1);
+        // Only one WalkParallel may own extra OS workers. Others use the bounded bulk pool.
+        let scan_guard = if limit > 4 && self.scan_threads > 1 {
+            self.parallel_scan_gate.try_lock()
+        } else {
+            None
+        };
+        let allowed_threads = if scan_guard.is_some() { self.scan_threads } else { 1 };
 
         // Streaming single-pass early-exit for small `limit` (e.g. `limit=1`) OR when the process thread budget
         // allows only 1 scan worker (0 extra OS threads spawned beyond the worker pool!).
@@ -1698,7 +2176,10 @@ impl SearchEngine {
             if was_cancelled {
                 return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
             }
-            let refs: Vec<(&IndexedDoc, Vec<usize>)> = matched.iter().map(|(d, l)| (d, l.clone())).collect();
+            let refs: Vec<(&IndexedDoc, &str, &[usize])> = matched
+                .iter()
+                .map(|(d, l)| (d, d.rel_path.as_str(), l.as_slice()))
+                .collect();
             return Ok(format_search_output(
                 &refs,
                 query,
@@ -1797,7 +2278,10 @@ impl SearchEngine {
         let mut matched = sink.into_inner();
         matched.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
         let total_hits: usize = matched.iter().map(|(_, l)| l.len()).sum();
-        let refs: Vec<(&IndexedDoc, Vec<usize>)> = matched.iter().map(|(d, l)| (d, l.clone())).collect();
+        let refs: Vec<(&IndexedDoc, &str, &[usize])> = matched
+            .iter()
+            .map(|(d, l)| (d, d.rel_path.as_str(), l.as_slice()))
+            .collect();
         Ok(format_search_output(
             &refs,
             query,
@@ -1828,6 +2312,19 @@ fn scan_single_disk_file(
     store: Option<&CharsetStore>,
     max_hits: usize,
 ) -> Option<(IndexedDoc, Vec<usize>, bool)> {
+    let doc = load_search_doc(root, abs_path, buf, prefilter, store)?;
+    let (lines, more) = collect_doc_matches(&doc, finder, regex, max_hits);
+    if lines.is_empty() {
+        None
+    } else {
+        Some((doc, lines, more))
+    }
+}
+
+fn load_search_doc(
+    root: &Path, abs_path: PathBuf, buf: &mut Vec<u8>, prefilter: Option<&RawBytePrefilter>,
+    store: Option<&CharsetStore>,
+) -> Option<IndexedDoc> {
     let mut f = File::open(&abs_path).ok()?;
     buf.clear();
     f.read_to_end(buf).ok()?;
@@ -1841,15 +2338,205 @@ fn scan_single_disk_file(
         }
     }
     let stamp = FileStamp { size: buf.len() as u64, mtime_ns: 0, dev: 0, ino: 0 };
-    let pref = store.and_then(|s| s.effective_encoding_hint(&abs_path));
+    let pref = store.and_then(|s| s.effective_encoding_hint_for_file(&abs_path));
     let prefer_legacy = store.map(|s| s.prefer_legacy_over_utf8).unwrap_or(false);
-    let doc = IndexedDoc::from_raw_bytes(root, abs_path, stamp, buf, pref.as_deref(), prefer_legacy, false)?;
-    let (lines, more) = collect_doc_matches(&doc, finder, regex, max_hits);
-    if lines.is_empty() {
-        None
-    } else {
-        Some((doc, lines, more))
+    IndexedDoc::from_raw_bytes(root, abs_path, stamp, buf, pref.as_deref(), prefer_legacy, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_paged_doc_hits(
+    rel: &str,
+    doc: &IndexedDoc,
+    cursor: &SearchCursor,
+    finder: Option<&memmem::Finder<'_>>,
+    regex: Option<&regex::Regex>,
+    hashlines: bool,
+    limit: usize,
+    cancel: &Option<Arc<AtomicBool>>,
+    hits: &mut BTreeMap<(String, usize), String>,
+) -> Result<(), String> {
+    let after_line = match cursor.after_path.as_deref().map(|after| rel.cmp(after)) {
+        Some(std::cmp::Ordering::Less) => return Ok(()),
+        Some(std::cmp::Ordering::Equal) => cursor.after_line,
+        _ => 0,
+    };
+    if hits.len() > limit
+        && hits
+            .last_key_value()
+            .is_some_and(|((path, _), _)| rel > path.as_str())
+    {
+        return Ok(());
     }
+    let (lines, _) = collect_doc_matches_after(doc, finder, regex, limit + 1, after_line);
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let display = if rel.contains(['\r', '\n']) {
+        std::borrow::Cow::Owned(rel.replace('\r', "\\r").replace('\n', "\\n"))
+    } else {
+        std::borrow::Cow::Borrowed(rel)
+    };
+    for line in lines {
+        check_cancel(cancel)?;
+        let raw = doc.line_text(line).unwrap_or("");
+        let mut end = raw.len().min(MAX_GREP_LINE_LEN);
+        while !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        let text = &raw[..end];
+        let suffix = if end < raw.len() { "…" } else { "" };
+        let anchor = if hashlines {
+            format!("{}| ", line_hash(raw))
+        } else {
+            " ".to_string()
+        };
+        hits.insert((rel.to_string(), line), format!("{display}:{line}:{anchor}{text}{suffix}"));
+        if hits.len() > limit + 1 {
+            hits.pop_last();
+        }
+    }
+    Ok(())
+}
+
+fn finish_paged_output(
+    hits: BTreeMap<(String, usize), String>,
+    limit: usize,
+    mode: &str,
+    indexed_files: usize,
+    checked: usize,
+    index_mem_bytes: usize,
+    start: Instant,
+) -> SearchOutput {
+    let mut text = String::new();
+    let mut count = 0;
+    let mut last = None;
+    let mut bytes_limit_reached = false;
+    let more_by_count = hits.len() > limit;
+    for ((path, line), row) in hits.into_iter().take(limit) {
+        if text.len() + row.len() + usize::from(!text.is_empty()) > MAX_GREP_BYTES {
+            bytes_limit_reached = true;
+            break;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&row);
+        count += 1;
+        last = Some(SearchCursor {
+            after_path: Some(path),
+            after_line: line,
+        });
+    }
+    let truncated = more_by_count || bytes_limit_reached;
+    let next_cursor = if truncated { last } else { None };
+    if let Some(cursor) = &next_cursor {
+        text.push_str(&format!(
+            "\n\n[Continue with page={}]",
+            serde_json::to_string(cursor).unwrap_or_default()
+        ));
+    } else if text.is_empty() {
+        text.push_str("No matches found");
+    }
+    SearchOutput {
+        text,
+        match_count: count,
+        truncated,
+        match_limit_reached: more_by_count,
+        bytes_limit_reached,
+        next_cursor,
+        stats: SearchStats {
+            mode: mode.into(),
+            indexed_files,
+            candidates_checked: checked,
+            total_matches: count,
+            elapsed_us: start.elapsed().as_micros() as u64,
+            index_mem_bytes,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_page(
+    target: &Path, single_file: bool, query: &SearchQuery, cursor: &SearchCursor, glob: Option<&CompiledGlob>,
+    prefilter: Option<&RawBytePrefilter>, finder: Option<&memmem::Finder<'_>>, regex: Option<&regex::Regex>,
+    store: Option<&CharsetStore>, limit: usize, start: Instant,
+) -> Result<SearchOutput, String> {
+    let root = if single_file { target.parent().unwrap_or(target) } else { target };
+    // A serial walk pays per-file real-time scanner latency one file at a time (measured 282 ms for 300
+    // cold files vs 22 ms warm); directory walks run in parallel with per-worker buffers instead. The
+    // BTreeMap merge preserves the ordered-page contract and the cursor filter stays exact.
+    let mut hits = BTreeMap::new();
+    let mut buf = Vec::new();
+    let mut checked = 0;
+    if single_file {
+        for entry in WalkBuilder::new(target).hidden(false).git_ignore(true).ignore(true).build().flatten() {
+            check_cancel(&query.cancel)?;
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) { continue; }
+            let file = entry.into_path();
+            let rel = file.strip_prefix(root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+            if glob.is_some_and(|g| !g.is_match(&rel)) { continue; }
+            checked += 1;
+            let Some(doc) = load_search_doc(root, file, &mut buf, prefilter, store) else { continue };
+            push_paged_doc_hits(&rel, &doc, cursor, finder, regex, query.hashlines, limit, &query.cancel, &mut hits)?;
+        }
+    } else {
+        struct PageFlush<'a> {
+            hits: BTreeMap<(String, usize), String>,
+            sink: &'a parking_lot::Mutex<BTreeMap<(String, usize), String>>,
+            checked: usize,
+            checked_total: &'a AtomicUsize,
+            limit: usize,
+        }
+        impl Drop for PageFlush<'_> {
+            fn drop(&mut self) {
+                if self.checked > 0 {
+                    self.checked_total.fetch_add(self.checked, Ordering::Relaxed);
+                }
+                if !self.hits.is_empty() {
+                    let mut sink = self.sink.lock();
+                    for (k, v) in std::mem::take(&mut self.hits) {
+                        // Keep the smallest keys: pop the largest while over limit, matching the serial trim.
+                        if sink.len() > self.limit {
+                            if k >= *sink.last_key_value().unwrap().0 { continue; }
+                            sink.pop_last();
+                        }
+                        sink.insert(k, v);
+                    }
+                }
+            }
+        }
+        let sink = parking_lot::Mutex::new(BTreeMap::new());
+        let checked_total = AtomicUsize::new(0);
+        let walker = WalkBuilder::new(target).hidden(false).git_ignore(true).ignore(true).build_parallel();
+        walker.run(|| {
+            let mut local_buf = Vec::with_capacity(64 * 1024);
+            let sink_ref = &sink;
+            let mut flusher = PageFlush { hits: BTreeMap::new(), sink: sink_ref, checked: 0, checked_total: &checked_total, limit };
+            Box::new(move |entry_res| {
+                if cancelled(&query.cancel) {
+                    return WalkState::Quit;
+                }
+                let Ok(entry) = entry_res else { return WalkState::Continue };
+                if !entry.file_type().is_some_and(|kind| kind.is_file()) { return WalkState::Continue; }
+                let file = entry.into_path();
+                let rel = file.strip_prefix(root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+                if glob.is_some_and(|g| !g.is_match(&rel)) { return WalkState::Continue; }
+                if let Some(after) = cursor.after_path.as_deref() {
+                    if rel.as_str() < after { return WalkState::Continue; }
+                }
+                flusher.checked += 1;
+                let Some(doc) = load_search_doc(root, file, &mut local_buf, prefilter, store) else { return WalkState::Continue };
+                let push_err = push_paged_doc_hits(&rel, &doc, cursor, finder, regex, query.hashlines, limit, &query.cancel, &mut flusher.hits);
+                if push_err.is_err() { return WalkState::Quit; }
+                WalkState::Continue
+            })
+        });
+        check_cancel(&query.cancel)?;
+        hits = sink.into_inner();
+        checked = checked_total.load(Ordering::Relaxed);
+    }
+    check_cancel(&query.cancel)?;
+    Ok(finish_paged_output(hits, limit, "paged_scan", 0, checked, 0, start))
 }
 
 /// Returns `(matched_1_based_lines, has_more_beyond_max_hits)`.
@@ -1859,13 +2546,20 @@ fn collect_doc_matches(
     regex: Option<&regex::Regex>,
     max_hits: usize,
 ) -> (Vec<usize>, bool) {
+    collect_doc_matches_after(doc, finder, regex, max_hits, 0)
+}
+
+fn collect_doc_matches_after(
+    doc: &IndexedDoc, finder: Option<&memmem::Finder<'_>>, regex: Option<&regex::Regex>,
+    max_hits: usize, after_line: usize,
+) -> (Vec<usize>, bool) {
     let mut lines: Vec<usize> = Vec::new();
-    let mut last_line = 0usize;
+    let mut last_line = after_line;
     let mut more = false;
     if let Some(f) = finder {
         for off in f.find_iter(doc.text.as_bytes()) {
             let ln = doc.line_number_for_offset(off);
-            if ln != last_line {
+            if ln > last_line {
                 if lines.len() >= max_hits {
                     more = true;
                     break;
@@ -1877,7 +2571,7 @@ fn collect_doc_matches(
     } else if let Some(re) = regex {
         for m in re.find_iter(&doc.text) {
             let ln = doc.line_number_for_offset(m.start());
-            if ln != last_line {
+            if ln > last_line {
                 if lines.len() >= max_hits {
                     more = true;
                     break;
@@ -1891,7 +2585,7 @@ fn collect_doc_matches(
 }
 
 fn format_search_output(
-    docs: &[(&IndexedDoc, Vec<usize>)],
+    docs: &[(&IndexedDoc, &str, &[usize])],
     query: &SearchQuery,
     limit: usize,
     truncated_upstream: bool,
@@ -1904,6 +2598,7 @@ fn format_search_output(
             truncated: false,
             match_limit_reached: false,
             bytes_limit_reached: false,
+            next_cursor: None,
             stats,
         };
     }
@@ -1914,12 +2609,13 @@ fn format_search_output(
     let mut bytes_limit_reached = false;
 
     if query.files_only {
-        for (doc, lines) in docs {
+        for (doc, rel_path, lines) in docs {
+            let _ = doc;
             if match_count >= limit {
                 match_limit_reached = true;
                 break;
             }
-            let row = format!("{} ({})", doc.rel_path, lines.len());
+            let row = format!("{rel_path} ({})", lines.len());
             if out.len() + row.len() + 1 > MAX_GREP_BYTES {
                 bytes_limit_reached = true;
                 break;
@@ -1938,13 +2634,14 @@ fn format_search_output(
             truncated,
             match_limit_reached,
             bytes_limit_reached,
+            next_cursor: None,
             stats,
         };
     }
 
-    'outer: for (doc, lines) in docs {
+    'outer: for (doc, rel_path, lines) in docs {
         let total_l = doc.line_count();
-        for &ln in lines {
+        for &ln in *lines {
             if match_count >= limit {
                 match_limit_reached = true;
                 break 'outer;
@@ -1963,9 +2660,9 @@ fn format_search_output(
                 let sep = if cur_ln == ln { ':' } else { '-' };
                 let hsep = if cur_ln == ln { '|' } else { '-' };
                 let row = if query.hashlines {
-                    format!("{}:{cur_ln}:{}{hsep} {body}", doc.rel_path, line_hash(raw_line))
+                    format!("{rel_path}:{cur_ln}:{}{hsep} {body}", line_hash(raw_line))
                 } else {
-                    format!("{}{sep}{cur_ln}{sep} {body}", doc.rel_path)
+                    format!("{rel_path}{sep}{cur_ln}{sep} {body}")
                 };
                 if out.len() + row.len() + 1 > MAX_GREP_BYTES {
                     bytes_limit_reached = true;
@@ -1998,6 +2695,72 @@ fn format_search_output(
         truncated,
         match_limit_reached,
         bytes_limit_reached,
+        next_cursor: None,
         stats,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn q_lit(pattern: &str) -> SearchQuery {
+        SearchQuery {
+            pattern: pattern.to_string(),
+            path: None,
+            glob: None,
+            ignore_case: false,
+            literal: true,
+            context: 0,
+            limit: None,
+            files_only: false,
+            page: None,
+            hashlines: false,
+            bypass_index: false,
+            cancel: None,
+        }
+    }
+
+    #[test]
+    fn search_engine_full_single_root_budget_and_lru_eviction() {
+        // 1. Single root exceeding cap / 4 (2048B) must fit under full 8192B budget
+        let single_dir = tempdir().unwrap();
+        let body = "TARGET_BUDGET_TOKEN_AA row\n".repeat(120);
+        fs::write(single_dir.path().join("budget.c"), body).unwrap();
+
+        let single_engine = SearchEngine::new(8192, 1);
+        let out = single_engine.search(single_dir.path(), &q_lit("TARGET_BUDGET_TOKEN_AA")).unwrap();
+        assert_eq!(out.stats.mode, "trigram_index");
+        assert!(out.stats.index_mem_bytes > 2048, "expected > cap/4, got {}", out.stats.index_mem_bytes);
+        assert!(out.stats.index_mem_bytes <= 8192, "exceeded cap, got {}", out.stats.index_mem_bytes);
+
+        // 2. Indexing 5 workspaces evicts LRU while retaining recently re-queried root
+        let engine = SearchEngine::new(64 * 1024, 1);
+        let dirs: Vec<_> = (0..5)
+            .map(|i| {
+                let d = tempdir().unwrap();
+                fs::write(d.path().join("item.c"), format!("LRU_TOKEN_{i}\n")).unwrap();
+                d
+            })
+            .collect();
+
+        for (i, d) in dirs.iter().take(4).enumerate() {
+            let res = engine.search(d.path(), &q_lit(&format!("LRU_TOKEN_{i}"))).unwrap();
+            assert_eq!(res.stats.mode, "trigram_index");
+        }
+        // Bump dirs[0] so dirs[1] becomes the least recently used entry
+        let bump = engine.search(dirs[0].path(), &q_lit("LRU_TOKEN_0")).unwrap();
+        assert_eq!(bump.stats.mode, "trigram_index");
+
+        let fifth = engine.search(dirs[4].path(), &q_lit("LRU_TOKEN_4")).unwrap();
+        assert_eq!(fifth.stats.mode, "trigram_index");
+
+        let key = |p: &Path| normalize_path_key(&canonical_lock_path(p));
+        let roots = engine.roots.read();
+        assert_eq!(roots.len(), MAX_INDEX_ROOTS);
+        assert!(roots.contains_key(&key(dirs[0].path())), "re-queried root should remain warm");
+        assert!(roots.contains_key(&key(dirs[4].path())), "newest root should be cached");
+        assert!(!roots.contains_key(&key(dirs[1].path())), "LRU root should have been evicted");
     }
 }

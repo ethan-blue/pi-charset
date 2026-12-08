@@ -306,7 +306,7 @@ export const MCP_TOOLS = [
   },
   {
     name: "charset_apply_patch",
-    description: "Atomic multi-file patch (Codex/Aider/diff) with path locks, expectedVersions/callerId checks, batch undo.",
+    description: "Preflighted multi-file patch (Codex/Aider/diff) with atomic replacement per file, version checks, and batch undo.",
     annotations: {
       title: "Apply Multi-File Patch (Encoding-Safe)",
       readOnlyHint: false,
@@ -340,9 +340,9 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: "object",
       additionalProperties: false,
-      required: ["pattern"],
       properties: {
         pattern: { type: "string" },
+        patterns: { type: "array", minItems: 1, maxItems: 16, items: { type: "string" }, description: "Search for any of these literals in one pass. Pass pattern or patterns." },
         path: { type: "string" },
         file_path: { type: "string" },
         glob: { type: "string" },
@@ -352,7 +352,11 @@ export const MCP_TOOLS = [
         limit: { type: "number" },
         hashlines: { type: "boolean" },
         filesOnly: { type: "boolean" },
-        bypassIndex: { type: "boolean" },
+        bypassIndex: { type: "boolean", description: "bypassIndex: skip the trigram index and scan disk directly. Cold first page on a large tree: true is faster; fetching several pages: leave false so later pages reuse the index." },
+        page: { type: "object", additionalProperties: false, description: "Pass {} for an ordered first page; pass nextCursor to resume.", properties: {
+          afterPath: { type: "string" },
+          afterLine: { type: "number" },
+        } },
         cwd: { type: "string" },
       },
     },
@@ -858,25 +862,40 @@ export function createMcpDispatcher(
     }
 
     if (name === "charset_grep") {
-      if (typeof args.pattern !== "string" || !args.pattern) {
+      const literals = Array.isArray(args.patterns) ? args.patterns as string[] : undefined;
+      const pattern = typeof args.pattern === "string" ? args.pattern : undefined;
+      if (literals ? pattern !== undefined || literals.some((part) => !part) : !pattern) {
         return failTool(
-          "[INVALID_INPUT; not_applied] pattern is required.",
-          { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass a non-empty search pattern." },
+          "[INVALID_INPUT; not_applied] Pass exactly one of pattern or patterns (non-empty literals).",
+          { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Pass a pattern or up to 16 non-empty literal patterns." },
           "grep",
         );
       }
       const ignoreCase = coerceOptionalBoolean(args, "ignoreCase") ?? false;
-      const literal = coerceOptionalBoolean(args, "literal") ?? false;
+      const literal = literals ? literals.length === 1 : coerceOptionalBoolean(args, "literal") ?? false;
+      const query = literals
+        ? literal ? literals[0] : literals.map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")
+        : pattern!;
       const hashlinesOpt = coerceOptionalBoolean(args, "hashlines");
       const filesOnly = coerceOptionalBoolean(args, "filesOnly") ?? false;
       const glob = coerceOptionalString(args, "glob");
       const context = coerceNumberArg(args, "context");
       const limit = coerceNumberArg(args, "limit");
+      const page = args.page as { afterPath?: string; afterLine?: number } | undefined;
+      if (page && (filesOnly || (context !== undefined && context !== 0) ||
+          ((page.afterPath !== undefined || page.afterLine !== undefined) &&
+            (!page.afterPath || !Number.isSafeInteger(page.afterLine) || page.afterLine! < 1)))) {
+        return failTool(
+          "[INVALID_INPUT; not_applied] page requires zero context, line results, and either {} or a valid nextCursor.",
+          { code: "INVALID_INPUT", category: "input", phase: "validate", outcome: "not_applied", retryable: false, actionHint: "Set page={} or pass the returned nextCursor; omit context and filesOnly." },
+          "grep",
+        );
+      }
 
       const res = await searchFiles(
         baseCwd,
         {
-          pattern: args.pattern,
+          pattern: query,
           path: coercePathArg(args),
           glob,
           ignoreCase,
@@ -885,6 +904,7 @@ export function createMcpDispatcher(
           limit,
           hashlines: hashlinesOpt !== undefined ? hashlinesOpt : getRuntimeDefaults()?.hashlines,
           filesOnly,
+          page,
         },
         signal,
       );
@@ -911,7 +931,8 @@ export function createMcpDispatcher(
           status: res.status,
           searchedWith: res.searchedWith,
           ...(res.failedPasses.length ? { failedPasses: res.failedPasses } : {}),
-          truncated: Boolean(res.details.truncation?.truncated),
+          truncated: Boolean(res.details.truncation?.truncated || res.details.nextCursor),
+          ...(res.details.nextCursor ? { nextCursor: res.details.nextCursor } : {}),
           ...(res.details.matchLimitReached !== undefined ? { matchLimitReached: res.details.matchLimitReached } : {}),
         },
       };
@@ -1145,7 +1166,11 @@ export function createMcpDispatcher(
               id: id ?? null,
               result: {
                 content: [{ type: "text", text: res.text }],
-                ...(res.structuredContent ? { structuredContent: res.structuredContent } : {}),
+                ...(res.structuredContent ? {
+                  structuredContent: !res.isError && (toolName === "charset_read" || toolName === "charset_grep")
+                    ? { ...res.structuredContent, text: res.text }
+                    : res.structuredContent,
+                } : {}),
                 ...(res.isError ? { isError: true } : {}),
               },
             };

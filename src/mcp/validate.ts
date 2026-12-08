@@ -9,6 +9,8 @@ export interface JsonSchemaLike {
   enum?: readonly unknown[];
   properties?: Record<string, JsonSchemaLike>;
   items?: JsonSchemaLike;
+  minItems?: number;
+  maxItems?: number;
   additionalProperties?: boolean | JsonSchemaLike;
 }
 
@@ -64,9 +66,17 @@ export function validateAgainstSchema(value: unknown, schema: JsonSchemaLike, pa
       }
     }
   }
-  if (schema.type === "array" && Array.isArray(value) && schema.items) {
-    const items = schema.items;
-    value.forEach((item, i) => validateAgainstSchema(item, items, `${path}[${i}]`));
+  if (schema.type === "array" && Array.isArray(value)) {
+    if (schema.minItems !== undefined && value.length < schema.minItems) {
+      throw new InputValidationError(`"${path}" must contain at least ${schema.minItems} item(s) (received ${value.length}).`);
+    }
+    if (schema.maxItems !== undefined && value.length > schema.maxItems) {
+      throw new InputValidationError(`"${path}" must contain at most ${schema.maxItems} item(s) (received ${value.length}).`);
+    }
+    if (schema.items) {
+      const items = schema.items;
+      value.forEach((item, i) => validateAgainstSchema(item, items, `${path}[${i}]`));
+    }
   }
 }
 

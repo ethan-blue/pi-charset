@@ -13,7 +13,8 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_LOCK_TIMEOUT_MS: u64 = 10_000;
@@ -295,6 +296,12 @@ fn os_user_tag() -> String {
     }
 }
 
+/// Query cached OS-authoritative `<digest16>` tag matching Node's `os.userInfo()` (`uid=-1` on Windows).
+fn os_user_root_suffix() -> &'static str {
+    static DIGEST: OnceLock<String> = OnceLock::new();
+    DIGEST.get_or_init(|| sha256_hex(&os_user_tag())[..16].to_string())
+}
+
 /// Exact lock root directory matching Node `getCrossProcessLockRoot()` in `src/file-lock.ts`.
 pub fn cross_process_lock_root() -> PathBuf {
     if let Ok(v) = std::env::var("PI_CHARSET_LOCK_DIR") {
@@ -303,9 +310,7 @@ pub fn cross_process_lock_root() -> PathBuf {
             return PathBuf::from(t);
         }
     }
-    let user_tag = os_user_tag();
-    let digest = &sha256_hex(&user_tag)[..16];
-    std::env::temp_dir().join(format!("pi-charset-locks-{digest}"))
+    std::env::temp_dir().join(format!("pi-charset-locks-{}", os_user_root_suffix()))
 }
 
 pub fn lock_claim_path_for_key(canonical_key: &str) -> PathBuf {
@@ -329,26 +334,112 @@ struct HeldOsLock {
 
 impl Drop for HeldOsLock {
     fn drop(&mut self) {
-        if let Ok(meta) = fs::symlink_metadata(&self.claim_path) {
-            if meta.is_file() && !meta.file_type().is_symlink() {
-                if let Ok(mut f) = fs::File::open(&self.claim_path) {
-                    let id_ok = match (self.identity, file_identity_for_file(&f)) {
-                        (Some(exp), Some(cur)) => exp.dev == cur.dev && exp.ino == cur.ino,
-                        (None, _) => true,
-                        (Some(_), None) => false,
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use std::os::windows::io::{AsRawHandle, FromRawHandle};
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::Storage::FileSystem::{
+                CreateFileW, FileDispositionInfo, FileDispositionInfoEx,
+                GetFileInformationByHandle, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+                DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+                FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+                FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, OPEN_EXISTING,
+            };
+
+            let wide: Vec<u16> = self.claim_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                return;
+            }
+            // Take immediate ownership so the handle closes on every exit path.
+            let mut f = unsafe { fs::File::from_raw_handle(handle as _) };
+            let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+            let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) };
+            if ok == 0 {
+                return;
+            }
+            if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 {
+                return;
+            }
+            let cur_dev = info.dwVolumeSerialNumber as u64;
+            let cur_ino = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
+            if let Some(exp) = self.identity {
+                if exp.dev != cur_dev || exp.ino != cur_ino {
+                    return;
+                }
+            }
+            let mut cur_bytes = Vec::with_capacity(self.owner_bytes.len());
+            if f.read_to_end(&mut cur_bytes).is_ok() && cur_bytes == self.owner_bytes {
+                let disp_ex = FILE_DISPOSITION_INFO_EX {
+                    Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+                };
+                let mut marked = unsafe {
+                    SetFileInformationByHandle(
+                        f.as_raw_handle() as _,
+                        FileDispositionInfoEx,
+                        &disp_ex as *const _ as *const _,
+                        std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+                    )
+                };
+                if marked == 0 {
+                    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+                    marked = unsafe {
+                        SetFileInformationByHandle(
+                            f.as_raw_handle() as _,
+                            FileDispositionInfo,
+                            &disp as *const _ as *const _,
+                            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+                        )
                     };
-                    if id_ok {
-                        let mut cur_bytes = Vec::with_capacity(self.owner_bytes.len());
-                        if f.read_to_end(&mut cur_bytes).is_ok() && cur_bytes == self.owner_bytes {
-                            drop(f);
-                            let _ = fs::remove_file(&self.claim_path);
-                        }
+                }
+                if marked == 0 {
+                    drop(f);
+                    let _ = fs::remove_file(&self.claim_path);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            #[cfg(unix)]
+            let opened = {
+                use std::os::unix::fs::OpenOptionsExt;
+                OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&self.claim_path)
+            };
+            #[cfg(not(unix))]
+            let opened = fs::File::open(&self.claim_path);
+            if let Ok(mut f) = opened {
+                let is_reg = f.metadata().map(|m| m.is_file()).unwrap_or(false);
+                let id_ok = match (self.identity, file_identity_for_file(&f)) {
+                    (Some(exp), Some(cur)) => exp.dev == cur.dev && exp.ino == cur.ino,
+                    (None, _) => true,
+                    (Some(_), None) => false,
+                };
+                if is_reg && id_ok {
+                    let mut cur_bytes = Vec::with_capacity(self.owner_bytes.len());
+                    if f.read_to_end(&mut cur_bytes).is_ok() && cur_bytes == self.owner_bytes {
+                        drop(f);
+                        let _ = fs::remove_file(&self.claim_path);
                     }
                 }
             }
         }
     }
 }
+
+static LOCK_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 static ENSURED_LOCK_ROOT: std::sync::OnceLock<Mutex<std::collections::HashSet<PathBuf>>> =
     std::sync::OnceLock::new();
@@ -376,16 +467,14 @@ fn ensure_lock_root_cached(root: &Path) -> Result<(), String> {
 fn acquire_os_lock(canonical_key: &str, timeout_ms: u64) -> Result<HeldOsLock, String> {
     let root = cross_process_lock_root();
     ensure_lock_root_cached(&root)?;
-    let claim_path = lock_claim_path_for_key(canonical_key);
+    let hash = sha256_hex(canonical_key);
+    let claim_path = root.join(format!("{}.lock", &hash[..32]));
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let token = sha256_hex(&format!("{}:{}:{canonical_key}", std::process::id(), nonce))[..24].to_string();
+    let seq = LOCK_NONCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let token = sha256_hex(&format!("{}:{}:{}:{canonical_key}", std::process::id(), now_ms, seq))[..24].to_string();
     let rec = LockOwnerRecord {
         pid: std::process::id(),
         token,
@@ -397,7 +486,16 @@ fn acquire_os_lock(canonical_key: &str, timeout_ms: u64) -> Result<HeldOsLock, S
     let mut backoff_ms: u64 = 2;
 
     loop {
-        match OpenOptions::new().write(true).create_new(true).open(&claim_path) {
+        #[allow(unused_mut)]
+        let mut open_opts = OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
+            open_opts.attributes(FILE_ATTRIBUTE_TEMPORARY);
+        }
+        match open_opts.open(&claim_path) {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(&owner_bytes) {
                     drop(f);
@@ -443,15 +541,11 @@ fn lock_timeout_ms() -> u64 {
 }
 
 /// Acquire in-process + cross-process cooperative locks in strict sorted canonical-key order (deadlock-free).
-pub fn with_path_locks<T, F>(paths: &[PathBuf], f: F) -> Result<T, String>
+pub fn with_locked_canonical_keys<T, F>(raw_keys: &[String], f: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String>,
 {
-    let mut keys: Vec<String> = Vec::with_capacity(paths.len());
-    for p in paths {
-        let validated = validate_writable_path(p)?;
-        keys.push(canonical_lock_key(&validated));
-    }
+    let mut keys = raw_keys.to_vec();
     keys.sort();
     keys.dedup();
 
@@ -474,4 +568,17 @@ where
     }
 
     f()
+}
+
+/// Acquire in-process + cross-process cooperative locks in strict sorted canonical-key order (deadlock-free).
+pub fn with_path_locks<T, F>(paths: &[PathBuf], f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String>,
+{
+    let mut keys: Vec<String> = Vec::with_capacity(paths.len());
+    for p in paths {
+        let validated = validate_writable_path(p)?;
+        keys.push(canonical_lock_key(&validated));
+    }
+    with_locked_canonical_keys(&keys, f)
 }

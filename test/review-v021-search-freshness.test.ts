@@ -86,6 +86,42 @@ for (const engine of engines) {
       expect(readAfter.text).not.toContain("中");
     });
 
+    it("re-decodes a scoped index when its ancestor configuration changes", async () => {
+      const cfg = path.join(root, ".pi-charset.json");
+      writeFileSync(cfg, JSON.stringify({ sourceEncoding: "GBK" }));
+      mkdirSync(path.join(root, "src"));
+      writeFileSync(path.join(root, "src", "legacy.c"), Buffer.from([0xd6, 0xd0]));
+      const query = { path: "src", literal: true };
+      const before = await client.call("charset_grep", { ...query, pattern: "中", bypassIndex: engine.bypass });
+      expect(hits(before.text)).toBe(1);
+      expect(before.structured.text).toContain("legacy.c:1: 中");
+      writeFileSync(cfg, JSON.stringify({ sourceEncoding: "Shift_JIS" }));
+      const next = await settledSearch(client, engine.bypass, { ...query, pattern: "ﾖﾐ" }, 1);
+      expect(next.hits, next.text).toBe(1);
+      const old = await client.call("charset_grep", { ...query, pattern: "中", bypassIndex: engine.bypass });
+      expect(hits(old.text), old.text).toBe(0);
+    });
+
+    it.each([true, false])("keeps unreachable files out of the warm index (scoped=%s)", async (scoped) => {
+      const subdir = path.join(root, "src");
+      mkdirSync(subdir);
+      const excluded = scoped ? subdir : path.join(subdir, "skip");
+      if (!scoped) {
+        mkdirSync(excluded);
+        writeFileSync(path.join(excluded, ".ignore"), "!keep.c\n");
+      }
+      writeFileSync(path.join(root, ".ignore"), scoped ? "src/keep.c\n" : "src/skip/\n");
+      const query = { path: scoped ? "src" : ".", literal: true, pattern: "EXCLUDED_NEEDLE", bypassIndex: engine.bypass };
+      writeFileSync(path.join(excluded, "keep.c"), "int initial;\n");
+      expect(hits((await client.call("charset_grep", query)).text)).toBe(0);
+      writeFileSync(path.join(excluded, "keep.c"), "int EXCLUDED_NEEDLE;\n");
+      writeFileSync(path.join(subdir, "visible.c"), "int EXCLUDED_NEEDLE;\n");
+      const next = await settledSearch(client, engine.bypass, query, 1);
+      expect(next.hits, next.text).toBe(1);
+      expect(next.text).toContain("visible.c");
+      expect(next.text).not.toContain("keep.c");
+    });
+
     it("never adds an .ignore-excluded file to the index when it is modified externally", async () => {
       writeFileSync(path.join(root, ".ignore"), "excluded.txt\n");
       writeFileSync(path.join(root, "kept.txt"), "KEEPNEEDLE here\r\n");

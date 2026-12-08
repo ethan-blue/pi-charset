@@ -14,6 +14,21 @@ import { canEncodeAll, decodeToUtf8, isSingleByteEncoding, isStatefulEncoding, n
 import { lineHash } from "./edit/hashline";
 import { resolveEditPath } from "./edit/paths";
 
+export interface GrepCursor {
+  afterPath: string;
+  afterLine: number;
+}
+
+function displayedPath(searchPath: string, isDir: boolean, file: string): string {
+  if (isDir) {
+    const rel = path.relative(searchPath, file);
+    if (rel && rel !== ".." && !rel.startsWith(".." + path.sep)) return rel.replace(/\\/g, "/");
+  }
+  return path.basename(file);
+}
+
+const comparePagePath = (a: string, b: string): number => Buffer.compare(Buffer.from(a), Buffer.from(b));
+
 export interface GrepInput {
   pattern: string;
   path?: string;
@@ -24,6 +39,7 @@ export interface GrepInput {
   limit?: number;
   hashlines?: boolean;
   filesOnly?: boolean;
+  page?: Partial<GrepCursor>;
 }
 
 export interface HeadTruncation {
@@ -320,6 +336,7 @@ export interface GrepDetails {
   skippedPasses?: string[];
   failedPasses?: GrepPassFailure[];
   status?: "ok" | "partial" | "failed";
+  nextCursor?: GrepCursor;
 }
 
 function runRgPass(
@@ -442,7 +459,10 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
 
   const allPasses = buildEncodingPasses(found, input.pattern, !input.literal, input.ignoreCase === true);
   const passes = allPasses.filter((enc) => isEncodingPassPossible(input.pattern, enc, input.literal));
-  const effectiveLimit = Math.max(1, input.limit ?? DEFAULT_LIMIT);
+  const page = input.page;
+  const effectiveLimit = page ? Math.max(1, Math.min(100, Math.floor(input.limit ?? DEFAULT_LIMIT))) : Math.max(1, input.limit ?? DEFAULT_LIMIT);
+  const showPath = (file: string) => displayedPath(searchPath, isDir, file);
+  const compareMatches = (a: RawMatch, b: RawMatch) => comparePagePath(showPath(a.file), showPath(b.file)) || a.line - b.line;
   const filesOnly = input.filesOnly === true;
   const collected: RawMatch[] = [];
   const seen = new Set<string>();
@@ -537,10 +557,23 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
     const onFull = () => passStop.abort();
     full.signal.addEventListener("abort", onFull, { once: true });
     if (full.signal.aborted) passStop.abort();
-    const passLimit = filesOnly ? 0 : effectiveLimit;
+    const pageMatches: RawMatch[] = [];
+    const passLimit = filesOnly || page ? 0 : effectiveLimit;
     const { matches, error } = await runRgPass(rg, buildRgArgs(input, enc, searchPath), passLimit, (match) => {
       if (signal?.aborted || !match.file || typeof match.line !== "number") return false;
       match.file = path.resolve(searchPath, match.file);
+      if (page) {
+        const order = page.afterPath === undefined ? 1 : comparePagePath(showPath(match.file), page.afterPath);
+        if (order < 0 || (order === 0 && match.line <= (page.afterLine ?? 0))) return false;
+        const cursor = pageMatches.findIndex((other) => compareMatches(other, match) >= 0);
+        if (cursor < 0 && pageMatches.length > effectiveLimit) return false;
+        if (cursor >= 0 && compareMatches(pageMatches[cursor], match) === 0) return false;
+        match.encoding = enc;
+        if (!trusted(match.file, match)) return false;
+        pageMatches.splice(cursor < 0 ? pageMatches.length : cursor, 0, match);
+        if (pageMatches.length > effectiveLimit + 1) pageMatches.pop();
+        return false;
+      }
       if (filesOnly) {
         if (!matchedFiles.has(match.file) && matchedFiles.size >= effectiveLimit) {
           passStop.abort();
@@ -567,7 +600,7 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
       return;
     }
     used.push(enc);
-    for (const match of matches) collected.push(match);
+    for (const match of page ? pageMatches : matches) collected.push(match);
   }));
   const passOrder = (a: string, b: string) => passes.indexOf(a) - passes.indexOf(b);
   used.sort(passOrder);
@@ -588,7 +621,10 @@ export async function searchFiles(rootAbs: string, input: GrepInput, signal?: Ab
   }
 
   const emitHashlines = input.hashlines !== undefined ? input.hashlines : found?.config.hashlines === true;
-  return formatLikeBuiltin(searchPath, isDir, collected, effectiveLimit, input, used, skipped, failedPasses, {
+  const pageResults = page
+    ? collected.sort(compareMatches).filter((match, i) => i === 0 || compareMatches(collected[i - 1], match) !== 0).slice(0, effectiveLimit + 1)
+    : collected;
+  return formatLikeBuiltin(searchPath, isDir, pageResults, effectiveLimit, input, used, skipped, failedPasses, {
     text: (abs, line) => sourceFor(abs)?.text(line),
     count: (abs) => sourceFor(abs)?.count ?? 0,
   }, emitHashlines);
@@ -618,14 +654,8 @@ function formatLikeBuiltin(
     const text = partialNotice ? `No matches found\n\n[${partialNotice}]` : "No matches found";
     return { text, details, searchedWith: used, skippedPasses: skipped, failedPasses, status };
   }
-  matches.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
-  const formatPath = (f: string) => {
-    if (isDir) {
-      const rel = path.relative(searchPath, f);
-      if (rel && rel !== ".." && !rel.startsWith(".." + path.sep)) return rel.replace(/\\/g, "/");
-    }
-    return path.basename(f);
-  };
+  if (!input.page) matches.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  const formatPath = (file: string) => displayedPath(searchPath, isDir, file);
   if (input.filesOnly) {
     const counts = new Map<string, number>();
     for (const m of matches) {
@@ -668,14 +698,15 @@ function formatLikeBuiltin(
     }
     return isMatch ? `${rel}:${lineNum}: ${truncatedText}` : `${rel}-${lineNum}- ${truncatedText}`;
   };
-  for (const m of matches) {
-    const rel = formatPath(m.file);
+  for (const m of input.page ? matches.slice(0, effectiveLimit) : matches) {
+    const plainPath = formatPath(m.file);
+    const rel = input.page ? plainPath.replace(/\r/g, "\\r").replace(/\n/g, "\\n") : plainPath;
     if (contextValue === 0) {
       const lineText = m.asciiLine || m.rgTextTrusted ? m.text! : lines.text(m.file, m.line) ?? m.text ?? "";
       const sanitized = lineText.replace(/\r\n/g, "\n").replace(/\r/g, "").replace(/\n$/, "");
       const { text: t, wasTruncated } = truncateLine(sanitized);
       if (wasTruncated) linesTruncated = true;
-      appendLine(formatHit(rel, m.line, sanitized, t, true));
+      appendLine(formatHit(rel, m.line, sanitized, input.page ? t.replace(/\n/g, "\\n") : t, true));
       continue;
     }
     const total = lines.count(m.file);
@@ -702,7 +733,11 @@ function formatLikeBuiltin(
   }
   let output = truncation.content;
   const notices: string[] = [];
-  if (matches.length >= effectiveLimit) {
+  if (input.page && !partialNotice && truncation.outputLines > 0 && truncation.outputLines < matches.length) {
+    const last = matches[truncation.outputLines - 1];
+    details.nextCursor = { afterPath: formatPath(last.file), afterLine: last.line };
+    notices.push(`Continue with page=${JSON.stringify(details.nextCursor)}`);
+  } else if (!input.page && matches.length >= effectiveLimit) {
     notices.push(`${effectiveLimit} matches limit reached. Use limit=${effectiveLimit * 2} for more, or refine pattern`);
     details.matchLimitReached = effectiveLimit;
   }

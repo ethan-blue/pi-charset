@@ -6,6 +6,7 @@ pub mod edit;
 pub mod common_scripts;
 pub mod config;
 pub mod encoding;
+pub mod fast_codec;
 pub mod hashline;
 pub mod lock;
 pub mod read_view;

@@ -1,19 +1,23 @@
 //! 4-mode exact editing (`edits`, `hashlines`, `patch`, `wholeFile`) and atomic-preflight
 //! multi-file `apply_patch` (Codex `*** Begin Patch` / unified diff) preserving exact encoding, BOM, and EOL.
 
-use crate::encoding::{encode_strict, restore_line_endings, FileKind, LineEndingKind};
+use crate::encoding::{encode_strict, restore_line_endings_cow, FileKind, LineEndingKind};
 use crate::hashline::{line_hash, parse_anchor};
 use crate::lock::{
-    canonical_lock_key, canonical_lock_path, file_identity_for_path, validate_writable_path,
-    with_path_locks, FileIdentity,
+    canonical_lock_key, canonical_lock_path, file_identity_for_path, normalize_path_key,
+    validate_writable_path, with_locked_canonical_keys, FileIdentity,
 };
 use crate::store::{
-    assert_writable_regular_target, CharsetStore, PreparedWrite, UndoEntry, WriteOutcome,
+    open_writable_regular_handle, stage_temp_file, CharsetStore, PendingUndo, PreparedWrite, UndoEntry,
+    WriteOutcome,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ExactEdit {
@@ -47,8 +51,8 @@ pub struct ApplyPatchResult {
     pub summary: String,
 }
 
-fn normalize_lf(s: &str) -> String {
-    s.replace("\r\n", "\n")
+fn normalize_lf(s: &str) -> Cow<'_, str> {
+    restore_line_endings_cow(s, LineEndingKind::LF)
 }
 
 /// Apply exact search-and-replace edits cleanly against LF-normalized text (rejecting non-unique or missing matches).
@@ -57,7 +61,7 @@ pub fn plan_exact_edits(before: &str, edits: &[ExactEdit]) -> Result<String, Str
         return Err("[INVALID_INPUT; not_applied] edits[] must be non-empty.".into());
     }
     let lf = normalize_lf(before);
-    let mut ranges: Vec<(usize, usize, String)> = Vec::with_capacity(edits.len());
+    let mut ranges: Vec<(usize, usize, Cow<'_, str>)> = Vec::with_capacity(edits.len());
 
     for (idx, ed) in edits.iter().enumerate() {
         if ed.old_text.is_empty() {
@@ -65,11 +69,11 @@ pub fn plan_exact_edits(before: &str, edits: &[ExactEdit]) -> Result<String, Str
         }
         let needle = normalize_lf(&ed.old_text);
         let repl = normalize_lf(&ed.new_text);
-        let first = lf.find(&needle).ok_or_else(|| {
+        let first = lf.find(needle.as_ref()).ok_or_else(|| {
             format!("[NO_MATCH; not_applied] edits[{idx}].oldText not found in file.")
         })?;
         let step = needle.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
-        if lf[first + step..].contains(&needle) {
+        if lf[first + step..].contains(needle.as_ref()) {
             return Err(format!(
                 "[AMBIGUOUS_MATCH; not_applied] edits[{idx}].oldText matched multiple locations; include more surrounding context."
             ));
@@ -378,7 +382,8 @@ pub fn apply_hunks_to_text(before: &str, hunks: &[Vec<String>]) -> Result<String
         let needle = old_block.join("\n");
         let repl = new_block.join("\n");
         if needle.is_empty() {
-            cur.push_str(&repl);
+            let owned = cur.to_mut();
+            owned.push_str(&repl);
             continue;
         }
         let pos = cur.find(&needle).ok_or_else(|| {
@@ -392,9 +397,9 @@ pub fn apply_hunks_to_text(before: &str, hunks: &[Vec<String>]) -> Result<String
         next.push_str(&cur[..pos]);
         next.push_str(&repl);
         next.push_str(&cur[pos + needle.len()..]);
-        cur = next;
+        cur = Cow::Owned(next);
     }
-    Ok(cur)
+    Ok(cur.into_owned())
 }
 
 pub fn execute_single_edit(
@@ -408,7 +413,8 @@ pub fn execute_single_edit(
     caller_id: Option<&str>,
 ) -> Result<WriteOutcome, String> {
     let validated = validate_writable_path(abs_path)?;
-    with_path_locks(&[validated.clone()], || {
+    let lock_key = canonical_lock_key(&validated);
+    with_locked_canonical_keys(&[lock_key], || {
         // Read live bytes ONCE without refreshing caller/global read baselines!
         let snap = store.inspect_live_for_mutation(&validated)?;
         if let Some(exp) = expected_version {
@@ -449,12 +455,20 @@ pub fn execute_single_edit(
         // Reuse the already-verified live snapshot so prepare_write_locked performs ZERO extra disk reads!
         let exp_sha = snap.sha1.clone();
         let plan = store.prepare_write_locked(&validated, &next_text, Some(&exp_sha), caller_id, Some(snap))?;
-        store.commit_prepared_write_locked(plan, caller_id, None, "edit")
+        store.commit_prepared_write_locked(plan, caller_id, None, "edit", |entry| {
+            store.push_undo(entry);
+        })
     })
 }
 
 fn verify_before_unlink(abs: &Path, expected_bytes: &[u8], expected_id: Option<FileIdentity>) -> Result<(), String> {
-    let (_, cur_id) = assert_writable_regular_target(abs)?;
+    let (mut file, stamp, cur_id) = open_writable_regular_handle(abs).map_err(|e| {
+        if e.starts_with("[NOT_FOUND;") || e.starts_with("[READ_FAILED;") {
+            format!("[STALE_PLAN; not_applied] Cannot verify before delete {}: {e}", abs.display())
+        } else {
+            e
+        }
+    })?;
     if let (Some(exp), Some(cur)) = (expected_id, cur_id) {
         if exp.dev != cur.dev || exp.ino != cur.ino {
             return Err(format!(
@@ -463,7 +477,14 @@ fn verify_before_unlink(abs: &Path, expected_bytes: &[u8], expected_id: Option<F
             ));
         }
     }
-    let live = fs::read(abs)
+    if stamp.size as usize != expected_bytes.len() {
+        return Err(format!(
+            "[STALE_PLAN; not_applied] Target file bytes changed externally before delete: {}",
+            abs.display()
+        ));
+    }
+    let mut live = Vec::with_capacity(expected_bytes.len());
+    file.read_to_end(&mut live)
         .map_err(|e| format!("[STALE_PLAN; not_applied] Cannot re-read before delete {}: {e}", abs.display()))?;
     if live != expected_bytes {
         return Err(format!(
@@ -484,40 +505,54 @@ pub fn execute_apply_patch(
 ) -> Result<ApplyPatchResult, String> {
     let ops = parse_multi_file_patch(patch_text)?;
 
-    // Validate all paths up front (reject ambiguous `missing/../file` traversals and duplicate/conflicting targets).
-    let mut lock_paths: Vec<PathBuf> = Vec::new();
-    let mut seen_keys: HashSet<String> = HashSet::new();
+    struct ResolvedTarget {
+        abs: PathBuf,
+        key: String,
+        dest: Option<(PathBuf, PathBuf, String)>,
+    }
+
+    // Validate and canonicalize every target ONCE up front.
+    let mut lock_keys: Vec<String> = Vec::with_capacity(ops.len() * 2);
+    let mut resolved_targets: Vec<ResolvedTarget> = Vec::with_capacity(ops.len());
+    let mut seen_keys: HashSet<String> = HashSet::with_capacity(ops.len() * 2);
     let mut undo_slots_needed: usize = 0;
 
     for op in &ops {
         match op {
             PatchFileOp::Add { path, .. } | PatchFileOp::Delete { path } => {
                 let abs = validate_writable_path(&cwd.join(path))?;
-                let k = canonical_lock_key(&abs);
-                if !seen_keys.insert(k) {
+                let canon = canonical_lock_path(&abs);
+                let k = normalize_path_key(&canon);
+                if !seen_keys.insert(k.clone()) {
                     return Err(format!("[INVALID_INPUT; not_applied] Patch targets the same path more than once: {path}"));
                 }
-                lock_paths.push(abs);
+                lock_keys.push(k.clone());
+                resolved_targets.push(ResolvedTarget { abs, key: k, dest: None });
                 undo_slots_needed += 1;
             }
             PatchFileOp::Update { path, move_to, .. } => {
                 let abs = validate_writable_path(&cwd.join(path))?;
-                let k = canonical_lock_key(&abs);
-                if !seen_keys.insert(k) {
+                let canon = canonical_lock_path(&abs);
+                let k = normalize_path_key(&canon);
+                if !seen_keys.insert(k.clone()) {
                     return Err(format!("[INVALID_INPUT; not_applied] Patch targets the same path more than once: {path}"));
                 }
-                lock_paths.push(abs);
-                if let Some(m) = move_to {
-                    let dest = validate_writable_path(&cwd.join(m))?;
-                    let dk = canonical_lock_key(&dest);
-                    if !seen_keys.insert(dk) {
+                lock_keys.push(k.clone());
+                let dest = if let Some(m) = move_to {
+                    let dest_abs = validate_writable_path(&cwd.join(m))?;
+                    let dest_canon = canonical_lock_path(&dest_abs);
+                    let dk = normalize_path_key(&dest_canon);
+                    if !seen_keys.insert(dk.clone()) {
                         return Err(format!("[INVALID_INPUT; not_applied] Patch destination conflicts with another target: {m}"));
                     }
-                    lock_paths.push(dest);
+                    lock_keys.push(dk.clone());
                     undo_slots_needed += 2; // Move records destination add + source delete
+                    Some((dest_abs, dest_canon, dk))
                 } else {
                     undo_slots_needed += 1;
-                }
+                    None
+                };
+                resolved_targets.push(ResolvedTarget { abs, key: k, dest });
             }
         }
     }
@@ -541,7 +576,7 @@ pub fn execute_apply_patch(
         }
     }
 
-    with_path_locks(&lock_paths, || {
+    with_locked_canonical_keys(&lock_keys, || {
         // Phase 1: Complete all-or-nothing pre-flight planning (including Gate 1/3 encoding & version checks)
         // BEFORE mutating a single file on disk!
         enum PlannedOp {
@@ -552,8 +587,9 @@ pub fn execute_apply_patch(
             Delete {
                 display: String,
                 abs: PathBuf,
+                canon: PathBuf,
                 key: String,
-                prev_raw: Vec<u8>,
+                prev_raw: std::sync::Arc<Vec<u8>>,
                 identity: Option<FileIdentity>,
             },
             Update {
@@ -564,19 +600,19 @@ pub fn execute_apply_patch(
                 display: String,
                 move_to_display: String,
                 src_abs: PathBuf,
+                src_canon: PathBuf,
                 src_key: String,
-                src_raw: Vec<u8>,
+                src_raw: std::sync::Arc<Vec<u8>>,
                 src_identity: Option<FileIdentity>,
                 dest_plan: PreparedWrite,
             },
         }
 
         let mut planned = Vec::with_capacity(ops.len());
-        for op in &ops {
+        for (op, target) in ops.iter().zip(resolved_targets.into_iter()) {
             match op {
                 PatchFileOp::Add { path, content } => {
-                    let abs = validate_writable_path(&cwd.join(path))?;
-                    let key = canonical_lock_key(&abs);
+                    let ResolvedTarget { abs, key, .. } = target;
                     let exp = exp_map.get(&key).map(String::as_str);
                     if fs::symlink_metadata(&abs).is_ok() {
                         return Err(format!("[STALE_VERSION; not_applied] Cannot add existing file: {path}"));
@@ -590,7 +626,7 @@ pub fn execute_apply_patch(
                     planned.push(PlannedOp::Add { display: path.clone(), plan });
                 }
                 PatchFileOp::Delete { path } => {
-                    let abs = validate_writable_path(&cwd.join(path))?;
+                    let ResolvedTarget { abs, .. } = target;
                     let snap = store.inspect_live_for_mutation(&abs)?;
                     let exp = exp_map.get(&snap.key).map(String::as_str);
                     if let Some(e) = exp {
@@ -611,13 +647,14 @@ pub fn execute_apply_patch(
                     planned.push(PlannedOp::Delete {
                         display: path.clone(),
                         abs: snap.abs_path.clone(),
+                        canon: snap.abs_path.clone(),
                         key: snap.key.clone(),
-                        prev_raw: (*snap.raw).clone(),
+                        prev_raw: std::sync::Arc::clone(&snap.raw),
                         identity: snap.identity,
                     });
                 }
                 PatchFileOp::Update { path, move_to, hunks } => {
-                    let abs = validate_writable_path(&cwd.join(path))?;
+                    let ResolvedTarget { abs, dest, .. } = target;
                     let snap = store.inspect_live_for_mutation(&abs)?;
                     let exp = exp_map.get(&snap.key).map(String::as_str);
                     if let Some(e) = exp {
@@ -637,9 +674,7 @@ pub fn execute_apply_patch(
                     }
                     let next_text = apply_hunks_to_text(&snap.text, hunks)?;
 
-                    if let Some(mv_disp) = move_to {
-                        let dest_abs = validate_writable_path(&cwd.join(mv_disp))?;
-                        let dest_key = canonical_lock_key(&dest_abs);
+                    if let (Some(mv_disp), Some((dest_abs, dest_canon, dest_key))) = (move_to, dest) {
                         if fs::symlink_metadata(&dest_abs).is_ok() {
                             return Err(format!(
                                 "[STALE_VERSION; not_applied] Move destination already exists: {mv_disp}"
@@ -659,21 +694,21 @@ pub fn execute_apply_patch(
                         if snap.eol == LineEndingKind::MIXED {
                             return Err(format!("[MIXED_EOL; not_applied] Refused to move mixed-EOL file: {path}"));
                         }
-                        let restored = match snap.eol {
-                            LineEndingKind::CRLF => restore_line_endings(&next_text, LineEndingKind::CRLF),
-                            LineEndingKind::LF => restore_line_endings(&next_text, LineEndingKind::LF),
-                            _ => next_text,
-                        };
+                        let restored = restore_line_endings_cow(&next_text, snap.eol);
                         let encoded = encode_strict(&restored, &snap.encoding, snap.bom).map_err(|e| {
                             format!("[UNMAPPABLE; not_applied] Gate 1 refused move destination {mv_disp} ({}): {e}", snap.encoding)
                         })?;
                         let new_ver = crate::store::sha1_hex(&encoded);
                         let dest_plan = PreparedWrite {
+                            config_hint: store.config_hint_for_file(&dest_abs),
                             abs_path: dest_abs,
+                            canon_path: dest_canon,
                             key: dest_key,
                             existed: false,
                             prev_raw: None,
+                            prev_identity: None,
                             encoded,
+                            final_text: Some(restored.into_owned()),
                             target_enc: snap.encoding.clone(),
                             add_bom: snap.bom,
                             final_eol: snap.eol,
@@ -684,8 +719,9 @@ pub fn execute_apply_patch(
                             display: path.clone(),
                             move_to_display: mv_disp.clone(),
                             src_abs: snap.abs_path.clone(),
+                            src_canon: snap.abs_path.clone(),
                             src_key: snap.key.clone(),
-                            src_raw: (*snap.raw).clone(),
+                            src_raw: std::sync::Arc::clone(&snap.raw),
                             src_identity: snap.identity,
                             dest_plan,
                         });
@@ -698,12 +734,74 @@ pub fn execute_apply_patch(
             }
         }
 
+        // Phase 1.5: When 2+ non-Move targets write to existing directories, stage & sync their
+        // temporary files in parallel BEFORE mutating any destination file (overlap NTFS FlushFileBuffers!).
+        struct StagedTempGuard(Vec<Option<PathBuf>>);
+        impl Drop for StagedTempGuard {
+            fn drop(&mut self) {
+                for p in self.0.iter().flatten() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+
+        let mut staged = StagedTempGuard(vec![None; planned.len()]);
+        let stage_jobs: Vec<(usize, &PreparedWrite)> = planned
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, op)| match op {
+                PlannedOp::Update { plan, .. } if plan.changed => Some((idx, plan)),
+                PlannedOp::Add { plan, .. }
+                    if plan.changed && plan.abs_path.parent().is_some_and(|d| d.is_dir()) =>
+                {
+                    Some((idx, plan))
+                }
+                _ => None,
+            })
+            .collect();
+
+        if stage_jobs.len() >= 2 {
+            let outcomes: Vec<parking_lot::Mutex<Option<Result<PathBuf, String>>>> =
+                (0..stage_jobs.len()).map(|_| parking_lot::Mutex::new(None)).collect();
+            let cursor = AtomicUsize::new(0);
+            let workers = stage_jobs.len().min(4);
+            let run_worker = || loop {
+                let job_idx = cursor.fetch_add(1, Ordering::Relaxed);
+                if job_idx >= stage_jobs.len() {
+                    break;
+                }
+                let (_, plan) = stage_jobs[job_idx];
+                let res = stage_temp_file(&plan.abs_path, &plan.encoded);
+                *outcomes[job_idx].lock() = Some(res);
+            };
+            std::thread::scope(|s| {
+                for _ in 1..workers {
+                    s.spawn(&run_worker);
+                }
+                run_worker();
+            });
+            let mut first_err: Option<String> = None;
+            for (job_idx, (plan_idx, _)) in stage_jobs.into_iter().enumerate() {
+                if let Some(res) = outcomes[job_idx].lock().take() {
+                    match res {
+                        Ok(tmp_path) => staged.0[plan_idx] = Some(tmp_path),
+                        Err(e) if first_err.is_none() => first_err = Some(e),
+                        Err(_) => {}
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+
         // Phase 2: Commit under one shared batch_id, reporting partial commits honestly as `uncertain`.
         let batch_id = if planned.len() > 1 || planned.iter().any(|p| matches!(p, PlannedOp::Move { .. })) {
             Some(store.allocate_batch_id())
         } else {
             None
         };
+        let mut pending_undo = PendingUndo::new(store, undo_slots_needed);
         let mut results = Vec::with_capacity(planned.len());
         let mut committed_labels: Vec<String> = Vec::new();
         let wrap_partial = |err: String, labels: &[String]| -> String {
@@ -719,16 +817,19 @@ pub fn execute_apply_patch(
             }
         };
 
-        for p in planned {
+        for (idx, p) in planned.into_iter().enumerate() {
             match p {
                 PlannedOp::Add { display, plan } => {
-                    if let Err(e) = store.commit_prepared_write_locked(plan, caller_id, batch_id, "apply_patch") {
+                    let pre_tmp = staged.0[idx].take();
+                    if let Err(e) = store.commit_staged_write_locked(plan, pre_tmp, caller_id, batch_id, "apply_patch", |entry| {
+                        pending_undo.record(entry);
+                    }) {
                         return Err(wrap_partial(e, &committed_labels));
                     }
                     committed_labels.push(format!("A {display}"));
                     results.push(ApplyPatchFileResult { action: "added".into(), path: display, moved_to: None });
                 }
-                PlannedOp::Delete { display, abs, key, prev_raw, identity } => {
+                PlannedOp::Delete { display, abs, canon, key, prev_raw, identity } => {
                     if let Err(e) = verify_before_unlink(&abs, &prev_raw, identity) {
                         return Err(wrap_partial(e, &committed_labels));
                     }
@@ -738,11 +839,11 @@ pub fn execute_apply_patch(
                             &committed_labels,
                         ));
                     }
-                    store.push_undo(UndoEntry {
+                    pending_undo.record(UndoEntry {
                         id: store.allocate_undo_id(),
                         batch_id,
                         op: "apply_patch".into(),
-                        abs_path: canonical_lock_path(&abs),
+                        abs_path: canon,
                         before: Some(prev_raw),
                         after: None,
                         after_identity: None,
@@ -753,7 +854,10 @@ pub fn execute_apply_patch(
                     results.push(ApplyPatchFileResult { action: "deleted".into(), path: display, moved_to: None });
                 }
                 PlannedOp::Update { display, plan } => {
-                    let out = match store.commit_prepared_write_locked(plan, caller_id, batch_id, "apply_patch") {
+                    let pre_tmp = staged.0[idx].take();
+                    let out = match store.commit_staged_write_locked(plan, pre_tmp, caller_id, batch_id, "apply_patch", |entry| {
+                        pending_undo.record(entry);
+                    }) {
                         Ok(o) => o,
                         Err(e) => return Err(wrap_partial(e, &committed_labels)),
                     };
@@ -770,6 +874,7 @@ pub fn execute_apply_patch(
                     display,
                     move_to_display,
                     src_abs,
+                    src_canon,
                     src_key,
                     src_raw,
                     src_identity,
@@ -778,7 +883,9 @@ pub fn execute_apply_patch(
                     if let Err(e) = verify_before_unlink(&src_abs, &src_raw, src_identity) {
                         return Err(wrap_partial(e, &committed_labels));
                     }
-                    if let Err(e) = store.commit_prepared_write_locked(dest_plan, caller_id, batch_id, "apply_patch") {
+                    if let Err(e) = store.commit_prepared_write_locked(dest_plan, caller_id, batch_id, "apply_patch", |entry| {
+                        pending_undo.record(entry);
+                    }) {
                         return Err(wrap_partial(e, &committed_labels));
                     }
                     let label_idx = committed_labels.len();
@@ -796,11 +903,11 @@ pub fn execute_apply_patch(
                             &committed_labels,
                         ));
                     }
-                    store.push_undo(UndoEntry {
+                    pending_undo.record(UndoEntry {
                         id: store.allocate_undo_id(),
                         batch_id,
                         op: "apply_patch".into(),
-                        abs_path: canonical_lock_path(&src_abs),
+                        abs_path: src_canon,
                         before: Some(src_raw),
                         after: None,
                         after_identity: file_identity_for_path(&src_abs),

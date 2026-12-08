@@ -99,6 +99,7 @@ export interface IncidentRuntime {
   readonly packageVersion?: string;
   readonly platform?: string;
   readonly arch?: string;
+  readonly backend?: "rust-native" | "node";
 }
 
 export interface IncidentInput {
@@ -126,6 +127,7 @@ export interface NormalizedIncident {
   readonly encoding: string;
   readonly eol: string;
   readonly sizeBucket: string;
+  readonly backend?: "rust-native" | "node";
   readonly fingerprint: string;
 }
 
@@ -149,13 +151,14 @@ export function normalizeIncident(input: IncidentInput | Record<string, unknown>
     packageVersion: sanitizeVersion(runtime.packageVersion ?? PLUGIN_VERSION),
     platform: enumValue(runtime.platform ?? process.platform, PLATFORMS),
     arch: enumValue(runtime.arch ?? process.arch, ARCHS),
-    nodeMajor: Math.min(99, Math.max(0, Number(process.versions.node.split(".")[0]) || 0)),
+    nodeMajor: runtime.backend === "rust-native" ? 0 : Math.min(99, Math.max(0, Number(process.versions.node.split(".")[0]) || 0)),
     encoding: enumValue(
       typeof (input as IncidentInput).encoding === "string" ? (input as IncidentInput).encoding!.toUpperCase() : "unknown",
       ENCODINGS,
     ),
     eol: enumValue((input as IncidentInput).eol, EOLS),
     sizeBucket: bucketSize((input as IncidentInput).fileBytes),
+    ...(runtime.backend ? { backend: runtime.backend } : {}),
   };
   return Object.freeze({ ...fields, fingerprint: fingerprintFields(fields) });
 }
@@ -210,6 +213,7 @@ function validatePersisted(v: unknown): NormalizedIncident | null {
     encoding: enumValue(obj.encoding, ENCODINGS),
     eol: enumValue(obj.eol, EOLS),
     sizeBucket: enumValue(obj.sizeBucket, SIZE_BUCKETS),
+    ...(obj.backend === "node" || obj.backend === "rust-native" ? { backend: obj.backend } : {}),
   };
   const fingerprint = fingerprintFields(fields);
   if (obj.fingerprint !== fingerprint) return null;
@@ -223,6 +227,20 @@ async function readRecord(file: string): Promise<NormalizedIncident | null> {
     return validatePersisted(JSON.parse(await fs.readFile(file, "utf8")));
   } catch {
     return null;
+  }
+}
+
+// The standalone server publishes only enum metadata, in a separate bounded slot directory.
+async function nativeSlotFiles(root: string): Promise<string[]> {
+  const dir = path.join(root, "native");
+  try {
+    const meta = await fs.lstat(dir);
+    if (!meta.isDirectory() || meta.isSymbolicLink()) return [];
+    const slots = await fs.readdir(dir, { withFileTypes: true });
+    return slots.filter((f) => f.isFile() && /^slot-0(?:[0-5][0-9]|6[0-3])[.]json$/.test(f.name))
+      .map((f) => path.join(dir, f.name));
+  } catch {
+    return [];
   }
 }
 
@@ -421,6 +439,9 @@ export class IncidentRecorder {
     let removed = 0;
     let dirs;
     try { dirs = await fs.readdir(this.root, { withFileTypes: true }); } catch { return 0; }
+    for (const file of await nativeSlotFiles(this.root)) {
+      try { await fs.unlink(file); removed++; } catch { /* Concurrent removal. */ }
+    }
     for (const d of dirs) {
       if (!d.isDirectory() || d.isSymbolicLink() || !isDayDir(d.name)) continue;
       const dir = path.join(this.root, d.name);
@@ -451,6 +472,21 @@ export class IncidentRecorder {
         const report = await readRecord(path.join(dir, f.name));
         if (report) out.push({ date: d.name, report });
       }
+    }
+    const nowDay = Math.floor(this.clock().getTime() / 86400000);
+    for (const file of await nativeSlotFiles(this.root)) {
+      try {
+        const st = await fs.lstat(file);
+        if (!st.isFile() || st.size > 4096) continue;
+        const row = JSON.parse(await fs.readFile(file, "utf8"));
+        if (row?.schema !== SCHEMA || !Number.isSafeInteger(row.day) || row.day < 0 ||
+            row.day > nowDay || nowDay - row.day >= this.retention) continue;
+        const report = normalizeIncident(
+          { code: row.code, operation: row.operation, phase: row.phase, outcome: row.outcome },
+          { backend: "rust-native", client: row.client, packageVersion: row.packageVersion, platform: row.platform, arch: row.arch },
+        );
+        if (report) out.push({ date: dayString(new Date(row.day * 86400000)), report });
+      } catch { /* Ignore partial or invalid records. */ }
     }
     return out.sort((a, b) => b.date.localeCompare(a.date) || a.report.fingerprint.localeCompare(b.report.fingerprint));
   }

@@ -34,7 +34,7 @@ export function createApplyPatchDefinition(cwd: string, scope: ReadScope): ToolD
     label: "apply_patch (encoding aware)",
     description:
       "Atomic pre-validated multi-file patch: Codex (*** Begin Patch with Update/Hashline/Add/Delete/Move), Aider S/R, or unified diff.",
-    promptSnippet: "Atomic multi-file patch (Codex/Hashline/Aider/diff)",
+    promptSnippet: "Preflighted multi-file patch (Codex/Hashline/Aider/diff)",
     parameters: applyPatchSchema,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     renderShell: "self",

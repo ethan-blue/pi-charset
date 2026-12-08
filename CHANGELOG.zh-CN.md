@@ -7,6 +7,27 @@
 ---
 
 ## [Unreleased]
+## [0.2.3] - 2026-12-08
+
+### 修复与加固
+
+- **Windows 快照缓存从不命中 + 写后缓存回填（rust/crates/pi-charset-core/src/store.rs）**：统一读缓存与写路径的 FileStamp 构造（from_win_handle_info / from_meta_and_id），Windows 上热缓存真正命中；缓存直接从 Gate 2 回读句柄回填，并带 verdict.bom == plan.add_bom 守卫（写入字面前导 U+FEFF 时缓存文本保持去 BOM）。
+- **0x80（€）被误判为 GBK 双字节引导字节（rust/crates/pi-charset-core/src/encoding.rs）**：contains_gb18030_four_byte 改为严格四字节判定，单字节欧元符号不再强制走 GB18030 路径。
+- **Schema minItems/maxItems 双端一致与 MCP 原地校验（src/mcp/validate.ts、rust/crates/pi-charset-mcp/src/main.rs）**：两个校验器均强制数组边界；Rust 用 OnceLock 缓存工具 schema、批量成员原地校验，edits/expectedVersions 免重克隆反序列化。
+- **分页搜索正确性与性能（rust/crates/pi-charset-core/src/search.rs）**：bypassIndex 分页扫描改为并行遍历 + 每工作线程缓冲 + BTreeMap 合并——冷 300 文件首页实测串行 282 ms 对并行 41 ms（6.9 倍），比 Node 参照（86 ms）快 2.1 倍；索引模式冷首页（52 ms）同样快于 Node。bypassIndex 的 schema 描述写明取舍，客户端可自行选择。
+
+### 优化
+
+- **单趟 O(1) CJK 编解码器（rust/crates/pi-charset-core/src/fast_codec.rs）**：每编解码器一张单趟构建的查找表取代 O(N x 24k) 编码器线性扫描，覆盖 exact_round_trip 与 encode_strict；全部 65,536 个 BMP 码点 × 6 个 CJK 编解码器逐字节等价验证；restore_line_endings_cow 行尾已匹配时返回借用视图。Windows NTFS 上 1 MiB GBK 读取 152.6 -> 8.0 ms、写入 83.8 -> 18.1 ms、4 文件补丁 64.8 -> 19.1 ms。
+- **索引预算成为峰值硬上限、LRU 根与 watcher 韧性（rust/crates/pi-charset-core/src/search.rs）**：解码时逐文档原子预留（峰值贴近预算而非事后核算）、单根全预算 + LRU 淘汰、Arc<IndexedDoc> 零拷贝格式化、tombstone 时回收 trigram/symbol 倒排项、祖先非递归监视失败时 watcher 保持激活。
+- **锁与 staging 开销（rust/crates/pi-charset-core/src/{lock,store,edit,config}.rs）**：单次 canonicalize 加锁、Windows 单句柄打开/校验/回读、stamp 校验的兄弟推断缓存、Arc 共享撤销字节、2 个以上非 move 补丁文件并行临时文件 staging + sync_all（std::thread::scope，RAII 清理）。
+- **可选发布签名（.github/workflows/release.yml）**：配置 WINDOWS_CERT_BASE64 / WINDOWS_CERT_PASSWORD 密钥时对 Windows 原生二进制签名；未签名构建如实记录每个临时文件约 1 ms 的 Defender 实时扫描惩罚。
+
+### 新增
+
+- **真实宿主客户端验收（test/pi-cli-end-to-end.test.ts、test/pi-native-bridge.test.ts）**：真实 Pi CLI 对打包候选执行搜索、读取和编辑并核对字节；原生桥接在请求挂起期间保持子进程引用；structuredContent.text 现在携带 grep/read 正文，Claude Code 模型可见结果包含命中行。
+- **分页 grep 基准记录（test/perf/native-review-v022.mjs、test/perf/results/windows-native-review-v022.json）**：安装版 v0.2.2、候选版与 Node 参照的 A/B/A/B 读写/编辑/补丁/热搜索矩阵。
+
 
 ## [0.2.2] - 2026-12-08
 

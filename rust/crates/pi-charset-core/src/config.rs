@@ -169,8 +169,10 @@ pub fn rule_matches(rel: &str, pattern: &str) -> bool {
 }
 
 fn pick_override<'a>(rel: &str, overrides: &'a [OverrideRule]) -> Option<(&'a OverrideRule, u32)> {
+    // max_by_key keeps the last equal score. Reverse the list to keep the first declared rule.
     overrides
         .iter()
+        .rev()
         .filter(|r| rule_matches(rel, &r.pattern))
         .map(|r| (r, score_specificity(&r.pattern)))
         .max_by_key(|(_, score)| *score)
@@ -245,10 +247,13 @@ struct EffectiveRuleRoot {
     stamp: Option<(PathBuf, Option<u128>, u64)>,
 }
 
-fn config_stamp(path: &Path) -> Option<(Option<u128>, u64)> {
-    let meta = fs::metadata(path).ok()?;
+fn config_stamp_from_meta(meta: &fs::Metadata) -> (Option<u128>, u64) {
     let mtime = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
-    Some((mtime, meta.len()))
+    (mtime, meta.len())
+}
+
+fn config_stamp(path: &Path) -> Option<(Option<u128>, u64)> {
+    fs::metadata(path).ok().map(|meta| config_stamp_from_meta(&meta))
 }
 
 /// Finds the nearest `.pi-charset.json` above a path and resolves the rule, caching the parsed
@@ -270,9 +275,9 @@ impl ConfigResolver {
     fn find_root(&self, start_dir: &Path) -> Option<Arc<EffectiveRuleRoot>> {
         let now = Instant::now();
         {
-            let cache = self.cache.lock();
-            if let Some(entry) = cache.get(start_dir) {
-                let fresh = match &entry.rule {
+            let cached = self.cache.lock().get(start_dir).map(|entry| (entry.ts, entry.rule.clone()));
+            if let Some((stamp_time, rule)) = cached {
+                let fresh = match &rule {
                     Some(root) => {
                         let stamp_ok = root
                             .stamp
@@ -281,13 +286,13 @@ impl ConfigResolver {
                             .unwrap_or(false);
                         // When the nearest config lives in an ancestor above `start_dir`, also re-probe after `ttl`
                         // so a newly created closer `.pi-charset.json` inside `start_dir` is picked up promptly.
-                        stamp_ok && (root.dir == start_dir || now.duration_since(entry.ts) <= self.ttl)
+                        stamp_ok && (root.dir == start_dir || now.duration_since(stamp_time) <= self.ttl)
                     }
                     // No configuration above this directory: re-walk after the TTL so a newly created file is noticed.
-                    None => now.duration_since(entry.ts) <= self.ttl,
+                    None => now.duration_since(stamp_time) <= self.ttl,
                 };
                 if fresh {
-                    return entry.rule.clone();
+                    return rule;
                 }
             }
         }
@@ -298,7 +303,7 @@ impl ConfigResolver {
             if let Ok(meta) = std::fs::metadata(&cfg_path) {
                 if meta.is_file() {
                     if let Ok((cfg, _)) = load_config(&cfg_path) {
-                        let (mtime, len) = config_stamp(&cfg_path).unwrap_or((None, 0));
+                        let (mtime, len) = config_stamp_from_meta(&meta);
                         found = Some(Arc::new(EffectiveRuleRoot { dir: cur.clone(), cfg, stamp: Some((cfg_path.clone(), mtime, len)) }));
                         break;
                     }
@@ -331,12 +336,22 @@ impl ConfigResolver {
         Some(rule)
     }
 
+    /// Effective declared source encoding for a regular file (honoring `overrides`, zero `is_dir` stat).
+    pub fn effective_source_encoding_for_file(&self, abs_file: &Path) -> Option<String> {
+        self.effective_rule(abs_file).and_then(|r| r.source_encoding)
+    }
+
+    /// Effective declared source encoding for a directory (root `sourceEncoding`, zero `is_dir` stat).
+    pub fn effective_source_encoding_for_dir(&self, dir: &Path) -> Option<String> {
+        self.directory_rule(dir).and_then(|r| r.source_encoding)
+    }
+
     /// Effective declared source encoding for a file (honoring `overrides`) or directory (root `sourceEncoding`).
     pub fn effective_source_encoding(&self, file_or_dir: &Path) -> Option<String> {
         if file_or_dir.is_dir() {
-            self.directory_rule(file_or_dir).and_then(|r| r.source_encoding)
+            self.effective_source_encoding_for_dir(file_or_dir)
         } else {
-            self.effective_rule(file_or_dir).and_then(|r| r.source_encoding)
+            self.effective_source_encoding_for_file(file_or_dir)
         }
     }
 

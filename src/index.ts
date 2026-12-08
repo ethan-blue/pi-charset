@@ -141,16 +141,26 @@ export default function (pi: ExtensionAPI) {
         ? rawInput.hashlines
         : (await findNearestConfig(absPath ? path.dirname(absPath) : baseCwd))?.config.hashlines === true;
 
-      // Embedded-C / multi-language direct symbol read: prefers persistent native Rust core, with full TS fallback.
-      if (absPath && typeof rawInput?.symbol === "string" && rawInput.symbol.trim().length > 0) {
+      const symbol = typeof rawInput?.symbol === "string" ? rawInput.symbol.trim() : "";
+      // Specialized text views use the native core when available. Pi still owns image and plain-read formatting.
+      if (absPath && (symbol || rawInput?.outline === true || rawInput?.ranges !== undefined)) {
         if (args[2]?.aborted) throw new Error("Operation aborted");
         const nativeRes = await nativeClient.callTool(
           "charset_read",
-          { cwd: baseCwd, path: absPath, symbol: rawInput.symbol.trim(), hashlines: cfgHashlines },
+          {
+            cwd: baseCwd,
+            path: absPath,
+            hashlines: cfgHashlines,
+            ...(symbol ? { symbol } : rawInput?.outline === true
+              ? { outline: true, offset: rawInput.offset, limit: rawInput.limit }
+              : { ranges: rawInput?.ranges }),
+          },
           args[2],
         );
-        if (nativeRes) {
-          if (nativeRes.isError) throw new Error(nativeRes.text || "Native charset_read(symbol) failed");
+        if (nativeRes?.isError && !["BINARY_FILE", "UNKNOWN_ENCODING"].includes(String(nativeRes.structuredContent?.code))) {
+          throw new Error(nativeRes.text || "Native charset_read view failed");
+        }
+        if (nativeRes && !nativeRes.isError) {
           const ver = typeof nativeRes.structuredContent?.version === "string" ? nativeRes.structuredContent.version : null;
           const canonicalPath = typeof nativeRes.structuredContent?.path === "string" ? nativeRes.structuredContent.path : absPath;
           if (!args[2]?.aborted && scope.epoch === epoch && ver) {
@@ -166,7 +176,7 @@ export default function (pi: ExtensionAPI) {
                 encoding: enc,
                 lineEnding: eol as ReadFileMeta["lineEnding"],
                 bom,
-                kind: enc === "UTF-8" ? (bom ? "utf8-bom" : "utf8") : enc.startsWith("UTF-16") ? "utf16le" : "cjk",
+                kind: enc === "UTF-8" ? (bom ? "utf8-bom" : "utf8") : enc === "UTF-16BE" ? "utf16be" : enc === "UTF-16LE" ? "utf16le" : "cjk",
                 transcoded: enc !== "UTF-8",
                 bytesOnDisk,
               }
@@ -179,6 +189,9 @@ export default function (pi: ExtensionAPI) {
             structuredContent: toReadStructuredContent(content),
           };
         }
+      }
+
+      if (absPath && symbol) {
         const buf = await readOps.readFile(absPath);
         if (args[2]?.aborted) throw new Error("Operation aborted");
         if (!detectSupportedImageMimeType(buf) && !containsNul(buf)) {
@@ -187,7 +200,7 @@ export default function (pi: ExtensionAPI) {
           }
           const decoded = buf.toString("utf-8");
           const badge = formatCharsetBadge(fileMeta);
-          const view = extractSymbolView(decoded, absPath, rawInput.symbol.trim(), {
+          const view = extractSymbolView(decoded, absPath, symbol, {
             hashlines: cfgHashlines,
             encodingLabel: badge,
           });
@@ -355,10 +368,10 @@ export default function (pi: ExtensionAPI) {
     const cfgFile = found ? (found.configPath ?? path.join(found.configDir, CONFIG_FILENAME)) : null;
     const st = nativeClient.status();
     const engineSummaryEn = st.engine === "rust-native"
-      ? `rust-native (grep + read(symbol) via persistent child; read/write/edit/patch via ts; ${st.reason})`
+      ? `rust-native (grep and read symbol/outline/ranges via persistent child; plain read/write/edit/patch via ts; ${st.reason})`
       : `node (${st.reason})`;
     const engineSummaryZh = st.engine === "rust-native"
-      ? `rust-native（grep 与 read(symbol) 走常驻原生子进程；read/write/edit/patch 走 ts；${st.reason}）`
+      ? `rust-native（grep、read 的 symbol/outline/ranges 走常驻原生子进程；普通 read、write/edit/patch 走 ts；${st.reason}）`
       : `node（${st.reason}）`;
     const lines = isEn
       ? [

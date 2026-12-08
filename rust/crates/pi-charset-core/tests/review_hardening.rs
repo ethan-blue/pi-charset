@@ -5,12 +5,25 @@ use pi_charset_core::edit::{execute_apply_patch, execute_single_edit, ExactEdit}
 use pi_charset_core::encoding::{encode_strict, LineEndingKind};
 use pi_charset_core::lock::{cross_process_lock_root, validate_writable_path};
 use pi_charset_core::search::{SearchEngine, SearchQuery};
-use pi_charset_core::store::CharsetStore;
+use pi_charset_core::store::{atomic_replace_with_retries, CharsetStore};
 use std::collections::HashMap;
 use std::fs;
 use std::thread;
 use std::time::Duration;
 use tempfile::tempdir;
+
+#[test]
+fn guarded_replacement_keeps_external_content_and_removes_the_temp_file() {
+    let root = tempdir().unwrap();
+    let file = root.path().join("current.c");
+    fs::write(&file, b"external").unwrap();
+    for previous in [None, Some(&b"original"[..])] {
+        let err = atomic_replace_with_retries(&file, b"planned!", previous, None).unwrap_err();
+        assert!(err.contains("STALE_PLAN"), "{err}");
+        assert_eq!(fs::read(&file).unwrap(), b"external");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+}
 
 fn wait_for_watcher() {
     // Allow OS watcher (ReadDirectoryChangesW / inotify) to deliver queued filesystem events.
@@ -369,4 +382,80 @@ fn replacement_keeps_the_original_permission_bits() {
     store.write_file_safe(&path, "echo two\n", None, None, None, "write").unwrap();
     assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o750);
     assert_eq!(fs::read_to_string(&path).unwrap(), "echo two\n");
+}
+
+#[test]
+fn apply_patch_parallel_staging_is_all_or_nothing_and_cleans_temps() {
+    let dir = tempdir().unwrap();
+    let files: Vec<_> = (0..4).map(|i| dir.path().join(format!("f{i}.c"))).collect();
+    for (i, path) in files.iter().enumerate() {
+        let initial = format!("// 电机参数{i}\r\nint v{i} = {i};\r\n");
+        fs::write(path, encode_strict(&initial, "GBK", false).unwrap()).unwrap();
+    }
+
+    let store = CharsetStore::new();
+    let patch_ok = "\
+*** Begin Patch
+*** Update File: f0.c
+@@
+-int v0 = 0;
++int v0 = 10; // 更新0
+*** Update File: f1.c
+@@
+-int v1 = 1;
++int v1 = 11; // 更新1
+*** Update File: f2.c
+@@
+-int v2 = 2;
++int v2 = 12; // 更新2
+*** Update File: f3.c
+@@
+-int v3 = 3;
++int v3 = 13; // 更新3
+*** End Patch";
+    let ok = execute_apply_patch(&store, dir.path(), patch_ok, None, None).unwrap();
+    assert_eq!(ok.files.len(), 4);
+    for (i, path) in files.iter().enumerate() {
+        let expected = format!("// 电机参数{i}\r\nint v{i} = {}; // 更新{i}\r\n", 10 + i);
+        assert_eq!(fs::read(path).unwrap(), encode_strict(&expected, "GBK", false).unwrap());
+    }
+    let temps_after_ok: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(temps_after_ok.is_empty(), "leftover temps: {temps_after_ok:?}");
+
+    // 4-file patch where file #3 fails Gate 1 (unmappable emoji in GBK) MUST leave all 4 files untouched
+    let patch_bad = "\
+*** Begin Patch
+*** Update File: f0.c
+@@
+-int v0 = 10; // 更新0
++int v0 = 90;
+*** Update File: f1.c
+@@
+-int v1 = 11; // 更新1
++int v1 = 91;
+*** Update File: f2.c
+@@
+-int v2 = 12; // 更新2
++int v2 = 92; // 😀
+*** Update File: f3.c
+@@
+-int v3 = 13; // 更新3
++int v3 = 93;
+*** End Patch";
+    let err = execute_apply_patch(&store, dir.path(), patch_bad, None, None).unwrap_err();
+    assert!(err.contains("UNMAPPABLE"), "unexpected err: {err}");
+    for (i, path) in files.iter().enumerate() {
+        let expected = format!("// 电机参数{i}\r\nint v{i} = {}; // 更新{i}\r\n", 10 + i);
+        assert_eq!(fs::read(path).unwrap(), encode_strict(&expected, "GBK", false).unwrap());
+    }
+    let temps_after_err: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .collect();
+    assert!(temps_after_err.is_empty(), "leftover temps after error: {temps_after_err:?}");
 }

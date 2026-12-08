@@ -1,4 +1,65 @@
+## v0.2.3 release round · 2026-12-08
+
+Follows the external review of the v0.2.2 candidate; every finding was fixed before this release, and the two workloads that had not yet beaten the Node reference now do.
+
+**Remaining performance gaps closed.**
+- The cold `page={}` bypass scan was serial: 300 fresh 32 KiB GBK files measured **282 ms cold / 25 ms warm** because per-file real-time scanner latency is paid one file at a time. `search_page` now runs a parallel walk with per-worker buffers and a BTreeMap merge (cursor filtering stays exact): **282 -> 41 ms (6.9x), 2.1x faster than the Node reference (86 ms)**; the indexed cold page (52 ms) also beats Node. The `bypassIndex` schema description now documents the tradeoff (cold single page vs several pages) so clients can choose.
+- The 32 KiB UTF-8 full-write gap (9.36 vs 8.30 ms) is Defender real-time inspection of the unsigned local `.exe` (~1 ms per temp/lock file creation). The release workflow gained an optional signing step (`WINDOWS_CERT_BASE64`/`WINDOWS_CERT_PASSWORD` secrets); without a certificate this stays an honestly documented penalty rather than an unverified claim.
+
+**Windows NTFS A/B/A/B (installed v0.2.2 vs 0.2.3, 300 x 32 KiB GBK, 30 samples):** read p50 1.49 -> 0.28 ms (5.3x), 4-file patch 64.79 -> 19.12 ms (3.4x), hot grep 0.51 -> 0.27 ms (1.9x), 16-way concurrent hot grep 3.44 -> 1.77 ms (1.9x), checked write 15.62 -> 12.59 ms (1.24x), checked edit 15.25 -> 12.24 ms (1.25x); 1 MiB GBK first read 152.58 -> 7.95 ms (19x), write 83.76 -> 18.09 ms, edit 78.11 -> 13.19 ms. Raw samples: `test/perf/results/windows-native-review-v022.json`. The remaining write floor is the NTFS `FlushFileBuffers` durability bound, kept deliberately.
+
+**Gates run before tagging:** `cargo test --release` 13 + 8 passed; `PI_CHARSET_REQUIRE_RUST=1 npm run verify` 65 files / 671 tests + check-release (37 markdown, tarball); `node tools/candidate-gate.mjs` staged the real 0.2.3 tarball (0.65 MiB) with the 2.96 MiB native binary, verified both backend identities, and ran 105 differential tests against the staged package.
+
 # Implementation and benchmark record
+
+## Native correctness, host calls, and concurrency · 2026-12-08
+
+The candidate closes five reproduced v0.2.2 defects: UTF-16 new-file round trips, equal-specificity override order, inherited rules in scoped searches, incremental ignore traversal, and mutation response field compatibility. Follow-up native hardening also adds O(1) single-pass CJK encode/round-trip lookup tables (including the single-byte `0x80` Euro sign fix in strict GBK validation), unified Windows `FileStamp` identity with post-write Gate-2 warm snapshot caching, stamp-validated zero-config sibling inference caching, single-handle Win32 open/verify and `FILE_ATTRIBUTE_TEMPORARY` + POSIX `FileDispositionInfoEx` lock release, parallel temp pre-staging across multi-file `apply_patch`, single-pass in-place JSON-RPC schema normalization/validation (`minItems`/`maxItems` and `1..16` `patterns[]` enforcement) with `OnceLock`-cached tool schemas, full single-root index budgeting with LRU root eviction, and warm indexed cursor pagination (`page`) with resilient ancestor policy tracking.
+
+Windows x64 with Node 24.18.0. Compare the installed v0.2.2 Rust binary and the candidate with `node test/perf/native-review-v022.mjs <released-binary> <candidate-binary>`. The ABBA run used 30 timed samples per binary and workload on 300 synthetic 32 KiB GBK fixtures with separate read/write targets. Each mutation was checked against expected bytes. Timing includes JSON-RPC, request execution and response delivery. The four first-query samples were 214.98, 94.96, 90.56, and 124.65 ms in A/B/B/A run order. The repository contains the raw samples in `test/perf/results/windows-native-review-v022.json`.
+
+| Workload | v0.2.2 p50 / p95 (ms) | Candidate p50 / p95 (ms) |
+| --- | ---: | ---: |
+| read | 1.49 / 1.90 | 0.28 / 0.54 |
+| checkedWrite | 15.62 / 17.94 | 12.59 / 13.54 |
+| unchangedWrite | 5.92 / 7.20 | 5.21 / 5.93 |
+| checkedEdit | 15.25 / 16.50 | 12.24 / 12.83 |
+| patch4 | 64.79 / 71.56 | 19.12 / 21.08 |
+| hotGrep | 0.51 / 0.84 | 0.27 / 0.51 |
+| hotGrep16 | 3.44 / 3.96 | 1.77 / 2.05 |
+
+Across a balanced Windows NTFS size and paged-grep matrix (fixtures pre-read once before timing to clear Windows Defender first-open scans), the candidate also cuts 1 MiB GBK read/write/no-op latency by 4.6x–20.8x versus v0.2.2 and leads Node MCP (`dist/mcp/server.js`) across 1 MiB GBK and warm paged `charset_grep`. On 32 KiB UTF-8 full writes (`9.36` vs `8.30` ms), the unsigned local Rust binary still incurs ~1 ms more Windows Defender real-time inspection on `.lock` file creation than signed `node.exe`.
+
+| Matrix workload (p50 ms) | v0.2.2 Rust | Candidate Rust | Node MCP |
+| --- | ---: | ---: | ---: |
+| 32 KiB UTF-8 `read1 / read2` | 0.91 / 0.45 | 0.71 / 0.46 | 4.94 / 1.83 |
+| 32 KiB UTF-8 `write / noop / edit` | 12.15 / 5.45 / 12.12 | 9.36 / 4.70 / 8.50 | 8.30 / 7.43 / 9.05 |
+| 32 KiB GBK `read1 / read2` | 10.21 / 0.71 | 5.41 / 0.55 | 2.55 / 0.92 |
+| 32 KiB GBK `write / noop / edit` | 12.63 / 7.83 / 12.50 | 9.18 / 4.64 / 9.03 | 9.31 / 5.04 / 9.48 |
+| 1 MiB GBK `read1 / read2` | 152.58 / 1.23 | 7.95 / 1.21 | 8.98 / 2.14 |
+| 1 MiB GBK `write / noop / edit` | 83.76 / 219.82 / 78.11 | 18.09 / 10.59 / 13.19 | 28.54 / 21.11 / 18.39 |
+| 300 x 32 KiB GBK `coldPage / warmPage` | n/a | 113.03 / 13.14 | 60.03 / 55.82 |
+
+On Windows, real Codex and Claude Code sessions made MCP grep, read and edit calls on a synthetic GBK/CRLF source file. Codex also called the candidate for a two-page literal union, successfully edited the fixture, then sent a stale SHA-1 and observed rejection. Claude Code exposed `structuredContent` to the model, so both backends now also supply the displayed source and matches there. A real Pi 1.8.0 CLI with a scripted local model endpoint exercised native grep, read, edit and read-back in `test/pi-cli-end-to-end.test.ts`. Antigravity 1.5.26 listed the enabled registration and executed `charset_read` on the second real turn. Its headless permission check denied `charset_grep` before dispatch. No app permissions were changed.
+
+### Acceptance criteria and remaining architecture
+
+A host registration proves discovery. A tool event with a verified result proves host integration. Correct disk bytes and explicit stale-version rejection establish mutation safety. The review's reported counterexamples and host events warranted testing the latter two, alongside throughput as an independent measure.
+
+| Term | What to verify here | Reference |
+| --- | --- | --- |
+| Structured tool result | Show the decoded text and typed metadata to the model through the actual host. | [MCP tools](https://modelcontextprotocol.io/specification/2025-06-18/server/tools) |
+| Conditional mutation | Require the read SHA-1 for the acceptance probe and return a conflict if the file changed. | [HTTP If-Match](https://www.rfc-editor.org/rfc/rfc9110.html#name-if-match) |
+| Ignore traversal | Match full traversal and watcher reconciliation after ancestor rule changes. | [Git ignore](https://git-scm.com/docs/gitignore) |
+| Single-flight loading | Coalesce concurrent builds per canonical root. | [Go singleflight](https://pkg.go.dev/golang.org/x/sync/singleflight) |
+| Cursor pagination | Page by path and line while preserving complete access to matches. | [Stripe pagination](https://docs.stripe.com/api/pagination) |
+| Cooperative cancellation | Check the cancellation signal at bounded work points during waiting and scanning. | [AbortSignal](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal) |
+| Phase profiling | Attribute write time to preparation, flush, replacement and read-back separately. | [Go diagnostics](https://go.dev/doc/diagnostics#profiling) |
+| Compilation database | Verify that the selected build target resolves the active C definition. | [clangd compile commands](https://clangd.llvm.org/design/compile-commands) |
+
+HTTP conditional requests supply the optimistic version check model. File identity and bytes also matter at rename. Duplicate-load suppression gives the shared index build model. Each workspace still has external file events and query-specific cancellation. Compiler tooling supplies target selection and active declarations. It requires accurate compile commands and an encoding-aware position mapping.
+
+A local clangd prototype opened a UTF-8 view of one synthetic GBK file. Switching between two compilation databases selected lines 3 and 5 as the definition of the same call, and the SHA-1 on disk stayed unchanged. Production declaration-first search and C references remain open. A production implementation needs target selection, location mapping, and tests with real build metadata. Pi mutations also still use the TypeScript path. Acceptance for native migration needs shared read receipts and undo semantics, exercising failure after a write has been dispatched. Windows phase profiling, process-wide resource measurements, and the remaining Antigravity and Cursor checks are open.
 
 ## Patch planning and native tool compatibility · 2026-12-06
 

@@ -243,7 +243,7 @@ pub fn decode_strict(raw: &[u8], norm: &str) -> Option<String> {
 /// Rejects NUL bytes and any character that cannot round-trip cleanly in `norm`.
 pub fn encode_strict(text: &str, norm: &str, add_bom: bool) -> Result<Vec<u8>, EncodeError> {
     let norm = normalize_encoding(norm)?;
-    if text.as_bytes().contains(&0) {
+    if contains_nul(text.as_bytes()) {
         return Err(EncodeError::ContainsNul);
     }
     match norm {
@@ -258,65 +258,75 @@ pub fn encode_strict(text: &str, norm: &str, add_bom: bool) -> Result<Vec<u8>, E
         "UTF-16LE" => Ok(encode_utf16_strict(text, true, add_bom)),
         "UTF-16BE" => Ok(encode_utf16_strict(text, false, add_bom)),
         _ => {
-            let enc = encoding_rs_for(norm).ok_or_else(|| EncodeError::UnsupportedEncoding(norm.to_string()))?;
-            let mut encoder = enc.new_encoder();
-            let mut out = Vec::with_capacity(text.len() * 2 + 16);
-            let mut src = text;
-            let mut buf = [0u8; 4096];
-            let mut unmappable: Vec<UnmappableChar> = Vec::new();
-            let mut line = 1usize;
-            let mut col = 1usize;
+            if let Some(fast) = crate::fast_codec::fast_encode_strict(text, norm) {
+                return Ok(fast);
+            }
+            encode_strict_slow(text, norm, add_bom)
+        }
+    }
+}
 
-            loop {
-                let (res, read, written) = encoder.encode_from_utf8_without_replacement(src, &mut buf, true);
-                if unmappable.is_empty() {
-                    out.extend_from_slice(&buf[..written]);
-                }
-                // Advance line/col for consumed UTF-8 bytes
-                for ch in src[..read].chars() {
-                    if ch == '\n' {
+pub(crate) fn encode_strict_slow(text: &str, norm: &str, _add_bom: bool) -> Result<Vec<u8>, EncodeError> {
+    let enc = encoding_rs_for(norm).ok_or_else(|| EncodeError::UnsupportedEncoding(norm.to_string()))?;
+    let mut encoder = enc.new_encoder();
+    let mut out = Vec::with_capacity(text.len() * 2 + 16);
+    let mut src = text;
+    let mut buf = [0u8; 4096];
+    let mut unmappable: Vec<UnmappableChar> = Vec::new();
+    let mut line = 1usize;
+    let mut col = 1usize;
+    let mut diagnostic_offset = 0usize;
+
+    loop {
+        let (res, read, written) = encoder.encode_from_utf8_without_replacement(src, &mut buf, true);
+        if unmappable.is_empty() {
+            out.extend_from_slice(&buf[..written]);
+        }
+        src = &src[read..];
+
+        match res {
+            EncoderResult::InputEmpty => break,
+            EncoderResult::OutputFull => continue,
+            EncoderResult::Unmappable(ch) => {
+                // Count positions only for diagnostics. Successful encoding never needs to walk the same text.
+                let end = text.len() - src.len();
+                for consumed in text[diagnostic_offset..end].chars() {
+                    if consumed == '\n' {
                         line += 1;
                         col = 1;
-                    } else if ch != '\r' {
+                    } else if consumed != '\r' {
                         col += 1;
                     }
                 }
-                src = &src[read..];
-
-                match res {
-                    EncoderResult::InputEmpty => break,
-                    EncoderResult::OutputFull => continue,
-                    EncoderResult::Unmappable(ch) => {
-                        // GBK in encoding_rs uses GB18030 encoder; enforce strict 2-byte GBK rejection
-                        // if needed below. Here `encoding_rs` explicitly reports any unmappable char.
-                        unmappable.push(UnmappableChar { line, col, ch });
-                        if unmappable.len() >= 12 {
-                            break;
-                        }
-                    }
+                diagnostic_offset = end;
+                // GBK in encoding_rs uses GB18030 encoder; enforce strict 2-byte GBK rejection
+                // if needed below. Here `encoding_rs` explicitly reports any unmappable char.
+                unmappable.push(UnmappableChar { line, col, ch });
+                if unmappable.len() >= 12 {
+                    break;
                 }
             }
+        }
+    }
 
-            if !unmappable.is_empty() {
-                return Err(EncodeError::Unmappable(unmappable));
-            }
+    if !unmappable.is_empty() {
+        return Err(EncodeError::Unmappable(unmappable));
+    }
 
-            // Note: In WHATWG / encoding_rs, `GBK.new_encoder()` produces GB18030 4-byte sequences for
-            // non-GBK Unicode scalars (like emoji or CJK Ext-B). Enforce strict 2-byte GBK Gate 1 parity
-            // with iconv-lite by rejecting any 4-byte GB18030 sequence when target is specifically "GBK".
-            if norm == "GBK" && contains_gb18030_four_byte(&out) {
-                let bad = find_gbk_four_byte_chars(text, 12);
-                return Err(EncodeError::Unmappable(bad));
-            }
+    // Note: In WHATWG / encoding_rs, `GBK.new_encoder()` produces GB18030 4-byte sequences for
+    // non-GBK Unicode scalars (like emoji or CJK Ext-B). Enforce strict 2-byte GBK Gate 1 parity
+    // with iconv-lite by rejecting any 4-byte GB18030 sequence when target is specifically "GBK".
+    if norm == "GBK" && contains_gb18030_four_byte(&out) {
+        let bad = find_gbk_four_byte_chars(text, 12);
+        return Err(EncodeError::Unmappable(bad));
+    }
 
-            // Verify lossless round-trip on the encoded bytes (strict Gate 1 invariant).
-            match decode_strict(&out, norm) {
-                Some(rt) if rt == text => Ok(out),
-                _ => {
-                    let bad = find_roundtrip_mismatches(text, norm, 12);
-                    Err(EncodeError::Unmappable(bad))
-                }
-            }
+    // Verify lossless round-trip on the encoded bytes (strict Gate 1 invariant).
+    match decode_strict(&out, norm) {
+        Some(rt) if rt == text => Ok(out),
+        _ => {
+            let bad = find_roundtrip_mismatches(text, norm, 12);
+            Err(EncodeError::Unmappable(bad))
         }
     }
 }
@@ -327,7 +337,8 @@ fn contains_gb18030_four_byte(bytes: &[u8]) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if b < 0x80 {
+        // 0x80 is single-byte EUR ('€') in GBK/CP936; only 0x81..=0xFE are 2-byte lead bytes.
+        if b <= 0x80 {
             i += 1;
         } else if i + 1 < bytes.len() {
             let b2 = bytes[i + 1];
@@ -404,9 +415,18 @@ fn find_roundtrip_mismatches(text: &str, norm: &str, max_items: usize) -> Vec<Un
     out
 }
 
-/// Fast strict round-trip check: 1 decode + 1 direct without_replacement encode + byte comparison
-/// (eliminates redundant re-decode inside `encode_strict` during classification).
+/// Fast strict round-trip check backed by verified O(1) LUTs with slow reference fallback.
 pub fn exact_round_trip(raw: &[u8], norm: &str) -> bool {
+    if norm == "GBK" && contains_gb18030_four_byte(raw) {
+        return false;
+    }
+    if let Some(ok) = crate::fast_codec::fast_exact_round_trip(raw, norm) {
+        return ok;
+    }
+    exact_round_trip_slow(raw, norm)
+}
+
+pub(crate) fn exact_round_trip_slow(raw: &[u8], norm: &str) -> bool {
     if norm == "GBK" && contains_gb18030_four_byte(raw) {
         return false;
     }
@@ -836,15 +856,74 @@ pub fn detect_line_ending(raw: &[u8], norm_enc: &str) -> LineEndingKind {
     }
 }
 
-pub fn restore_line_endings(text: &str, style: LineEndingKind) -> String {
+/// Zero-copy line-ending normalization returning `Cow::Borrowed` when `text` already matches `style`.
+pub fn restore_line_endings_cow(text: &str, style: LineEndingKind) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
     match style {
         LineEndingKind::CRLF => {
-            let normalized = text.replace("\r\n", "\n");
-            normalized.replace('\n', "\r\n")
+            let bytes = text.as_bytes();
+            let mut bare_lf = false;
+            for idx in memchr::memchr_iter(b'\n', bytes) {
+                if idx == 0 || bytes[idx - 1] != b'\r' {
+                    bare_lf = true;
+                    break;
+                }
+            }
+            if !bare_lf {
+                return Cow::Borrowed(text);
+            }
+            let mut out = String::with_capacity(text.len() + 64);
+            let mut last = 0usize;
+            for idx in memchr::memchr_iter(b'\n', bytes) {
+                if idx == 0 || bytes[idx - 1] != b'\r' {
+                    out.push_str(&text[last..idx]);
+                    out.push_str("\r\n");
+                    last = idx + 1;
+                }
+            }
+            out.push_str(&text[last..]);
+            Cow::Owned(out)
         }
-        LineEndingKind::LF => text.replace("\r\n", "\n"),
-        LineEndingKind::NONE | LineEndingKind::MIXED => text.to_string(),
+        LineEndingKind::LF => {
+            let bytes = text.as_bytes();
+            let mut pos = 0usize;
+            let mut first_crlf = None;
+            while let Some(rel) = memchr::memchr(b'\n', &bytes[pos..]) {
+                let idx = pos + rel;
+                if idx > 0 && bytes[idx - 1] == b'\r' {
+                    first_crlf = Some(idx);
+                    break;
+                }
+                pos = idx + 1;
+            }
+            let Some(mut cur) = first_crlf else {
+                return Cow::Borrowed(text);
+            };
+            let mut out = String::with_capacity(text.len());
+            out.push_str(&text[..cur - 1]);
+            out.push('\n');
+            let mut last = cur + 1;
+            while let Some(rel) = memchr::memchr(b'\n', &bytes[last..]) {
+                cur = last + rel;
+                if cur > 0 && bytes[cur - 1] == b'\r' {
+                    out.push_str(&text[last..cur - 1]);
+                    out.push('\n');
+                    last = cur + 1;
+                } else {
+                    // Advance past bare LF while keeping slice contiguous
+                    out.push_str(&text[last..cur + 1]);
+                    last = cur + 1;
+                }
+            }
+            out.push_str(&text[last..]);
+            Cow::Owned(out)
+        }
+        LineEndingKind::NONE | LineEndingKind::MIXED => Cow::Borrowed(text),
     }
+}
+
+pub fn restore_line_endings(text: &str, style: LineEndingKind) -> String {
+    restore_line_endings_cow(text, style).into_owned()
 }
 
 pub fn dominant_line_ending(raw: &[u8], norm_enc: &str) -> LineEndingKind {
@@ -884,6 +963,12 @@ mod tests {
         // Same emoji succeeds in strict GB18030 and round-trips losslessly.
         let gb18030 = encode_strict("// rocket 🚀\n", "GB18030", false).unwrap();
         assert_eq!(decode_strict(&gb18030, "GB18030").unwrap(), "// rocket 🚀\n");
+
+        // Single-byte 0x80 ('€') in GBK is valid even before digits or multi-byte Han characters.
+        let eur = encode_strict("€1中€", "GBK", false).unwrap();
+        assert_eq!(eur, vec![0x80, b'1', 0xD6, 0xD0, 0x80]);
+        assert!(exact_round_trip(&eur, "GBK"));
+        assert!(exact_round_trip_slow(&eur, "GBK"));
     }
 
     #[test]

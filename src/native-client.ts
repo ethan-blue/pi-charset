@@ -8,6 +8,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { resolveNativeMcpBinary } from "./setup/adapters";
 import { PLUGIN_VERSION } from "./version";
+import { IncidentRecorder } from "./diagnostics/incidents";
+
+let nativeIncidents: IncidentRecorder | undefined;
+function recordNativeIncident(code: string, operation: string, phase: string): void {
+  nativeIncidents ??= new IncidentRecorder({ runtime: { client: "pi", backend: "rust-native" } });
+  nativeIncidents.record({ code, operation, phase, outcome: "not_applied" });
+}
 
 const LIVE_CLIENTS = new Set<NativeCharsetClient>();
 let exitHookRegistered = false;
@@ -149,12 +156,16 @@ export class NativeCharsetClient {
       (child.stderr as unknown as { unref?: () => void }).unref?.();
     } catch (err) {
       this.disabledReason = `spawn failed: ${err instanceof Error ? err.message : String(err)}`;
+      recordNativeIncident("CLIENT_STARTUP_FAILED", "initialize", "startup");
       return false;
     }
 
     this.proc = child;
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => this.onStdout(chunk));
     child.stderr.resume();
+    child.stdin.on("error", () => {
+      if (this.proc === child) this.handleChildExit(child);
+    });
     child.on("error", () => {
       if (this.proc === child) this.handleChildExit(child);
     });
@@ -177,6 +188,7 @@ export class NativeCharsetClient {
       const engine = result?.serverInfo?.engine;
       const version = result?.serverInfo?.version;
       if (engine !== "rust-native" || version !== PLUGIN_VERSION) {
+        recordNativeIncident("CLIENT_STARTUP_FAILED", "initialize", "startup");
         this.disabledReason = `native binary version/engine mismatch (got engine=${String(engine)} version=${String(version)}, expected rust-native ${PLUGIN_VERSION})`;
         this.killImmediate();
         return false;
@@ -184,6 +196,7 @@ export class NativeCharsetClient {
       this.verifiedVersion = version;
       return true;
     } catch {
+      if (!this.closed && this.proc === child) recordNativeIncident("CLIENT_STARTUP_FAILED", "initialize", "startup");
       this.crashTimestamps.push(Date.now());
       this.killImmediate();
       return false;
@@ -201,6 +214,7 @@ export class NativeCharsetClient {
       try {
         msg = JSON.parse(line) as Record<string, unknown>;
       } catch {
+        recordNativeIncident("MCP_PROTOCOL_ERROR", "unknown", "transport");
         continue;
       }
       const id = typeof msg.id === "number" ? msg.id : null;
@@ -260,7 +274,7 @@ export class NativeCharsetClient {
         const entry = this.pending.get(id);
         if (!entry) return;
         this.pending.delete(id);
-        clearTimeout(timer);
+        cleanupAbort();
         this.sendCancelNotification(id);
         reject(makeAbortError());
       };
@@ -268,6 +282,7 @@ export class NativeCharsetClient {
       const cleanupAbort = () => {
         clearTimeout(timer);
         signal?.removeEventListener("abort", onAbort);
+        if (this.proc === child && this.pending.size === 0) child.unref();
       };
 
       if (signal) {
@@ -275,6 +290,8 @@ export class NativeCharsetClient {
       }
 
       this.pending.set(id, { resolve, reject, cleanupAbort });
+      // A headless Pi turn may have no other referenced handles while waiting for stdio.
+      child.ref();
       try {
         child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
       } catch (err) {
@@ -313,6 +330,7 @@ export class NativeCharsetClient {
     try {
       const msg = await this.sendRawRequest("tools/call", { name, arguments: args }, signal);
       if (msg.error && typeof msg.error === "object") {
+        recordNativeIncident("MCP_PROTOCOL_ERROR", name.replace(/^charset_/, ""), "transport");
         const em = (msg.error as { message?: string }).message ?? "Native JSON-RPC error";
         return { isError: true, text: em };
       }
@@ -333,6 +351,9 @@ export class NativeCharsetClient {
       };
     } catch (err) {
       if (err instanceof Error && err.name === "AbortError") throw err;
+      if (!this.closed && !(err instanceof Error && err.message.endsWith("client reset"))) {
+        recordNativeIncident("MCP_PROTOCOL_ERROR", name.replace(/^charset_/, ""), "transport");
+      }
       return null;
     }
   }

@@ -86,6 +86,7 @@ const suites = [
   "test/review-v021-search-freshness.test.ts",
   "test/review-v021-properties.test.ts",
   "test/pi-native-bridge.test.ts",
+  "test/pi-cli-end-to-end.test.ts",
 ];
 const vitest = spawnSync(process.execPath, [path.join(ROOT, "node_modules", "vitest", "vitest.mjs"), "run", ...suites], {
   cwd: ROOT, encoding: "utf8", windowsHide: true, timeout: 20 * 60 * 1000,

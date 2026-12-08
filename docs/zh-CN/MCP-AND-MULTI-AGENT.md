@@ -6,7 +6,7 @@
 
 `pi-charset` 提供**一套共享内核 + 双形态接入 + 一道 Git 提交硬门禁**，全部读取仓库根目录的同一份 `.pi-charset.json`：
 
-1. **Pi 原生扩展（`src/index.ts`）**：进程内直连内核，零额外协议开销，并带有 `shellGuard` 实时防绕过拦截。
+1. **Pi 原生扩展（`src/index.ts`）**：保留 Pi 内置工具名与 `shellGuard` 拦截。可用时通过 Rust 桥接执行支持的搜索和读取视图，常规读取和修改由 TypeScript 后端执行。
 2. **同源 Stdio MCP 服务（`pi-charset-mcp`）**：随包发布编译后的纯标准 ESM 产物（`dist/`），在 `node_modules/pi-charset/` 安装后直接启动运行（**无外部 MCP SDK 依赖、Pi peer 依赖全部标记为可选、独立安装无需拉取 Pi**）。向 **Codex**、**Antigravity**、**Claude Code**、**Cursor** 与 **Windsurf** 暴露同一套确定性字节分类、三道写入安全门、SHA-1 读基线与请求级 `expectedVersion` 并发控制、Windows 原子重试替换、四种编辑模式、多文件 `apply_patch`、多编码 `grep`、严格字节预算视图、受控换行/转码修复与零副作用 `dryRun` 撤销。
 3. **Git Pre-Commit 编码质检钩子（`pi-charset install-hook`）**：复用同一份 `dist/` 核心，直接校验 Git 暂存区 stage-0 快照（`--staged`，以 `-z` 完整支持中文及特殊文件名并感知 `.gitattributes` 与 `core.hooksPath`），在提交入库前拦住损坏字节、混合 CRLF/LF 或编码漂移。
 
@@ -87,6 +87,12 @@ claude mcp add pi-charset -- npx -y -p pi-charset pi-charset-mcp
 | `charset_grep` | 多编码 ripgrep（`UTF-8`、`GB18030`、`GBK`、`Big5`、`Shift_JIS`、`EUC-KR`、`EUC-JP`、`UTF-16`），支持 `filesOnly` 与 `hashlines`，显式传播正则/执行失败（不再伪装成无命中） |
 | `charset_check` | 只读诊断：传 `path` 输出完整规则决策链；不传 `path` 执行工作区体检 |
 | `charset_fix` | 受控维护：`normalize_eol`、`auto_fix_eol`、`convert` 与 `undo`（`dryRun: true` 严格零副作用预览），彻底避免 AI 动用 PowerShell/Python 绕过 |
+
+`charset_read` 和 `charset_grep` 同时在标准 MCP 文本块和 `structuredContent.text` 返回显示文本。优先使用结构化结果的客户端也能看到源码和命中行。编辑文件时，把读取返回的 `version` 传给 `expectedVersion`。
+
+要一次搜索多个精确字面量，用 `patterns` 传入最多 16 个字符串，替代 `pattern`。同一行命中多个字面量时只返回一次。分页从 `page: {}` 开始，`limit` 最大为 100。继续查询时，把返回的 `nextCursor` 传给 `page`，并沿用原查询、搜索范围和选项。分页按相对路径和行号排序，要求 `context: 0`，并返回命中行。游标继续执行实时查询，工作区变化可能影响后续页。
+
+多文件补丁先预检，再逐文件原子替换。如果后续操作失败，已经应用的操作可能留在磁盘上。请查看每项操作的结果，并在返回批量撤销记录时使用它。
 
 ---
 
