@@ -45,20 +45,22 @@ export function validateAgainstSchema(value: unknown, schema: JsonSchemaLike, pa
   if (schema.enum && !schema.enum.some((e) => e === value)) {
     throw new InputValidationError(`"${path}" must be one of ${schema.enum.map((e) => JSON.stringify(e)).join(", ")} (received ${describe(value)}).`);
   }
-  if (schema.type === "object" && value && typeof value === "object" && !Array.isArray(value) && schema.properties) {
+  if (schema.type === "object" && value && typeof value === "object" && !Array.isArray(value)) {
     const obj = value as Record<string, unknown>;
     for (const key of schema.required ?? []) {
       if (obj[key] === undefined) throw new InputValidationError(`"${key}" is required.`);
     }
-    for (const [key, child] of Object.entries(obj)) {
-      const childPath = path ? `${path}.${key}` : key;
-      const childSchema = schema.properties?.[key];
-      if (childSchema) {
-        validateAgainstSchema(child, childSchema, childPath);
-      } else if (schema.additionalProperties === false) {
-        throw new InputValidationError(`Unknown argument "${key}".`);
-      } else if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
-        validateAgainstSchema(child, schema.additionalProperties, childPath);
+    if (schema.properties || schema.additionalProperties !== undefined) {
+      for (const [key, child] of Object.entries(obj)) {
+        const childPath = path ? `${path}.${key}` : key;
+        const childSchema = schema.properties?.[key];
+        if (childSchema) {
+          validateAgainstSchema(child, childSchema, childPath);
+        } else if (schema.additionalProperties === false) {
+          throw new InputValidationError(`Unknown argument "${key}".`);
+        } else if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
+          validateAgainstSchema(child, schema.additionalProperties, childPath);
+        }
       }
     }
   }

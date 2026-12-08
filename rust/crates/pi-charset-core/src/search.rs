@@ -704,28 +704,46 @@ impl RootIndex {
         }
     }
 
-    /// True when the walk that built the index would have skipped this path: hidden entries and files
-    /// matched by a .gitignore/.ignore in any ancestor. Watcher events bypass the walk, so they must be
-    /// filtered here or an excluded file would slip into the index when modified externally.
+    /// True when the walk that built the index would have skipped this path: `.git` internals or any
+    /// `.gitignore` / `.ignore` rule along the ancestor chain from `self.root` down to `canon`'s parent
+    /// (including directory rules like `ignored_dir/` on `ignored_dir/secret.c`, while keeping dotfiles like
+    /// `.github/workflows/ci.yml` consistent with `.hidden(false)`).
     fn is_excluded(&self, canon: &Path) -> bool {
         let rel = canon.strip_prefix(&self.root).unwrap_or(canon);
-        if rel.components().any(|c| match c {
-            std::path::Component::Normal(name) => name.to_str().map(|n| n.starts_with('.')).unwrap_or(false),
-            _ => false,
-        }) {
+        if rel.components().any(|c| matches!(c, std::path::Component::Normal(name) if name == ".git")) {
             return true;
         }
-        // The resolver type is private, so ask the same walk the index was built from: a depth-1 walk of the
-        // parent applies hidden(), git_ignore() and .ignore() rules for every ancestor exactly as the build did.
-        let parent = canon.parent().unwrap_or(&canon).to_path_buf();
-        let mut found = false;
-        for entry in WalkBuilder::new(&parent).hidden(false).git_ignore(true).ignore(true).max_depth(Some(1)).build().flatten() {
-            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) && entry.path() == canon {
-                found = true;
+        // Collect ancestor directories from `self.root` down to `canon.parent()` so parent directory ignore
+        // rules apply before deeper negation rules, matching `ignore::WalkBuilder`.
+        let mut ancestors: Vec<PathBuf> = Vec::new();
+        let mut cur = canon.parent();
+        while let Some(dir) = cur {
+            ancestors.push(dir.to_path_buf());
+            if dir == self.root {
                 break;
             }
+            cur = dir.parent();
         }
-        !found
+        ancestors.reverse();
+
+        let mut ignored = false;
+        for dir in ancestors {
+            for ignore_file in [".gitignore", ".ignore"] {
+                let path = dir.join(ignore_file);
+                if path.is_file() {
+                    let mut builder = ignore::gitignore::GitignoreBuilder::new(&dir);
+                    let _ = builder.add(&path);
+                    if let Ok(gi) = builder.build() {
+                        match gi.matched_path_or_any_parents(canon, false) {
+                            ignore::Match::Ignore(_) => ignored = true,
+                            ignore::Match::Whitelist(_) => ignored = false,
+                            ignore::Match::None => {}
+                        }
+                    }
+                }
+            }
+        }
+        ignored
     }
 
     /// Remove an indexed document, reclaiming its exact `mem_bytes` and pruning stale trigram/symbol postings.
@@ -766,12 +784,30 @@ impl RootIndex {
             return;
         }
         if canon.is_dir() {
+            let mut saw_config = false;
             for entry in WalkBuilder::new(&canon).hidden(false).git_ignore(true).ignore(true).build().flatten() {
                 if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    if entry.file_name() == ".pi-charset.json" {
+                        saw_config = true;
+                    }
                     self.upsert_or_remove_path(&entry.into_path(), store);
                 }
             }
+            if saw_config {
+                self.has_nested_config = true;
+                if let Some(s) = store {
+                    s.invalidate_config_cache();
+                }
+                self.watcher.need_rescan.store(true, Ordering::Release);
+            }
             return;
+        }
+        if canon.file_name().and_then(|n| n.to_str()) == Some(".pi-charset.json") {
+            self.has_nested_config = true;
+            if let Some(s) = store {
+                s.invalidate_config_cache();
+            }
+            self.watcher.need_rescan.store(true, Ordering::Release);
         }
         let key = canonical_lock_key(&canon);
         if self.is_excluded(&canon) {
@@ -850,11 +886,26 @@ impl RootIndex {
                 }
             }
             _ => {
-                // Deleted or became a directory
+                // Deleted file OR deleted/moved-out directory: tombstone the exact key AND any indexed
+                // documents or tracked large files whose path lived under `canon`.
                 self.large_files.remove(&key);
                 if let Some(&id) = self.path_to_id.get(&key) {
                     self.tombstone_doc(id);
                 }
+                let subtree_ids: Vec<u32> = self
+                    .docs
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, slot)| {
+                        slot.as_ref()
+                            .filter(|d| d.abs_path.starts_with(&canon))
+                            .map(|_| idx as u32)
+                    })
+                    .collect();
+                for id in subtree_ids {
+                    self.tombstone_doc(id);
+                }
+                self.large_files.retain(|_, p| !p.starts_with(&canon));
             }
         }
     }
@@ -895,6 +946,7 @@ impl RootIndex {
             let mut live_keys: HashSet<String> = HashSet::new();
             let mut to_reload: Vec<PathBuf> = Vec::new();
             let mut new_large: HashMap<String, PathBuf> = HashMap::new();
+            let mut saw_nested_config = false;
 
             for entry in WalkBuilder::new(&self.root)
                 .hidden(false)
@@ -905,6 +957,9 @@ impl RootIndex {
             {
                 if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
                     continue;
+                }
+                if entry.file_name() == ".pi-charset.json" {
+                    saw_nested_config = true;
                 }
                 let p = entry.into_path();
                 let key = canonical_lock_key(&p);
@@ -929,6 +984,7 @@ impl RootIndex {
                     to_reload.push(p);
                 }
             }
+            self.has_nested_config = saw_nested_config;
             self.large_files = new_large;
             // Tombstone deleted docs (reclaiming mem_bytes and pruning stale trigram postings)
             let dead_ids: Vec<u32> = self
@@ -1211,6 +1267,9 @@ impl SearchEngine {
                     let mut hit_limit_early = false;
 
                     for doc_id in cand_ids {
+                        if cancelled(&query.cancel) {
+                            return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+                        }
                         if (!query.files_only && total_hits >= limit) || (query.files_only && matched_docs.len() >= limit) {
                             hit_limit_early = true;
                             break;
@@ -1239,6 +1298,9 @@ impl SearchEngine {
                     if !large_paths.is_empty() && !hit_limit_early {
                         let mut buf = Vec::new();
                         for lp in large_paths {
+                            if cancelled(&query.cancel) {
+                                return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+                            }
                             if (!query.files_only && total_hits >= limit) || (query.files_only && matched_docs.len() >= limit) {
                                 hit_limit_early = true;
                                 break;
@@ -1291,16 +1353,39 @@ impl SearchEngine {
 
         // Complex regex or Unicode ignore_case over reconciled in-memory docs + large files
         if !idx.budget_exceeded {
+            if cancelled(&query.cancel) {
+                return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+            }
             let indexed_files = idx.docs.len() + large_paths.len();
             let mem_bytes = idx.mem_bytes;
-            let docs_snapshot: Vec<IndexedDoc> = idx.docs.iter().filter_map(|d| d.clone()).collect();
+            let live_ids: Vec<u32> = idx
+                .docs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| d.as_ref().map(|_| i as u32))
+                .collect();
+            let mut docs_snapshot: Vec<IndexedDoc> = Vec::with_capacity(live_ids.len());
+            for doc_id in live_ids {
+                if cancelled(&query.cancel) {
+                    return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+                }
+                if let Some(doc) = idx.ensure_fresh(doc_id, store) {
+                    docs_snapshot.push(doc.clone());
+                }
+            }
             drop(idx);
 
             let any_more = AtomicBool::new(false);
             let mut matched: Vec<(IndexedDoc, Vec<usize>)> = docs_snapshot
                 .into_par_iter()
-                .filter(|doc| compiled_glob.as_ref().map(|g| g.is_match(&doc.rel_path)).unwrap_or(true))
+                .filter(|doc| {
+                    !cancelled(&query.cancel)
+                        && compiled_glob.as_ref().map(|g| g.is_match(&doc.rel_path)).unwrap_or(true)
+                })
                 .filter_map(|doc| {
+                    if cancelled(&query.cancel) {
+                        return None;
+                    }
                     let (lines, more) = collect_doc_matches(&doc, finder.as_ref(), regex.as_ref(), limit);
                     if more {
                         any_more.store(true, Ordering::Relaxed);
@@ -1308,10 +1393,16 @@ impl SearchEngine {
                     if lines.is_empty() { None } else { Some((doc, lines)) }
                 })
                 .collect();
+            if cancelled(&query.cancel) {
+                return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+            }
 
             if !large_paths.is_empty() {
                 let mut buf = Vec::new();
                 for lp in large_paths {
+                    if cancelled(&query.cancel) {
+                        return Err("[CANCELLED; not_applied] Search cancelled.".to_string());
+                    }
                     let rel = lp.strip_prefix(&target).unwrap_or(&lp).to_string_lossy().replace('\\', "/");
                     if compiled_glob.as_ref().map(|g| !g.is_match(&rel)).unwrap_or(false) {
                         continue;

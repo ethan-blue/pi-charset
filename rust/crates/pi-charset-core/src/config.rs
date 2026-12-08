@@ -5,6 +5,7 @@
 //! specificity, migration intent (`writeEncoding` differs from `sourceEncoding`), `force` as the
 //! only key that authorizes a lossy or cross-encoding rewrite, and the Gate 1 unmappable policy.
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -251,15 +252,15 @@ fn config_stamp(path: &Path) -> Option<(Option<u128>, u64)> {
 }
 
 /// Finds the nearest `.pi-charset.json` above a path and resolves the rule, caching the parsed
-/// configuration per starting directory for `ttl` so repeated operations do not re-read it.
+/// configuration per starting directory with deterministic mtime+size validation on found configs.
 pub struct ConfigResolver {
     ttl: Duration,
-    cache: parking_lot::Mutex<Vec<(PathBuf, ConfigCacheEntry)>>,
+    cache: parking_lot::Mutex<HashMap<PathBuf, ConfigCacheEntry>>,
 }
 
 impl ConfigResolver {
     pub fn new(ttl: Duration) -> Self {
-        Self { ttl, cache: parking_lot::Mutex::new(Vec::new()) }
+        Self { ttl, cache: parking_lot::Mutex::new(HashMap::new()) }
     }
 
     pub fn invalidate(&self) {
@@ -270,10 +271,19 @@ impl ConfigResolver {
         let now = Instant::now();
         {
             let cache = self.cache.lock();
-            if let Some((_, entry)) = cache.iter().find(|(d, _)| d == start_dir) {
+            if let Some(entry) = cache.get(start_dir) {
                 let fresh = match &entry.rule {
-                    Some(root) => root.stamp.as_ref().and_then(|(p, m, len)| config_stamp(p).map(|(m2, len2)| m2 == *m && len2 == *len)).unwrap_or(false),
-                    // No configuration above this directory: re-walk only after the TTL so a newly created file is noticed.
+                    Some(root) => {
+                        let stamp_ok = root
+                            .stamp
+                            .as_ref()
+                            .and_then(|(p, m, len)| config_stamp(p).map(|(m2, len2)| m2 == *m && len2 == *len))
+                            .unwrap_or(false);
+                        // When the nearest config lives in an ancestor above `start_dir`, also re-probe after `ttl`
+                        // so a newly created closer `.pi-charset.json` inside `start_dir` is picked up promptly.
+                        stamp_ok && (root.dir == start_dir || now.duration_since(entry.ts) <= self.ttl)
+                    }
+                    // No configuration above this directory: re-walk after the TTL so a newly created file is noticed.
                     None => now.duration_since(entry.ts) <= self.ttl,
                 };
                 if fresh {
@@ -302,7 +312,7 @@ impl ConfigResolver {
         if cache.len() >= 1024 {
             cache.clear();
         }
-        cache.push((start_dir.to_path_buf(), ConfigCacheEntry { ts: now, rule: found.clone() }));
+        cache.insert(start_dir.to_path_buf(), ConfigCacheEntry { ts: now, rule: found.clone() });
         found
     }
 
@@ -319,6 +329,15 @@ impl ConfigResolver {
         let mut rule = resolve_file_rule(&root.dir, &root.dir, &root.cfg);
         rule.matched_pattern = None;
         Some(rule)
+    }
+
+    /// Effective declared source encoding for a file (honoring `overrides`) or directory (root `sourceEncoding`).
+    pub fn effective_source_encoding(&self, file_or_dir: &Path) -> Option<String> {
+        if file_or_dir.is_dir() {
+            self.directory_rule(file_or_dir).and_then(|r| r.source_encoding)
+        } else {
+            self.effective_rule(file_or_dir).and_then(|r| r.source_encoding)
+        }
     }
 }
 

@@ -136,7 +136,15 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
             { name: "charset_write", arguments: { path: "guard.c", content: "ok", unknownField: true } },
             { name: "charset_edit", arguments: { path: "guard.c", edits: "not-json-array" } },
             { name: "charset_edit", arguments: { path: "guard.c", edits: [{ oldText: 1, newText: 2 }] } },
+            { name: "charset_edit", arguments: { path: "guard.c", edits: [{ oldText: "val = 10;", newText: "val = 20;", bogus: 1 }] } },
             { name: "charset_apply_patch", arguments: { patch: 999 } },
+            {
+              name: "charset_apply_patch",
+              arguments: {
+                patch: "*** Begin Patch\n*** Update File: guard.c\n@@\n-int val = 10;\n+int val = 20;\n*** End Patch",
+                expectedVersions: { "guard.c": 123 },
+              },
+            },
             { name: "charset_read", arguments: { path: "guard.c", hashlines: "yes" } },
           ];
 
@@ -164,11 +172,13 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
         const cases: Array<{
           name: string;
           config: Record<string, unknown>;
+          fileName?: string;
           initEnc: string;
           initText: string;
           nextText: string;
           expectReject: boolean;
           expectEnc?: string;
+          expectDiskText?: string;
         }> = [
           {
             name: "unforced GBK->UTF-8 migration refused",
@@ -213,6 +223,34 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
             expectReject: false,
             expectEnc: "UTF-8",
           },
+          {
+            name: "BOM into GBK CJK file without force is rejected",
+            config: { sourceEncoding: "GBK" },
+            initEnc: "GBK",
+            initText: "// 电机控制初始注释\r\nint b = 1;\r\n",
+            nextText: "\ufeff// 电机控制带BOM写入\r\nint b = 2;\r\n",
+            expectReject: true,
+          },
+          {
+            name: "BOM into GBK with force strips BOM and writes valid GBK",
+            config: { sourceEncoding: "GBK", overrides: [{ pattern: "*.c", encoding: "GBK", force: true }] },
+            initEnc: "GBK",
+            initText: "// 电机控制初始注释\r\nint b = 1;\r\n",
+            nextText: "\ufeff// 电机控制强制剥离BOM\r\nint b = 2;\r\n",
+            expectReject: false,
+            expectEnc: "GBK",
+            expectDiskText: "// 电机控制强制剥离BOM\r\nint b = 2;\r\n",
+          },
+          {
+            name: "per-file Shift_JIS override governs read and write",
+            config: { sourceEncoding: "GBK", overrides: [{ pattern: "*.sjis", encoding: "Shift_JIS" }] },
+            fileName: "jp.sjis",
+            initEnc: "Shift_JIS",
+            initText: "// これはテストコメントです\r\nint jp = 1;\r\n",
+            nextText: "// これは更新コメントです\r\nint jp = 2;\r\n",
+            expectReject: false,
+            expectEnc: "Shift_JIS",
+          },
         ];
 
         const client = new RpcClient(backend.cmd, backend.args, dir);
@@ -224,13 +262,14 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
             const sub = path.join(dir, `pol_${i}`);
             mkdirSync(sub, { recursive: true });
             writeFileSync(path.join(sub, ".pi-charset.json"), JSON.stringify(c.config));
-            const file = path.join(sub, "mod.c");
+            const fname = c.fileName ?? "mod.c";
+            const file = path.join(sub, fname);
             const initBytes = iconv.encode(c.initText, c.initEnc);
             writeFileSync(file, initBytes);
 
             const res = await client.request("tools/call", {
               name: "charset_write",
-              arguments: { cwd: sub, path: "mod.c", content: c.nextText },
+              arguments: { cwd: sub, path: fname, content: c.nextText },
             });
             if (c.expectReject) {
               expect(res.result?.isError, c.name).toBe(true);
@@ -238,8 +277,9 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
             } else {
               expect(res.result?.isError, `${c.name}: ${JSON.stringify(res)}`).toBeUndefined();
               const disk = readFileSync(file);
-              expect(iconv.decode(disk, c.expectEnc!), c.name).toBe(c.nextText);
-              expect(disk.equals(iconv.encode(c.nextText, c.expectEnc!)), c.name).toBe(true);
+              const wantText = c.expectDiskText ?? c.nextText;
+              expect(iconv.decode(disk, c.expectEnc!), c.name).toBe(wantText);
+              expect(disk.equals(iconv.encode(wantText, c.expectEnc!)), c.name).toBe(true);
             }
           }
         } finally {
@@ -271,6 +311,11 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
             enc: "Big5",
             lines: ["// 這是繁體中文測試註解", "int AlphaBeta = 9;"],
           },
+          {
+            name: "e_sjis.c",
+            enc: "Shift_JIS",
+            lines: ["// status: 日本語テスト ok", "int sjis_val = 7;"],
+          },
         ];
 
         for (let i = 0; i < 12; i++) {
@@ -295,6 +340,7 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
           { pattern: "scope", literal: true, ignoreCase: true },
           { pattern: "alphabeta", literal: true, ignoreCase: true },
           { pattern: "motor_speed|AlphaBeta", literal: false, ignoreCase: false },
+          { pattern: "status.*ok", literal: false, ignoreCase: true },
         ];
 
         const client = new RpcClient(backend.cmd, backend.args, dir);
@@ -344,8 +390,15 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
         const sub = path.join(dir, "tree");
         mkdirSync(sub, { recursive: true });
         writeFileSync(path.join(sub, "f1.c"), iconv.encode("// 初始电机标识 ALPHA_TOK\r\n", "GBK"));
-        writeFileSync(path.join(sub, ".ignore"), "ignored.c\n");
+        writeFileSync(path.join(sub, ".ignore"), "ignored.c\nignored_dir/\n");
         writeFileSync(path.join(sub, "ignored.c"), "// ALPHA_TOK should stay excluded\n");
+        mkdirSync(path.join(sub, "ignored_dir"), { recursive: true });
+        writeFileSync(path.join(sub, "ignored_dir", "secret.c"), "// ALPHA_TOK in ignored dir\n");
+        mkdirSync(path.join(sub, ".github"), { recursive: true });
+        writeFileSync(path.join(sub, ".github", "ci.yml"), "# ALPHA_TOK dotfile\n");
+        mkdirSync(path.join(sub, "nested_sub"), { recursive: true });
+        // Bytes 0xD6 0xD0 decode as "中" in GBK and "ﾖﾐ" in Shift_JIS.
+        writeFileSync(path.join(sub, "nested_sub", "dual.txt"), Buffer.from([0xd6, 0xd0, 0x0a]));
 
         const outside = mkdtempSync(path.join(tmpdir(), "pi-charset-ext-move-"));
         const client = new RpcClient(backend.cmd, backend.args, sub);
@@ -357,21 +410,28 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
             name: "charset_grep",
             arguments: { pattern: "ALPHA_TOK", literal: true },
           });
-          expect(parseHits(g0.result.content[0].text)).toEqual(["f1.c:1: // 初始电机标识 ALPHA_TOK"]);
+          expect(parseHits(g0.result.content[0].text)).toEqual([
+            ".github/ci.yml:1: # ALPHA_TOK dotfile",
+            "f1.c:1: // 初始电机标识 ALPHA_TOK",
+          ]);
 
-          // External mutations: modify f1, modify ignored file, create f2, move external dir into tree
+          // External mutations: modify f1, modify ignored file & ignored_dir/secret.c, modify dotfile,
+          // create f2, add a NEW nested .pi-charset.json (Shift_JIS) after index build, move external dir into tree
           writeFileSync(path.join(sub, "f1.c"), iconv.encode("// 改后电机标识 BETA_TOK\r\n", "GBK"));
           writeFileSync(path.join(sub, "ignored.c"), "// BETA_TOK still excluded\n");
+          writeFileSync(path.join(sub, "ignored_dir", "secret.c"), "// BETA_TOK still excluded in ignored_dir\n");
+          writeFileSync(path.join(sub, ".github", "ci.yml"), "# BETA_TOK dotfile updated\n");
           writeFileSync(path.join(sub, "f2.c"), "// 新建文件 BETA_TOK\n");
+          writeFileSync(path.join(sub, "nested_sub", ".pi-charset.json"), JSON.stringify({ sourceEncoding: "Shift_JIS" }));
           const movedSrc = path.join(outside, "moved_pkg");
           mkdirSync(movedSrc, { recursive: true });
           writeFileSync(path.join(movedSrc, "m.c"), iconv.encode("// 移入目录模块 BETA_TOK\r\n", "GBK"));
           renameSync(movedSrc, path.join(sub, "moved_pkg"));
 
           // Consistency barrier for OS watcher delivery
-          await new Promise((r) => setTimeout(r, 350));
+          await new Promise((r) => setTimeout(r, 450));
 
-          for (const tok of ["ALPHA_TOK", "BETA_TOK"]) {
+          for (const tok of ["ALPHA_TOK", "BETA_TOK", "ﾖﾐ"]) {
             const hot = await client.request("tools/call", {
               name: "charset_grep",
               arguments: { pattern: tok, literal: true },
@@ -380,8 +440,22 @@ describe("Review §10 Phase 1: Six Core Property Invariants (Node + Rust)", () =
               name: "charset_grep",
               arguments: { pattern: tok, literal: true, bypassIndex: true },
             });
-            expect(parseHits(hot.result.content[0].text)).toEqual(parseHits(cold.result.content[0].text));
+            expect(parseHits(hot.result.content[0].text), `tok=${tok}`).toEqual(parseHits(cold.result.content[0].text));
           }
+
+          // Move moved_pkg back OUT of sub -> regex search must NOT emit ghost hits!
+          renameSync(path.join(sub, "moved_pkg"), path.join(outside, "moved_out"));
+          await new Promise((r) => setTimeout(r, 350));
+          const regexHot = await client.request("tools/call", {
+            name: "charset_grep",
+            arguments: { pattern: "BETA_.*TOK", literal: false },
+          });
+          const regexCold = await client.request("tools/call", {
+            name: "charset_grep",
+            arguments: { pattern: "BETA_.*TOK", literal: false, bypassIndex: true },
+          });
+          expect(parseHits(regexHot.result.content[0].text)).toEqual(parseHits(regexCold.result.content[0].text));
+          expect(regexHot.result.content[0].text).not.toContain("moved_pkg");
         } finally {
           await client.close();
           rmSync(outside, { recursive: true, force: true });

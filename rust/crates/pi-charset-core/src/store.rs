@@ -21,7 +21,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 4096;
@@ -178,8 +178,6 @@ pub struct CharsetStore {
     cache: Mutex<HashMap<String, Arc<FileSnapshot>>>,
     cache_bytes: AtomicU64,
     in_flight: Mutex<HashMap<String, InFlightSlot>>,
-    /// Short-lived per-directory `.pi-charset.json` lookup cache (invalidated immediately on `.pi-charset.json` writes).
-    config_cache: Mutex<HashMap<PathBuf, (Instant, Option<String>)>>,
     /// Full `.pi-charset.json` policy (overrides, writeEncoding, force) resolved per path.
     config: crate::config::ConfigResolver,
     /// Global observed SHA-1 baselines per canonical path key.
@@ -247,7 +245,6 @@ impl CharsetStore {
             cache: Mutex::new(HashMap::new()),
             cache_bytes: AtomicU64::new(0),
             in_flight: Mutex::new(HashMap::new()),
-            config_cache: Mutex::new(HashMap::new()),
             config: crate::config::ConfigResolver::new(CONFIG_CACHE_TTL),
             baselines: Mutex::new(HashMap::new()),
             caller_baselines: Mutex::new(HashMap::new()),
@@ -304,12 +301,11 @@ impl CharsetStore {
 
     pub fn invalidate_config_cache(&self) {
         self.config.invalidate();
-        self.config_cache.lock().clear();
     }
 
     pub fn invalidate_path(&self, abs_path: &Path) {
         if abs_path.file_name().and_then(|n| n.to_str()) == Some(".pi-charset.json") {
-            self.config_cache.lock().clear();
+            self.config.invalidate();
         }
         let key1 = normalize_path_key(abs_path);
         let key2 = canonical_lock_key(abs_path);
@@ -365,7 +361,7 @@ impl CharsetStore {
         }
         let stamp = FileStamp::for_path(abs_path, &meta);
         let key = normalize_path_key(abs_path);
-        let cfg = self.find_config_hint(abs_path.parent().unwrap_or(abs_path));
+        let cfg = self.config.effective_source_encoding(abs_path);
 
         // 1. Warm cache fast path (requires matching FileStamp AND effective config hint), then a live-byte
         // check: a same-length edit that restores mtime keeps the stamp but changes the bytes, and a reader
@@ -430,7 +426,7 @@ impl CharsetStore {
         let stamp = FileStamp::from_meta_and_id(&meta, id);
         let raw = fs::read(abs_path)
             .map_err(|e| format!("[READ_FAILED; not_applied] Cannot read {}: {e}", abs_path.display()))?;
-        let cfg = self.find_config_hint(abs_path.parent().unwrap_or(abs_path));
+        let cfg = self.config.effective_source_encoding(abs_path);
         let norm_key = normalize_path_key(abs_path);
 
         // Reuse cached classification/decoding/SHA-1 ONLY when exact live bytes AND config match!
@@ -511,57 +507,17 @@ impl CharsetStore {
         }))
     }
 
-    /// Lightweight `.pi-charset.json` discovery walking up from `start_dir`, backed by a short-TTL
-    /// per-directory cache (cleared immediately whenever `.pi-charset.json` is mutated).
-    pub fn find_config_hint(&self, start_dir: &Path) -> Option<String> {
-        let now = Instant::now();
-        {
-            let guard = self.config_cache.lock();
-            if let Some((ts, cached)) = guard.get(start_dir) {
-                if now.duration_since(*ts) <= CONFIG_CACHE_TTL {
-                    return cached.clone();
-                }
-            }
-        }
-        let mut cur = start_dir.to_path_buf();
-        let mut found: Option<String> = None;
-        loop {
-            let cfg_path = cur.join(".pi-charset.json");
-            // Fast `fs::metadata` (GetFileAttributesExW on Windows) avoids CreateFileW on missing configs.
-            if let Ok(meta) = fs::metadata(&cfg_path) {
-                if meta.is_file() {
-                    if let Ok(content) = fs::read_to_string(&cfg_path) {
-                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-                            if let Some(enc) = val.get("sourceEncoding").and_then(|v| v.as_str()) {
-                                if let Ok(norm) = normalize_encoding(enc) {
-                                    found = Some(norm.to_string());
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !cur.pop() {
-                break;
-            }
-        }
-        let mut guard = self.config_cache.lock();
-        if guard.len() >= 1024 {
-            guard.clear();
-        }
-        guard.insert(start_dir.to_path_buf(), (now, found.clone()));
-        found
+    /// Effective `.pi-charset.json` source encoding discovery backed by `ConfigResolver`
+    /// (deterministically revalidated via config file mtime+size and honoring `overrides`).
+    pub fn find_config_hint(&self, path_or_dir: &Path) -> Option<String> {
+        self.config.effective_source_encoding(path_or_dir)
     }
 
-    /// Effective encoding policy for a path (`.pi-charset.json` > CLI `--encoding`), shared with `SearchEngine`.
+    /// Effective encoding policy for a path (`.pi-charset.json` + `overrides` > CLI `--encoding`), shared with `SearchEngine`.
     pub fn effective_encoding_hint(&self, file_or_dir: &Path) -> Option<String> {
-        let dir = if file_or_dir.is_dir() {
-            file_or_dir
-        } else {
-            file_or_dir.parent().unwrap_or(file_or_dir)
-        };
-        self.find_config_hint(dir).or_else(|| self.default_encoding.clone())
+        self.config
+            .effective_source_encoding(file_or_dir)
+            .or_else(|| self.default_encoding.clone())
     }
 
     /// Infer dominant legacy encoding and EOL from sibling files in `dir` for new/pure-ASCII files.
@@ -793,11 +749,23 @@ impl CharsetStore {
             }
         };
 
+        // Gate 3: reject leading U+FEFF (BOM) headed into a GB-family codec across ALL branches unless forced;
+        // when forced, strip the leading BOM so GBK/GB18030 encoding does not turn it into '?' or fail Gate 1.
+        reject_if_bom_into_gb(utf8_content, &target_enc, rule.force)?;
+        let content_for_encode = if rule.force
+            && matches!(target_enc.as_str(), "GBK" | "GB18030" | "GB2312")
+            && content_starts_with_bom(utf8_content)
+        {
+            utf8_content.strip_prefix('\u{feff}').unwrap_or(utf8_content)
+        } else {
+            utf8_content
+        };
+
         // Gate 1: restore EOL & strict lossless encoding under the configured unmappable policy.
         let restored = match target_eol {
-            LineEndingKind::CRLF => restore_line_endings(utf8_content, LineEndingKind::CRLF),
-            LineEndingKind::LF => restore_line_endings(utf8_content, LineEndingKind::LF),
-            _ => utf8_content.to_string(),
+            LineEndingKind::CRLF => restore_line_endings(content_for_encode, LineEndingKind::CRLF),
+            LineEndingKind::LF => restore_line_endings(content_for_encode, LineEndingKind::LF),
+            _ => content_for_encode.to_string(),
         };
         let (target_enc, encoded) = self.encode_with_policy(&restored, &target_enc, add_bom, &rule).map_err(|e| {
             format!("[UNMAPPABLE; not_applied] Gate 1 refused write to {} ({target_enc}): {e}", validated.display())
@@ -920,7 +888,7 @@ impl CharsetStore {
             let _ = assert_writable_regular_target(&validated)?;
             let raw = fs::read(&validated)
                 .map_err(|e| format!("[NOT_FOUND; not_applied] Cannot read {}: {e}", validated.display()))?;
-            let cfg = self.find_config_hint(validated.parent().unwrap_or(&validated));
+            let cfg = self.config.effective_source_encoding(&validated);
             let pref = cfg.as_deref().or(self.default_encoding.as_deref());
             let v = classify_bytes(&raw, pref, self.prefer_legacy_over_utf8);
             if v.kind == FileKind::Binary || v.kind == FileKind::Unknown {
@@ -974,7 +942,7 @@ impl CharsetStore {
             let _ = assert_writable_regular_target(&validated)?;
             let raw = fs::read(&validated)
                 .map_err(|e| format!("[NOT_FOUND; not_applied] Cannot read {}: {e}", validated.display()))?;
-            let cfg = self.find_config_hint(validated.parent().unwrap_or(&validated));
+            let cfg = self.config.effective_source_encoding(&validated);
             let pref = cfg.as_deref().or(self.default_encoding.as_deref());
             let v = classify_bytes(&raw, pref, self.prefer_legacy_over_utf8);
             if v.kind == FileKind::Binary || v.kind == FileKind::Unknown {

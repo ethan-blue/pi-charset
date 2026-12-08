@@ -144,6 +144,9 @@ export class NativeCharsetClient {
         windowsHide: true,
       });
       child.unref();
+      (child.stdin as unknown as { unref?: () => void }).unref?.();
+      (child.stdout as unknown as { unref?: () => void }).unref?.();
+      (child.stderr as unknown as { unref?: () => void }).unref?.();
     } catch (err) {
       this.disabledReason = `spawn failed: ${err instanceof Error ? err.message : String(err)}`;
       return false;
@@ -354,12 +357,22 @@ export class NativeCharsetClient {
     }
   }
 
+  private rejectAllPending(reason: string): void {
+    const err = new Error(reason);
+    for (const [id, entry] of this.pending) {
+      this.pending.delete(id);
+      entry.cleanupAbort?.();
+      entry.reject(err);
+    }
+  }
+
   /** Restartable graceful shutdown (e.g. on Pi `/reload`): closes the current child so the next call respawns fresh. */
   async reset(): Promise<void> {
     const child = this.proc;
     this.proc = null;
     this.verifiedVersion = null;
     this.crashTimestamps = [];
+    this.rejectAllPending("Native pi-charset-mcp client reset");
     if (!child) return;
     await this.gracefulStop(child);
   }
@@ -370,6 +383,7 @@ export class NativeCharsetClient {
     const child = this.proc;
     this.proc = null;
     this.verifiedVersion = null;
+    this.rejectAllPending("Native pi-charset-mcp client closed");
     if (!child) return;
     await this.gracefulStop(child);
   }

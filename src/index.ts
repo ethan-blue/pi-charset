@@ -152,8 +152,9 @@ export default function (pi: ExtensionAPI) {
         if (nativeRes) {
           if (nativeRes.isError) throw new Error(nativeRes.text || "Native charset_read(symbol) failed");
           const ver = typeof nativeRes.structuredContent?.version === "string" ? nativeRes.structuredContent.version : null;
+          const canonicalPath = typeof nativeRes.structuredContent?.path === "string" ? nativeRes.structuredContent.path : absPath;
           if (!args[2]?.aborted && scope.epoch === epoch && ver) {
-            scope.baselines.set(normalizePathKey(absPath), ver);
+            scope.baselines.set(normalizePathKey(canonicalPath), ver);
           }
           const content = [{ type: "text" as const, text: nativeRes.text }];
           const enc = typeof nativeRes.structuredContent?.encoding === "string" ? nativeRes.structuredContent.encoding : undefined;
@@ -353,10 +354,16 @@ export default function (pi: ExtensionAPI) {
     const isEn = resolveLocale(found?.config.locale) === "en";
     const cfgFile = found ? (found.configPath ?? path.join(found.configDir, CONFIG_FILENAME)) : null;
     const st = nativeClient.status();
+    const engineSummaryEn = st.engine === "rust-native"
+      ? `rust-native (grep + read(symbol) via persistent child; read/write/edit/patch via ts; ${st.reason})`
+      : `node (${st.reason})`;
+    const engineSummaryZh = st.engine === "rust-native"
+      ? `rust-native（grep 与 read(symbol) 走常驻原生子进程；read/write/edit/patch 走 ts；${st.reason}）`
+      : `node（${st.reason}）`;
     const lines = isEn
       ? [
           `pi-charset v${PLUGIN_VERSION} (Pi ${VERSION})`,
-          `Engine: ${st.engine} (${st.reason})`,
+          `Engine: ${engineSummaryEn}`,
           `cwd: ${baseCwd}`,
           cfgFile
             ? `Config: ${cfgFile}`
@@ -366,7 +373,7 @@ export default function (pi: ExtensionAPI) {
         ]
       : [
           `pi-charset v${PLUGIN_VERSION}（Pi ${VERSION}）`,
-          `核心引擎: ${st.engine}（${st.reason}）`,
+          `核心引擎: ${engineSummaryZh}`,
           `cwd: ${baseCwd}`,
           cfgFile
             ? `配置: ${cfgFile}`

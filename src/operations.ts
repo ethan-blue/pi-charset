@@ -455,11 +455,14 @@ function applyGate1(
   const enc = plan.encoding!;
   const strategy = plan.rule?.unmappable ?? "error";
   const locale = plan.rule?.locale;
-  if (canEncodeAll(text, enc)) return { encoding: enc, text, note: null };
-  const bad = unmappableChars(text, enc);
-  if (bad.length === 0) return { encoding: enc, text, note: null };
+  // Leading U+FEFF is already gated by Gate 3 (`rejectIfBomIntoGB`) and stripped by `encodeForWrite`
+  // (re-applied at the byte level via `plan.addBom`), so Gate 1 checks the body text.
+  const body = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  if (canEncodeAll(body, enc)) return { encoding: enc, text: body, note: null };
+  const bad = unmappableChars(body, enc);
+  if (bad.length === 0) return { encoding: enc, text: body, note: null };
   if (strategy === "escape") {
-    const escaped = escapeUnmappable(text, enc);
+    const escaped = escapeUnmappable(body, enc);
     return {
       encoding: enc,
       text: escaped,
@@ -469,10 +472,10 @@ function applyGate1(
     };
   }
   if (strategy === "drop-to-gb18030" && isGBEncoding(enc) && normalizeEncoding(enc) !== "GB18030") {
-    if (unmappableChars(text, "GB18030").length === 0) {
+    if (unmappableChars(body, "GB18030").length === 0) {
       return {
         encoding: "GB18030",
-        text,
+        text: body,
         note:
           `闸门 1（drop-to-gb18030）：${enc} 无法表示 ${charListMessage(bad.slice(0, 12))}，` +
           `本次已升为 GB18030 写出`,

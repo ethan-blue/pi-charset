@@ -96,8 +96,8 @@ fn mcp_tools_schema() -> Value {
                 "properties": {
                     "path": { "type": "string" },
                     "file_path": { "type": "string" },
-                    "edits": { "type": "array", "x-single-object": true, "items": { "type": "object", "required": ["oldText", "newText"], "properties": { "oldText": { "type": "string" }, "newText": { "type": "string" } } } },
-                    "hashlines": { "type": "array", "x-single-object": true, "items": { "type": "object", "required": ["op"], "properties": { "op": { "type": "string", "enum": ["replace", "delete", "insert_after", "insert_before"] }, "start": { "type": "string" }, "end": { "type": "string" }, "anchor": { "type": "string" }, "content": { "type": "string" } } } },
+                    "edits": { "type": "array", "x-single-object": true, "items": { "type": "object", "additionalProperties": false, "required": ["oldText", "newText"], "properties": { "oldText": { "type": "string" }, "newText": { "type": "string" } } } },
+                    "hashlines": { "type": "array", "x-single-object": true, "items": { "type": "object", "additionalProperties": false, "required": ["op"], "properties": { "op": { "type": "string", "enum": ["replace", "delete", "insert_after", "insert_before"] }, "start": { "type": "string" }, "end": { "type": "string" }, "anchor": { "type": "string" }, "content": { "type": "string" } } } },
                     "patch": { "type": "string" },
                     "wholeFile": { "type": "string" },
                     "expectedVersion": { "type": "string" },
@@ -296,7 +296,7 @@ fn validate_shape(schema: &Value, args: &Value, path: &str, invalid: impl Fn(Str
             return Err(invalid(format!("\"{path}\" must be one of {} (received {}).", list.join(", "), describe(args))));
         }
     }
-    if let (Some(obj), Some(props)) = (args.as_object(), schema.get("properties").and_then(|v| v.as_object())) {
+    if let Some(obj) = args.as_object() {
         if let Some(required) = schema.get("required").and_then(|v| v.as_array()) {
             for key in required.iter().filter_map(|k| k.as_str()) {
                 if !obj.contains_key(key) {
@@ -304,16 +304,19 @@ fn validate_shape(schema: &Value, args: &Value, path: &str, invalid: impl Fn(Str
                 }
             }
         }
+        let props = schema.get("properties").and_then(|v| v.as_object());
         let additional = schema.get("additionalProperties");
-        for (key, child) in obj {
-            let child_path = format!("{path}.{key}");
-            if let Some(child_schema) = props.get(key) {
-                validate_tool_arguments(child_schema, child, &child_path)?;
-            } else if additional == Some(&Value::Bool(false)) {
-                return Err(invalid(format!("Unknown argument \"{key}\".")));
-            } else if let Some(map_schema) = additional.and_then(|v| v.as_object()) {
-                let schema_value = Value::Object(map_schema.clone());
-                validate_tool_arguments(&schema_value, child, &child_path)?;
+        if props.is_some() || additional.is_some() {
+            for (key, child) in obj {
+                let child_path = format!("{path}.{key}");
+                if let Some(child_schema) = props.and_then(|p| p.get(key)) {
+                    validate_tool_arguments(child_schema, child, &child_path)?;
+                } else if additional == Some(&Value::Bool(false)) {
+                    return Err(invalid(format!("Unknown argument \"{key}\".")));
+                } else if let Some(map_schema) = additional.and_then(|v| v.as_object()) {
+                    let schema_value = Value::Object(map_schema.clone());
+                    validate_tool_arguments(&schema_value, child, &child_path)?;
+                }
             }
         }
     }
@@ -751,9 +754,18 @@ fn handle_tool_call(state: &ServerState, name: &str, args: &Value, cancel: Optio
             let Some(patch_text) = args.get("patch").and_then(|v| v.as_str()) else {
                 return tool_err("[INVALID_INPUT; not_applied] patch is required.".into(), "INVALID_INPUT");
             };
-            let exp_versions: Option<HashMap<String, String>> = args
-                .get("expectedVersions")
-                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let exp_versions: Option<HashMap<String, String>> = match args.get("expectedVersions") {
+                None => None,
+                Some(v) => match serde_json::from_value::<HashMap<String, String>>(v.clone()) {
+                    Ok(map) => Some(map),
+                    Err(_) => {
+                        return tool_err(
+                            "[INVALID_INPUT; not_applied] expectedVersions must be an object mapping file paths to SHA-1 version strings.".into(),
+                            "INVALID_INPUT",
+                        );
+                    }
+                },
+            };
             let cid = arg_str(args, "callerId");
 
             match execute_apply_patch(&state.store, &base_cwd, patch_text, exp_versions.as_ref(), cid) {

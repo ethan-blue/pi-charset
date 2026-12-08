@@ -15,13 +15,15 @@ import { clearEncodingNotes } from "../src/notify";
 import { clearReadBaselines } from "../src/operations";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const RUST_MCP_BIN = path.join(
-  REPO_ROOT,
-  "rust",
-  "target",
-  "release",
-  process.platform === "win32" ? "pi-charset-mcp.exe" : "pi-charset-mcp",
-);
+const RUST_MCP_BIN =
+  process.env.PI_CHARSET_RUST_MCP_BIN ||
+  path.join(
+    REPO_ROOT,
+    "rust",
+    "target",
+    "release",
+    process.platform === "win32" ? "pi-charset-mcp.exe" : "pi-charset-mcp",
+  );
 
 const HAS_RUST = existsSync(RUST_MCP_BIN);
 if (process.env.PI_CHARSET_REQUIRE_RUST === "1" && !HAS_RUST) {

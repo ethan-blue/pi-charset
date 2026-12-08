@@ -224,12 +224,13 @@ export function buildEncodingPasses(found: FoundConfig | null, pattern: string, 
   // every CJK encoding (and ripgrep auto-detects UTF-16 BOM on the UTF-8 pass); non-ASCII lines are verified
   // against each file's decoded lines in `trusted()`.
   if (literalBranches !== null && !hasNonAscii && !foldSensitive) return passes;
-  // Only encodings that can represent the fold-equivalent characters can host a hidden match.
-  const foldOnly = !hasNonAscii && foldSensitive;
+  // Only restrict legacy passes to fold-capable encodings when the pattern is a pure-ASCII literal/alternation
+  // (which otherwise would have run a single UTF-8 pass). Regexes with metacharacters still need full CJK passes.
+  const foldOnly = literalBranches !== null && !hasNonAscii && foldSensitive;
   const foldChars = `${/[kK]/.test(pattern) ? "\u212A" : ""}${/[sS]/.test(pattern) ? "\u017F" : ""}`;
   if (!found) {
-    if (!hasNonAscii && !foldSensitive) {
-      // Actual regex with metacharacters (e.g. `TODO.*fix`) needs all zero-config CJK passes.
+    if (!hasNonAscii && !foldOnly) {
+      // Actual regex with metacharacters (e.g. `TODO.*fix` or `status.*ok`) needs all zero-config CJK passes.
       passes.push(...ZERO_CONFIG_CJK);
       return passes;
     }
