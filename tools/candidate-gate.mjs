@@ -20,10 +20,15 @@ const fail = (msg) => { console.error(`[candidate-gate] ERROR: ${msg}`); process
 const MiB = 1024 * 1024;
 const BUDGET = { binaryBytes: 6 * MiB, tarballBytes: 8 * MiB };
 
-const bundledNpmCli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
-const npmCli = process.env.npm_execpath && fs.existsSync(process.env.npm_execpath) ? process.env.npm_execpath : fs.existsSync(bundledNpmCli) ? bundledNpmCli : null;
-if (!npmCli) fail("cannot locate the npm CLI (set npm_execpath)");
-const npm = (...args) => [npmCli, ...args];
+const nodeDir = path.dirname(process.execPath);
+const npmCliCandidates = [
+  process.env.npm_execpath,
+  path.join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js"),
+  path.join(nodeDir, "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+].filter((p) => p && fs.existsSync(p));
+const npmCli = npmCliCandidates[0] ?? null;
+const npmCmd = npmCli ? process.execPath : (process.platform === "win32" ? "npm.cmd" : "npm");
+const npmArgsFor = (...args) => (npmCli ? [npmCli, ...args] : args);
 const skipTests = opt["skip-tests"] === true;
 
 if (!fs.existsSync(artifact)) fail(`native binary not found at ${artifact}`);
@@ -32,7 +37,7 @@ if (artifactSize > BUDGET.binaryBytes) fail(`native binary is ${(artifactSize / 
 
 // 1. Pack the real tarball.
 const stage = fs.mkdtempSync(path.join(os.tmpdir(), "pi-charset-candidate-"));
-const packOut = execFileSync(process.execPath, npm("pack", "--pack-destination", stage, "--json"), { cwd: ROOT, encoding: "utf8", windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+const packOut = execFileSync(npmCmd, npmArgsFor("pack", "--pack-destination", stage, "--json"), { cwd: ROOT, encoding: "utf8", windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
 const pack = JSON.parse(packOut)[0];
 const tgzPath = path.join(stage, pack.filename);
 if (pack.size > BUDGET.tarballBytes) fail(`tarball is ${(pack.size / MiB).toFixed(2)} MiB, budget ${BUDGET.tarballBytes} MiB`);
@@ -47,9 +52,9 @@ if (process.platform !== "win32") fs.chmodSync(path.join(pkgDir, "bin", artifact
 const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
 
 // 3. Runtime dependencies only (no Pi peers): install inside the staged package.
-const npmArgs = npm("install", "--omit=dev", "--omit=peer", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock");
+const npmArgs = npmArgsFor("install", "--omit=dev", "--omit=peer", "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock");
 if (offline) npmArgs.push("--offline");
-const install = spawnSync(process.execPath, npmArgs, { cwd: pkgDir, encoding: "utf8", windowsHide: true });
+const install = spawnSync(npmCmd, npmArgs, { cwd: pkgDir, encoding: "utf8", windowsHide: true });
 if (install.status !== 0) fail(`staging npm install failed:\n${install.stderr || install.stdout}`);
 
 const nodeBin = path.join(pkgDir, "tools", "pi-charset-mcp.mjs");
