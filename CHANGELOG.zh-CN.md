@@ -7,6 +7,12 @@
 ---
 
 ## [Unreleased]
+## [0.2.4] - 2026-12-08
+
+### 修复
+
+- **写路径锁内容按（进程， 键）字节稳定（rust/crates/pi-charset-core/src/lock.rs、src/file-lock.ts）**：Windows Defender 按内容哈希缓存实时扫描结果；锁声明每次带新随机 token 使每次写入都缓存未命中、付一次全量扫描（实测 4.7 ms 对稳定内容 1.1 ms）。token 改为 sha256(pid + 进程 nonce + key)，createdAt 携带进程 nonce，两个后端同步。跨进程所有权校验（释放时逐字节 + 文件身份比对）不变，新增回归测试断言同一 (pid, key) 字节稳定、跨键互不相同。写入延迟：锁周期 4.79 -> 1.19 ms；带校验写 12.59 -> 6.11 ms p50；带校验编辑 12.24 -> 9.63 ms p50（Windows NTFS）。
+
 ## [0.2.3] - 2026-12-08
 
 ### 修复与加固

@@ -459,3 +459,41 @@ fn apply_patch_parallel_staging_is_all_or_nothing_and_cleans_temps() {
         .collect();
     assert!(temps_after_err.is_empty(), "leftover temps after error: {temps_after_err:?}");
 }
+
+#[test]
+fn lock_claim_content_is_stable_per_process_and_key() {
+    // Windows Defender caches real-time scan results by content hash; a unique token per acquisition
+    // forced a full claim-file scan on every write op (measured 4.7 ms vs 1.1 ms stable). The content
+    // must therefore be byte-identical across acquisitions for the same (pid, key), while a different
+    // key (or a future second process) still produces different bytes for ownership verification.
+    use pi_charset_core::lock::with_locked_canonical_keys;
+    let dir = tempdir().unwrap();
+    let key1 = pi_charset_core::lock::canonical_lock_key(&dir.path().join("a.c")).to_string();
+    let key2 = pi_charset_core::lock::canonical_lock_key(&dir.path().join("b.c")).to_string();
+
+    let claim_bytes = |key: &str| -> Vec<u8> {
+        let mut captured = Vec::new();
+        // Read the claim file from inside the critical section.
+        let root = pi_charset_core::lock::cross_process_lock_root();
+        let hash = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(key.as_bytes());
+            h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let claim = root.join(format!("{}.lock", &hash[..32]));
+        with_locked_canonical_keys(&[key.to_string()], || -> Result<(), String> {
+            captured = fs::read(&claim).unwrap_or_default();
+            Ok(())
+        })
+        .unwrap();
+        captured
+    };
+
+    let first = claim_bytes(&key1);
+    assert!(!first.is_empty());
+    let second = claim_bytes(&key1);
+    assert_eq!(first, second, "same (pid, key) must write byte-stable claim content");
+    let other = claim_bytes(&key2);
+    assert_ne!(first, other, "different keys must produce different claim content");
+}

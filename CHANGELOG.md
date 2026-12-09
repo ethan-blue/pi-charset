@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ---
 
 ## [Unreleased]
+## [0.2.4] - 2026-12-08
+
+### Fixed
+
+- **Write-path lock content made byte-stable per (process, key) (rust/crates/pi-charset-core/src/lock.rs, src/file-lock.ts)**: Windows Defender caches real-time scan results by content hash; a fresh random token per lock acquisition made every write a cache miss paying a full claim-file scan (measured 4.7 ms vs 1.1 ms stable). The token is now sha256(pid + process nonce + key) with a process-stable createdAt, in both backends. Cross-process ownership verification (exact bytes + file identity on release) is unchanged, and a regression test asserts byte-stability per (pid, key) and divergence across keys. Write latency: lock cycle 4.79 -> 1.19 ms; checked write 12.59 -> 6.11 ms p50; checked edit 12.24 -> 9.63 ms p50 on Windows NTFS.
+
 ## [0.2.3] - 2026-12-08
 
 ### Fixed & Hardened

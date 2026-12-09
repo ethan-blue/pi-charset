@@ -1,3 +1,9 @@
+## v0.2.4 lock-content fix · 2026-12-08
+
+**Write latency: the lock claim content, not the filesystem, was the cost.** Phase-by-phase instrumentation of a write showed the `Drop`-side `CreateFileW(DELETE)` reopen of the claim file at 4.2–5.7 ms while every other phase was microseconds. Bisecting the exact sequence isolated the trigger: **Defender caches real-time scan results by content hash, and the claim file carried a fresh random token per acquisition**, so every write op was a cache miss and paid a full scan (isolated benchmark: 4.68 ms p50 with unique content vs 1.07 ms with stable content). The fix makes the claim content byte-stable per (process, key): the token is now `sha256(pid + process_nonce + key)` and `createdAt` carries the process nonce, in both the Rust core and the Node reference (`src/file-lock.ts`). A different process still writes different bytes, so the release-side exact-byte + identity verification distinguishes claim owners exactly as before; a regression test asserts byte-stability for one (pid, key) and divergence across keys.
+
+Measured on the candidate binary (30 samples, warm, Windows 11 NTFS): lock cycle **4.79 -> 1.19 ms**; `charset_write` (checked) **12.59 -> 6.11 ms p50** (Node reference 8.30); `charset_edit` **12.24 -> 9.63 ms p50** (Node reference 8.50 — parity within measurement variance); unchanged write **1.51 ms**. The remaining floor is the NTFS `FlushFileBuffers` durability bound plus the atomic-replace temp file, both deliberately kept.
+
 ## v0.2.3 release round · 2026-12-08
 
 Follows the external review of the v0.2.2 candidate; every finding was fixed before this release, and the two workloads that had not yet beaten the Node reference now do.
