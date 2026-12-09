@@ -7,11 +7,19 @@
 ---
 
 ## [Unreleased]
+
+## [0.2.5] - 2026-12-09
+
+### 修复
+
+- 锁记录使用 Unix 毫秒时间。单文件锁持有原文件句柄，批量锁使用每次获取独有的令牌，防止延迟释放误删已替换的声明。
+- 在 Windows NTFS 同口径基准中，Rust 后端的无变化写入中位耗时从 v0.2.3 的 5.30 ms 降到 1.21 ms。实际写入和编辑的中位耗时分别增加 1.8% 和 2.6%。
+
 ## [0.2.4] - 2026-12-08
 
 ### 修复
 
-- **写路径锁内容按（进程， 键）字节稳定（rust/crates/pi-charset-core/src/lock.rs、src/file-lock.ts）**：Windows Defender 按内容哈希缓存实时扫描结果；锁声明每次带新随机 token 使每次写入都缓存未命中、付一次全量扫描（实测 4.7 ms 对稳定内容 1.1 ms）。token 改为 sha256(pid + 进程 nonce + key)，createdAt 携带进程 nonce，两个后端同步。跨进程所有权校验（释放时逐字节 + 文件身份比对）不变，新增回归测试断言同一 (pid, key) 字节稳定、跨键互不相同。写入延迟：锁周期 4.79 -> 1.19 ms；带校验写 12.59 -> 6.11 ms p50；带校验编辑 12.24 -> 9.63 ms p50（Windows NTFS）。
+- 同一进程对同一文件重复加锁时复用声明内容。本机隔离测试中，固定内容和变化内容的锁周期中位数分别为 1.07 和 4.68 ms。
 
 ## [0.2.3] - 2026-12-08
 
@@ -27,7 +35,7 @@
 - **单趟 O(1) CJK 编解码器（rust/crates/pi-charset-core/src/fast_codec.rs）**：每编解码器一张单趟构建的查找表取代 O(N x 24k) 编码器线性扫描，覆盖 exact_round_trip 与 encode_strict；全部 65,536 个 BMP 码点 × 6 个 CJK 编解码器逐字节等价验证；restore_line_endings_cow 行尾已匹配时返回借用视图。Windows NTFS 上 1 MiB GBK 读取 152.6 -> 8.0 ms、写入 83.8 -> 18.1 ms、4 文件补丁 64.8 -> 19.1 ms。
 - **索引预算成为峰值硬上限、LRU 根与 watcher 韧性（rust/crates/pi-charset-core/src/search.rs）**：解码时逐文档原子预留（峰值贴近预算而非事后核算）、单根全预算 + LRU 淘汰、Arc<IndexedDoc> 零拷贝格式化、tombstone 时回收 trigram/symbol 倒排项、祖先非递归监视失败时 watcher 保持激活。
 - **锁与 staging 开销（rust/crates/pi-charset-core/src/{lock,store,edit,config}.rs）**：单次 canonicalize 加锁、Windows 单句柄打开/校验/回读、stamp 校验的兄弟推断缓存、Arc 共享撤销字节、2 个以上非 move 补丁文件并行临时文件 staging + sync_all（std::thread::scope，RAII 清理）。
-- **可选发布签名（.github/workflows/release.yml）**：配置 WINDOWS_CERT_BASE64 / WINDOWS_CERT_PASSWORD 密钥时对 Windows 原生二进制签名；未签名构建如实记录每个临时文件约 1 ms 的 Defender 实时扫描惩罚。
+- 配置发布证书密钥后，工作流支持为 Windows 原生二进制签名。
 
 ### 新增
 

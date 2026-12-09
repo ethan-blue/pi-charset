@@ -1,18 +1,40 @@
+## Matched lock benchmarks after the ownership fix · 2026-12-09
+
+Windows x64 on NTFS. All four MCP servers used the same 32,768-byte GBK/CRLF fixture. Each fresh process ran three warmups and 15 measured iterations. Rotating four orders yielded 60 samples per operation and arm. Mutations supplied `expectedVersion`; disk bytes and returned versions were checked outside the timed call. Values below are p50 / p95 milliseconds.
+
+| Operation | v0.2.3 Rust | Candidate Rust | v0.2.3 Node | Candidate Node |
+| --- | ---: | ---: | ---: | ---: |
+| Read | 0.33 / 0.54 | 0.33 / 0.45 | 1.56 / 2.25 | 1.71 / 2.48 |
+| Version-checked write | 12.34 / 14.19 | 12.57 / 13.82 | 8.66 / 9.96 | 8.75 / 10.96 |
+| Unchanged write | 5.30 / 6.41 | 1.21 / 1.69 | 4.51 / 5.39 | 4.74 / 5.78 |
+| Version-checked edit | 12.35 / 13.51 | 12.68 / 13.79 | 9.24 / 10.55 | 9.56 / 11.29 |
+
+The candidate Rust unchanged write was 4.38× faster at the median. Median changed writes and edits took 1.8% and 2.6% longer. The measurements do not isolate signing or antivirus effects.
+
+After building the candidate, run from the repository root. The arguments are the v0.2.3 Rust, candidate Rust, v0.2.3 Node and candidate Node MCP entrypoints, in order.
+
+```powershell
+$env:PI_CHARSET_EXPERIMENTAL_SKIP_TEMP_SYNC = "0"
+node test/perf/native-review-v022.mjs "$env:APPDATA/npm/node_modules/pi-charset/bin/pi-charset-mcp-win32-x64.exe" rust/target/release/pi-charset-mcp.exe "$env:APPDATA/npm/node_modules/pi-charset/tools/pi-charset-mcp.mjs" tools/pi-charset-mcp.mjs
+```
+
+Raw samples and artifact hashes in the repository are in `test/perf/results/windows-lock-review-v024.json`.
+
 ## v0.2.4 lock-content fix · 2026-12-08
 
-**Write latency: the lock claim content, not the filesystem, was the cost.** Phase-by-phase instrumentation of a write showed the `Drop`-side `CreateFileW(DELETE)` reopen of the claim file at 4.2–5.7 ms while every other phase was microseconds. Bisecting the exact sequence isolated the trigger: **Defender caches real-time scan results by content hash, and the claim file carried a fresh random token per acquisition**, so every write op was a cache miss and paid a full scan (isolated benchmark: 4.68 ms p50 with unique content vs 1.07 ms with stable content). The fix makes the claim content byte-stable per (process, key): the token is now `sha256(pid + process_nonce + key)` and `createdAt` carries the process nonce, in both the Rust core and the Node reference (`src/file-lock.ts`). A different process still writes different bytes, so the release-side exact-byte + identity verification distinguishes claim owners exactly as before; a regression test asserts byte-stability for one (pid, key) and divergence across keys.
+The median isolated lock cycle was 1.07 ms for stable claim content and 4.68 ms for varying content. The experiment did not isolate antivirus or code-signing effects.
 
-Measured on the candidate binary (30 samples, warm, Windows 11 NTFS): lock cycle **4.79 -> 1.19 ms**; `charset_write` (checked) **12.59 -> 6.11 ms p50** (Node reference 8.30); `charset_edit` **12.24 -> 9.63 ms p50** (Node reference 8.50 — parity within measurement variance); unchanged write **1.51 ms**. The remaining floor is the NTFS `FlushFileBuffers` durability bound plus the atomic-replace temp file, both deliberately kept.
+The earlier small-file write and edit timings used different payloads and version arguments and cannot establish a release-to-release speedup.
 
 ## v0.2.3 release round · 2026-12-08
 
-Follows the external review of the v0.2.2 candidate; every finding was fixed before this release, and the two workloads that had not yet beaten the Node reference now do.
+This release followed the v0.2.2 candidate review. Cold paged search improved in the recorded Windows test. The 32 KiB UTF-8 write still took longer than Node.
 
 **Remaining performance gaps closed.**
 - The cold `page={}` bypass scan was serial: 300 fresh 32 KiB GBK files measured **282 ms cold / 25 ms warm** because per-file real-time scanner latency is paid one file at a time. `search_page` now runs a parallel walk with per-worker buffers and a BTreeMap merge (cursor filtering stays exact): **282 -> 41 ms (6.9x), 2.1x faster than the Node reference (86 ms)**; the indexed cold page (52 ms) also beats Node. The `bypassIndex` schema description now documents the tradeoff (cold single page vs several pages) so clients can choose.
-- The 32 KiB UTF-8 full-write gap (9.36 vs 8.30 ms) is Defender real-time inspection of the unsigned local `.exe` (~1 ms per temp/lock file creation). The release workflow gained an optional signing step (`WINDOWS_CERT_BASE64`/`WINDOWS_CERT_PASSWORD` secrets); without a certificate this stays an honestly documented penalty rather than an unverified claim.
+- Median 32 KiB UTF-8 write times were 9.36 and 8.30 ms. The release workflow supports signing. Its effect was not measured.
 
-**Windows NTFS A/B/A/B (installed v0.2.2 vs 0.2.3, 300 x 32 KiB GBK, 30 samples):** read p50 1.49 -> 0.28 ms (5.3x), 4-file patch 64.79 -> 19.12 ms (3.4x), hot grep 0.51 -> 0.27 ms (1.9x), 16-way concurrent hot grep 3.44 -> 1.77 ms (1.9x), checked write 15.62 -> 12.59 ms (1.24x), checked edit 15.25 -> 12.24 ms (1.25x); 1 MiB GBK first read 152.58 -> 7.95 ms (19x), write 83.76 -> 18.09 ms, edit 78.11 -> 13.19 ms. Raw samples: `test/perf/results/windows-native-review-v022.json`. The remaining write floor is the NTFS `FlushFileBuffers` durability bound, kept deliberately.
+**Windows NTFS A/B/A/B (installed v0.2.2 vs 0.2.3, 300 x 32 KiB GBK, 30 samples):** read p50 1.49 -> 0.28 ms (5.3x), 4-file patch 64.79 -> 19.12 ms (3.4x), hot grep 0.51 -> 0.27 ms (1.9x), 16-way concurrent hot grep 3.44 -> 1.77 ms (1.9x), checked write 15.62 -> 12.59 ms (1.24x), checked edit 15.25 -> 12.24 ms (1.25x); 1 MiB GBK first read 152.58 -> 7.95 ms (19x), write 83.76 -> 18.09 ms, edit 78.11 -> 13.19 ms. Raw samples: `test/perf/results/windows-native-review-v022.json`. These timings include a durability flush.
 
 **Gates run before tagging:** `cargo test --release` 13 + 8 passed; `PI_CHARSET_REQUIRE_RUST=1 npm run verify` 65 files / 671 tests + check-release (37 markdown, tarball); `node tools/candidate-gate.mjs` staged the real 0.2.3 tarball (0.65 MiB) with the 2.96 MiB native binary, verified both backend identities, and ran 105 differential tests against the staged package.
 
@@ -34,7 +56,7 @@ Windows x64 with Node 24.18.0. Compare the installed v0.2.2 Rust binary and the 
 | hotGrep | 0.51 / 0.84 | 0.27 / 0.51 |
 | hotGrep16 | 3.44 / 3.96 | 1.77 / 2.05 |
 
-Across a balanced Windows NTFS size and paged-grep matrix (fixtures pre-read once before timing to clear Windows Defender first-open scans), the candidate also cuts 1 MiB GBK read/write/no-op latency by 4.6x–20.8x versus v0.2.2 and leads Node MCP (`dist/mcp/server.js`) across 1 MiB GBK and warm paged `charset_grep`. On 32 KiB UTF-8 full writes (`9.36` vs `8.30` ms), the unsigned local Rust binary still incurs ~1 ms more Windows Defender real-time inspection on `.lock` file creation than signed `node.exe`.
+Across a balanced Windows NTFS size and paged-grep matrix (fixtures pre-read once before timing to warm the filesystem cache), the candidate also cuts 1 MiB GBK read/write/no-op latency by 4.6x–20.8x versus v0.2.2 and leads Node MCP (`dist/mcp/server.js`) across 1 MiB GBK and warm paged `charset_grep`. Median 32 KiB UTF-8 full writes took 9.36 ms in Rust and 8.30 ms in Node.
 
 | Matrix workload (p50 ms) | v0.2.2 Rust | Candidate Rust | Node MCP |
 | --- | ---: | ---: | ---: |

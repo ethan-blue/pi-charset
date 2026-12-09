@@ -8,7 +8,7 @@
 
 - **规范化锁键**：通过 `realpath` 解析最深已存在祖先目录并拼接剩余路径段，在 Windows 上统一大小写与路径分隔符，确保相对别名、大小写差异与目录符号链接映射到同一把锁。
 - **按用户隔离的锁根与实时校验**：锁路径位于当前用户临时目录下 `<lockRoot>/<sha256(key)>.lock`（可通过 `PI_CHARSET_LOCK_DIR` 覆盖用于测试隔离）。仅缓存锁根目录创建，每次加锁前仍实时核对锁根目录的类型、属主与权限。
-- **与 `v0.1.11` 互操作的单文件 `wx` 占有**：通过 `open(claimPath, "wx", 0o600)` 争用与正式 `v0.1.11` 目录锁完全相同的 `<lockRoot>/<hash>.lock` 目录项，升级过渡期新旧进程严格互斥；写入 `{pid, token, createdAt}` 后采集 64 位 `BigInt` `(dev, ino)`，并在**进入业务回调前关闭文件描述符**，避免批量操作长期持有 FD。
+- 新旧版本通过同一个 `<lockRoot>/<hash>.lock` 路径互斥。单文件锁持有原始文件句柄直至释放，避免旧文件的身份编号被复用。批量锁使用每次获取独有的令牌，并在进入业务回调前关闭锁描述符。`createdAt` 使用本进程首次初始化锁记录时的 Unix 毫秒时间。参与方须保留活动声明，只有确认持有者退出后才能人工清理。
 - **绝不按时间盲目抢锁**：等待方在超时（默认 10 秒，可通过 `PI_CHARSET_LOCK_TIMEOUT_MS` 调整）后返回 `LOCK_BUSY`（`outcome: "not_applied"`），绝不因存在时间较长而强行删除。
 - **完整字节 + 64 位身份校验释放**：释放前同时校验完整 `ownerBytes` 与精确 64 位 `BigInt` `(dev, ino)`，被替换的同内容 inode 绝不误删；意外清理失败保留现场并报告 `LOCK_INVARIANT_FAILED`（`outcome: "uncertain"`）。
 - **无死锁有序加锁**：多文件操作（`apply_patch`、`undoBatch`）按严格字典序一次性加锁；通过 `AsyncLocalStorage` 维护持锁栈，禁止递归重入或逆序嵌套加锁（触发 `LOCK_INVARIANT_FAILED`）。

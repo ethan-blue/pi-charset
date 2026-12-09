@@ -3,10 +3,10 @@
 // - Acquires multi-file locks in strict sorted canonical-key order; rejects recursive and out-of-order nesting loudly.
 // - Uses an atomic exclusive single-file `wx` claim at the exact v0.1.11 `<root>/<hash>.lock` path so legacy directory
 //   claims and new single-file claims mutually exclude one another during upgrades; NEVER steals locks blindly by age.
-// - Closes claim descriptors before invoking callbacks, checks AbortSignal while waiting, and verifies full owner bytes
+// - Closes batch claim descriptors before invoking callbacks, checks AbortSignal while waiting, and verifies owner bytes
 //   plus exact 64-bit BigInt (dev, ino) before unlinking on release.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, open, readFile, realpath, unlink } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -87,6 +87,7 @@ interface LockOwnerRecord {
 interface HeldOsLock {
   readonly claimPath: string;
   readonly ownerBytes: Buffer;
+  readonly pin?: import("node:fs/promises").FileHandle;
   readonly dev: bigint;
   readonly ino: bigint;
 }
@@ -144,24 +145,21 @@ async function ensureTrustedLockRoot(root: string): Promise<void> {
   ensuredLockRoots.add(root);
 }
 
-/**
- * Process-lifetime nonce: per-(pid, key) claim content is byte-stable across acquisitions. Windows
- * Defender caches real-time scan results by content hash, so a fresh token per acquisition forced a
- * full scan of the claim file on every write op (~4.7 ms measured vs ~1.1 ms stable). A different
- * process still writes different bytes (pid + nonce), so the release-side exact-byte verification
- * distinguishes claim owners exactly as before.
- */
-const PROCESS_NONCE = Date.now() * 1e6 + process.pid;
+// A single-key claim pins its file identity so a later file cannot reuse its inode.
+// Batches close descriptors before callbacks and use a fresh token for each claim.
+const PROCESS_EPOCH_MS = Date.now();
+const PROCESS_NONCE = randomBytes(12).toString("hex");
 
 async function acquireOsLockClaim(
   canonicalKey: string,
+  pinIdentity: boolean,
   signal?: AbortSignal,
   timeoutMsOverride?: number,
 ): Promise<HeldOsLock> {
   const root = getCrossProcessLockRoot();
   await ensureTrustedLockRoot(root);
   const claimPath = lockClaimPathForKey(canonicalKey);
-  const token = createHash("sha256").update(`${process.pid}:${PROCESS_NONCE}:${canonicalKey}`).digest("hex").slice(0, 24);
+  const token = pinIdentity ? createHash("sha256").update(`${process.pid}:${PROCESS_NONCE}:${canonicalKey}`).digest("hex").slice(0, 24) : randomBytes(12).toString("hex");
   const timeoutMs = getLockTimeoutMs(timeoutMsOverride);
   const deadline = Date.now() + timeoutMs;
   let backoff = 2;
@@ -181,27 +179,28 @@ async function acquireOsLockClaim(
       // Single atomic exclusive file claim at `<root>/<hash>.lock` mutually excludes both new `wx` claims
       // and legacy v0.1.11 `mkdir` claims at the exact same directory entry.
       const fh = await open(claimPath, "wx", 0o600);
-      const record: LockOwnerRecord = { pid: process.pid, token, createdAt: PROCESS_NONCE };
+      const record: LockOwnerRecord = { pid: process.pid, token, createdAt: PROCESS_EPOCH_MS };
       const ownerBytes = Buffer.from(JSON.stringify(record), "utf8");
       let dev = 0n;
       let ino = 0n;
       try {
-        await fh.writeFile(ownerBytes);
         const st = await fh.stat({ bigint: true });
         dev = st.dev;
         ino = st.ino;
+        if (ino === 0n) throw new Error("Cannot verify lock file identity: " + claimPath);
+        await fh.writeFile(ownerBytes);
       } catch (initErr) {
-        await fh.close().catch(() => undefined);
         // Only clean up when we still see the exact file we just created.
         try {
           const cur = await lstat(claimPath, { bigint: true });
-          if (cur.isFile() && !cur.isSymbolicLink() && (ino === 0n || (cur.dev === dev && cur.ino === ino))) {
+          if (cur.isFile() && !cur.isSymbolicLink() && ino !== 0n && cur.dev === dev && cur.ino === ino) {
             await unlink(claimPath).catch(() => undefined);
           }
         } catch { /* absent or inaccessible */ }
+        await fh.close();
         throw initErr;
       }
-      // Close the claim descriptor BEFORE entering callbacks so multi-file batches hold 0 open lock FDs.
+      if (pinIdentity) return { claimPath, ownerBytes, dev, ino, pin: fh };
       await fh.close();
       return { claimPath, ownerBytes, dev, ino };
     } catch (err) {
@@ -260,8 +259,8 @@ async function releaseOsLockClaim(held: HeldOsLock): Promise<void> {
       },
     );
   }
-  // Verify BOTH exact BigInt (dev, ino) AND full owner bytes before unlinking so a replaced inode is never deleted.
-  if (!st.isFile() || st.isSymbolicLink() || st.dev !== held.dev || st.ino !== held.ino) {
+  // Cooperating writers leave active claims in place throughout this check and unlink.
+  if (!st.isFile() || st.isSymbolicLink() || st.dev !== held.dev || st.ino !== held.ino || held.ino === 0n) {
     return;
   }
   let raw: Buffer;
@@ -366,7 +365,7 @@ export async function withCooperativeFileLocks<T>(
     }
     const key = resolvedKeys[idx];
     return runInProcessQueue(key, async () => {
-      const held = await acquireOsLockClaim(key, opts?.signal, opts?.timeoutMs);
+      const held = await acquireOsLockClaim(key, nextHeld.length === 1, opts?.signal, opts?.timeoutMs);
       let callbackErr: unknown;
       let hasCallbackErr = false;
       let result!: T;
@@ -380,6 +379,8 @@ export async function withCooperativeFileLocks<T>(
         await releaseOsLockClaim(held);
       } catch (releaseErr) {
         if (!hasCallbackErr) throw releaseErr;
+      } finally {
+        await held.pin?.close();
       }
       if (hasCallbackErr) throw callbackErr;
       return result;

@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "pi-charset-core"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "aho-corasick",
  "encoding_rs",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "pi-charset-mcp"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ignore",
  "parking_lot",

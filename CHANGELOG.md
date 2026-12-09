@@ -8,11 +8,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ---
 
 ## [Unreleased]
+
+## [0.2.5] - 2026-12-09
+
+### Fixed
+
+- Lock records use Unix millisecond timestamps. Single-key operations pin file identity, and batch operations use acquisition-specific tokens to preserve replacement claims on delayed release.
+- In the matched Windows NTFS benchmark, the Rust backend reduced median unchanged-write latency from 5.30 ms to 1.21 ms versus v0.2.3. Median changed writes and edits took 1.8% and 2.6% longer, respectively.
+
 ## [0.2.4] - 2026-12-08
 
 ### Fixed
 
-- **Write-path lock content made byte-stable per (process, key) (rust/crates/pi-charset-core/src/lock.rs, src/file-lock.ts)**: Windows Defender caches real-time scan results by content hash; a fresh random token per lock acquisition made every write a cache miss paying a full claim-file scan (measured 4.7 ms vs 1.1 ms stable). The token is now sha256(pid + process nonce + key) with a process-stable createdAt, in both backends. Cross-process ownership verification (exact bytes + file identity on release) is unchanged, and a regression test asserts byte-stability per (pid, key) and divergence across keys. Write latency: lock cycle 4.79 -> 1.19 ms; checked write 12.59 -> 6.11 ms p50; checked edit 12.24 -> 9.63 ms p50 on Windows NTFS.
+- Lock claims reuse their content on repeated acquisitions for the same process and key. On one Windows machine the median isolated lock cycle was 1.07 ms with stable content and 4.68 ms with varying content.
 
 ## [0.2.3] - 2026-12-08
 
@@ -28,7 +36,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Single-pass O(1) CJK codecs (rust/crates/pi-charset-core/src/fast_codec.rs)**: per-codec lookup tables built in one pass replace the O(N x 24k) encoder scans for exact_round_trip and encode_strict, verified byte-for-byte across all 65,536 BMP code points and 6 CJK codecs; restore_line_endings_cow returns a borrowed view when line endings already match. On Windows NTFS: 1 MiB GBK read 152.6 -> 8.0 ms, write 83.8 -> 18.1 ms, 4-file patch 64.8 -> 19.1 ms.
 - **Index budget as a hard peak, LRU roots, watcher resilience (rust/crates/pi-charset-core/src/search.rs)**: per-document atomic reservation while decoding (peak near the budget instead of accounting after), full single-root budget with LRU eviction, Arc<IndexedDoc> zero-clone formatting, trigram/symbol posting reclamation on tombstone, and the watcher stays active when ancestor non-recursive watches fail.
 - **Lock and staging overhead (rust/crates/pi-charset-core/src/{lock,store,edit,config}.rs)**: single-canonicalize locking, single-handle open/verify/read-back on Windows, a stamp-validated sibling-inference cache, Arc-shared undo bytes, and parallel temp-file staging with sync_all across 2+ non-move patch files (std::thread::scope, RAII cleanup).
-- **Optional release signing (.github/workflows/release.yml)**: the Windows native binary is signed when WINDOWS_CERT_BASE64 / WINDOWS_CERT_PASSWORD secrets exist; unsigned builds document the ~1 ms per-file Defender inspection penalty.
+- The release workflow supports signing the Windows native binary when certificate secrets are configured.
 
 ### Added
 

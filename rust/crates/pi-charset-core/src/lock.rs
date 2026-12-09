@@ -3,7 +3,7 @@
 //! - Uses the exact same `<lockRoot>/<sha256(canonicalKey)[..32]>.lock` path as Node `src/file-lock.ts`.
 //! - Derives lock-root user identity from OS APIs (`GetUserNameW` / `geteuid`+`getpwuid_r`) instead of spoofable env vars.
 //! - Uses `OpenOptions::create_new(true)` (`O_CREAT | O_EXCL` / `CREATE_NEW`) for atomic claim.
-//! - Closes the claim file descriptor immediately after writing owner JSON so multi-file locks hold 0 FDs.
+//! - Pins single-file identities and closes batch descriptors before entering the critical section.
 //! - Verifies exact 64-bit OS `FileIdentity` `(dev, ino)` AND exact owner bytes before unlinking on release.
 
 use parking_lot::Mutex;
@@ -328,7 +328,8 @@ struct LockOwnerRecord {
 struct HeldOsLock {
     claim_path: PathBuf,
     owner_bytes: Vec<u8>,
-    identity: Option<FileIdentity>,
+    _pin: Option<fs::File>,
+    identity: FileIdentity,
 }
 
 impl Drop for HeldOsLock {
@@ -348,23 +349,33 @@ impl Drop for HeldOsLock {
                 FILE_SHARE_WRITE, OPEN_EXISTING,
             };
 
-            let wide: Vec<u16> = self.claim_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-            let handle = unsafe {
-                CreateFileW(
-                    wide.as_ptr(),
-                    FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    std::ptr::null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_OPEN_REPARSE_POINT,
-                    std::ptr::null_mut(),
-                )
+            let mut reopened;
+            let f = if let Some(pin) = self._pin.as_mut() {
+                // The descriptor pins the inode and deletion is bound to that same handle.
+                if file_identity_for_path(&self.claim_path) != Some(self.identity) {
+                    return;
+                }
+                pin
+            } else {
+                let wide: Vec<u16> = self.claim_path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+                let handle = unsafe {
+                    CreateFileW(
+                        wide.as_ptr(),
+                        FILE_READ_DATA | FILE_READ_ATTRIBUTES | DELETE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_OPEN_REPARSE_POINT,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                    return;
+                }
+                // Take immediate ownership so the handle closes on every exit path.
+                reopened = unsafe { fs::File::from_raw_handle(handle as _) };
+                &mut reopened
             };
-            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-                return;
-            }
-            // Take immediate ownership so the handle closes on every exit path.
-            let mut f = unsafe { fs::File::from_raw_handle(handle as _) };
             let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
             let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) };
             if ok == 0 {
@@ -375,17 +386,15 @@ impl Drop for HeldOsLock {
             }
             let cur_dev = info.dwVolumeSerialNumber as u64;
             let cur_ino = ((info.nFileIndexHigh as u64) << 32) | (info.nFileIndexLow as u64);
-            if let Some(exp) = self.identity {
-                if exp.dev != cur_dev || exp.ino != cur_ino {
-                    return;
-                }
+            if self.identity.dev != cur_dev || self.identity.ino != cur_ino {
+                return;
             }
             let mut cur_bytes = Vec::with_capacity(self.owner_bytes.len());
             if f.read_to_end(&mut cur_bytes).is_ok() && cur_bytes == self.owner_bytes {
                 let disp_ex = FILE_DISPOSITION_INFO_EX {
                     Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
                 };
-                let mut marked = unsafe {
+                let marked = unsafe {
                     SetFileInformationByHandle(
                         f.as_raw_handle() as _,
                         FileDispositionInfoEx,
@@ -395,7 +404,7 @@ impl Drop for HeldOsLock {
                 };
                 if marked == 0 {
                     let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-                    marked = unsafe {
+                    unsafe {
                         SetFileInformationByHandle(
                             f.as_raw_handle() as _,
                             FileDispositionInfo,
@@ -404,10 +413,7 @@ impl Drop for HeldOsLock {
                         )
                     };
                 }
-                if marked == 0 {
-                    drop(f);
-                    let _ = fs::remove_file(&self.claim_path);
-                }
+                // Preserve the path if both handle-bound deletion methods fail.
             }
         }
         #[cfg(not(windows))]
@@ -421,11 +427,8 @@ impl Drop for HeldOsLock {
             let opened = fs::File::open(&self.claim_path);
             if let Ok(mut f) = opened {
                 let is_reg = f.metadata().map(|m| m.is_file()).unwrap_or(false);
-                let id_ok = match (self.identity, file_identity_for_file(&f)) {
-                    (Some(exp), Some(cur)) => exp.dev == cur.dev && exp.ino == cur.ino,
-                    (None, _) => true,
-                    (Some(_), None) => false,
-                };
+                let id_ok = file_identity_for_file(&f)
+                    .is_some_and(|cur| self.identity.dev == cur.dev && self.identity.ino == cur.ino);
                 if is_reg && id_ok {
                     let mut cur_bytes = Vec::with_capacity(self.owner_bytes.len());
                     if f.read_to_end(&mut cur_bytes).is_ok() && cur_bytes == self.owner_bytes {
@@ -438,19 +441,17 @@ impl Drop for HeldOsLock {
     }
 }
 
-/// Process-lifetime nonce: per-(pid, key) lock claim content is byte-stable across acquisitions.
-/// Windows Defender caches real-time scan results by content hash, so a unique token per acquisition
-/// forced a full scan of the claim file on every write op (~4.7 ms measured vs ~1.1 ms stable).
-/// A different process still writes different bytes (pid + nonce), so ownership verification in
-/// `Drop` (exact byte + identity comparison) still distinguishes claim owners exactly as before.
-static PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
+// Stable records can be reused while an open descriptor pins the original file identity.
+// Batch claims use an acquisition counter so the callback can run with zero lock descriptors.
+static PROCESS_OWNER: OnceLock<(u64, u64)> = OnceLock::new();
+static CLAIM_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-fn process_nonce() -> u64 {
-    *PROCESS_NONCE.get_or_init(|| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64
+fn process_owner() -> (u64, u64) {
+    use std::hash::{BuildHasher, Hasher};
+    *PROCESS_OWNER.get_or_init(|| {
+        let nonce = std::collections::hash_map::RandomState::new().build_hasher().finish();
+        let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        (nonce, epoch_ms)
     })
 }
 
@@ -477,17 +478,18 @@ fn ensure_lock_root_cached(root: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn acquire_os_lock(canonical_key: &str, timeout_ms: u64) -> Result<HeldOsLock, String> {
+fn acquire_os_lock(canonical_key: &str, timeout_ms: u64, pin_identity: bool) -> Result<HeldOsLock, String> {
     let root = cross_process_lock_root();
     ensure_lock_root_cached(&root)?;
     let hash = sha256_hex(canonical_key);
     let claim_path = root.join(format!("{}.lock", &hash[..32]));
-    let nonce = process_nonce();
-    let token = sha256_hex(&format!("{}:{}:{canonical_key}", std::process::id(), nonce))[..24].to_string();
+    let (nonce, epoch_ms) = process_owner();
+    let sequence = if pin_identity { 0 } else { CLAIM_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) };
+    let token = sha256_hex(&format!("{}:{nonce}:{sequence}:{canonical_key}", std::process::id()))[..24].to_string();
     let rec = LockOwnerRecord {
         pid: std::process::id(),
         token,
-        created_at: nonce / 1_000_000,
+        created_at: epoch_ms,
     };
     let owner_bytes = serde_json::to_vec(&rec).map_err(|e| e.to_string())?;
 
@@ -506,14 +508,37 @@ fn acquire_os_lock(canonical_key: &str, timeout_ms: u64) -> Result<HeldOsLock, S
         }
         match open_opts.open(&claim_path) {
             Ok(mut f) => {
+                let identity = file_identity_for_file(&f)
+                    .filter(|id| id.ino != 0)
+                    .ok_or_else(|| format!("Cannot verify lock file identity: {}", claim_path.display()))?;
+                #[cfg(windows)]
+                let pin = if pin_identity {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    use windows_sys::Win32::Foundation::GENERIC_READ;
+                    use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT};
+                    let opened = OpenOptions::new().access_mode(GENERIC_READ | DELETE)
+                        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&claim_path);
+                    match opened {
+                        Ok(pin) if file_identity_for_file(&pin) == Some(identity) => Some(pin),
+                        _ => {
+                            if file_identity_for_path(&claim_path) == Some(identity) {
+                                let _ = fs::remove_file(&claim_path);
+                            }
+                            return Err(format!("Cannot pin lock file identity: {}", claim_path.display()));
+                        }
+                    }
+                } else {
+                    None
+                };
                 if let Err(e) = f.write_all(&owner_bytes) {
-                    drop(f);
-                    let _ = fs::remove_file(&claim_path);
+                    if file_identity_for_path(&claim_path) == Some(identity) {
+                        let _ = fs::remove_file(&claim_path);
+                    }
                     return Err(format!("Failed writing lock claim: {e}"));
                 }
-                let identity = file_identity_for_file(&f);
-                drop(f); // Close FD before entering critical section.
-                return Ok(HeldOsLock { claim_path, owner_bytes, identity });
+                #[cfg(not(windows))]
+                let pin = pin_identity.then_some(f);
+                return Ok(HeldOsLock { claim_path, owner_bytes, identity, _pin: pin });
             }
             Err(e) => {
                 use std::io::ErrorKind;
@@ -573,7 +598,7 @@ where
     let timeout = lock_timeout_ms();
     let mut _os_guards = Vec::with_capacity(keys.len());
     for k in &keys {
-        _os_guards.push(acquire_os_lock(k, timeout)?);
+        _os_guards.push(acquire_os_lock(k, timeout, keys.len() == 1)?);
     }
 
     f()

@@ -1,18 +1,40 @@
+## 锁修复后的同口径复测 · 2026-12-09
+
+Windows x64，NTFS。同一 MCP 脚本、32,768 字节 GBK/CRLF、每组独立进程预热 3 轮后计时 15 轮。四组轮换顺序，每个操作每组共 60 个样本。写入和编辑都传入 `expectedVersion`，并在计时外核对磁盘字节与版本。下表为毫秒，p50 / p95。
+
+| 操作 | v0.2.3 Rust | 候选 Rust | v0.2.3 Node | 候选 Node |
+| --- | ---: | ---: | ---: | ---: |
+| 读取 | 0.33 / 0.54 | 0.33 / 0.45 | 1.56 / 2.25 | 1.71 / 2.48 |
+| 带版本写入 | 12.34 / 14.19 | 12.57 / 13.82 | 8.66 / 9.96 | 8.75 / 10.96 |
+| 内容不变的写入 | 5.30 / 6.41 | 1.21 / 1.69 | 4.51 / 5.39 | 4.74 / 5.78 |
+| 带版本编辑 | 12.35 / 13.51 | 12.68 / 13.79 | 9.24 / 10.55 | 9.56 / 11.29 |
+
+候选 Rust 的无变化写入中位数提速 4.38 倍，实际写入及编辑中位数分别增加 1.8% 和 2.6%。签名与防病毒扫描的贡献未单独测量。
+
+构建候选产物后，从仓库根目录运行。参数依次是 v0.2.3 Rust、候选 Rust、v0.2.3 Node 和候选 Node 的 MCP 入口。
+
+```powershell
+$env:PI_CHARSET_EXPERIMENTAL_SKIP_TEMP_SYNC = "0"
+node test/perf/native-review-v022.mjs "$env:APPDATA/npm/node_modules/pi-charset/bin/pi-charset-mcp-win32-x64.exe" rust/target/release/pi-charset-mcp.exe "$env:APPDATA/npm/node_modules/pi-charset/tools/pi-charset-mcp.mjs" tools/pi-charset-mcp.mjs
+```
+
+仓库内的原始样本及产物哈希见 `test/perf/results/windows-lock-review-v024.json`。
+
 ## v0.2.4 锁内容修复 · 2026-12-08
 
-**写入延迟的真凶是锁声明内容，不是文件系统。** 对一次写入逐阶段插桩显示，`Drop` 阶段对声明文件的 `CreateFileW(DELETE)` 重开耗时 4.2–5.7 ms，其余阶段都是微秒级。对精确序列二分后定位到触发条件：**Defender 按内容哈希缓存实时扫描结果，而声明文件每次获取都带新的随机 token**，于是每次写入都是缓存未命中、付一次全量扫描（隔离基准：唯一内容 p50 4.68 ms，稳定内容 1.07 ms）。修复让声明内容按（进程， 键）字节稳定：token 改为 `sha256(pid + 进程 nonce + key)`、`createdAt` 携带进程 nonce，Rust 核心与 Node 参考实现（`src/file-lock.ts`）同步修改。不同进程仍写出不同字节，释放侧的逐字节 + 身份校验区分声明所有者的能力与之前完全一致；新增回归测试断言同一 (pid, key) 字节稳定、跨键互不相同。
+隔离测试中，固定声明内容的锁周期中位数为 1.07 ms，变化内容为 4.68 ms。测试未单独测量防病毒扫描和签名的影响。
 
-候选二进制实测（30 样本，热态，Windows 11 NTFS）：锁周期 **4.79 -> 1.19 ms**；`charset_write`（带校验）**12.59 -> 6.11 ms p50**（Node 参照 8.30）；`charset_edit` **12.24 -> 9.63 ms p50**（Node 参照 8.50——测量方差内持平）；内容不变的写 **1.51 ms**。剩余下界是 NTFS `FlushFileBuffers` 耐久性极限加原子替换临时文件，均有意保留。
+先前的小文件写入与编辑数据使用了不同的文件大小和版本参数，不能用于版本间比较。
 
 ## v0.2.3 发版轮次 · 2026-12-08
 
-承接对 v0.2.2 候选的外部评审；所有发现先修复再发版，此前两处尚未超过 Node 参照的工作负载也已反超。
+本次发布承接 v0.2.2 候选版评审。在当次 Windows 测试中，冷分页搜索提速，32 KiB UTF-8 全量写入耗时仍高于 Node。
 
 **收掉的性能缺口。**
 - 冷 `page={}` 直通扫描是串行的：300 个新 32 KiB GBK 文件实测 **冷 282 ms / 热 25 ms**，原因是逐文件支付实时扫描器延迟。`search_page` 改为并行遍历 + 每工作线程缓冲 + BTreeMap 合并（游标过滤保持精确）：**282 -> 41 ms（6.9 倍），比 Node 参照（86 ms）快 2.1 倍**；索引模式冷首页（52 ms）同样快于 Node。`bypassIndex` 的 schema 描述写明取舍（冷单页 vs 多页翻页），客户端可自行选择。
-- 32 KiB UTF-8 全量写入的差距（9.36 对 8.30 ms）来自 Defender 对未签名本地 `.exe` 的实时扫描（每个临时/锁文件创建约 1 ms）。发布工作流新增可选签名步骤（`WINDOWS_CERT_BASE64`/`WINDOWS_CERT_PASSWORD` 密钥）；没有证书时如实记录该惩罚，不做未验证的声明。
+- 32 KiB UTF-8 写入中位数为 9.36 和 8.30 ms。发布工作流支持签名，但这组测试没有测量签名的影响。
 
-**Windows NTFS A/B/A/B（安装版 v0.2.2 对 0.2.3，300 x 32 KiB GBK，30 样本）：** 读 p50 1.49 -> 0.28 ms（5.3 倍）、4 文件补丁 64.79 -> 19.12 ms（3.4 倍）、热搜索 0.51 -> 0.27 ms（1.9 倍）、16 路并发热搜索 3.44 -> 1.77 ms（1.9 倍）、带校验写 15.62 -> 12.59 ms（1.24 倍）、带校验编辑 15.25 -> 12.24 ms（1.25 倍）；1 MiB GBK 首读 152.58 -> 7.95 ms（19 倍）、写 83.76 -> 18.09 ms、编辑 78.11 -> 13.19 ms。原始样本：`test/perf/results/windows-native-review-v022.json`。写入下界是 NTFS `FlushFileBuffers` 的耐久性物理极限，有意保留。
+**Windows NTFS A/B/A/B（安装版 v0.2.2 对 0.2.3，300 x 32 KiB GBK，30 样本）：** 读 p50 1.49 -> 0.28 ms（5.3 倍）、4 文件补丁 64.79 -> 19.12 ms（3.4 倍）、热搜索 0.51 -> 0.27 ms（1.9 倍）、16 路并发热搜索 3.44 -> 1.77 ms（1.9 倍）、带校验写 15.62 -> 12.59 ms（1.24 倍）、带校验编辑 15.25 -> 12.24 ms（1.25 倍）；1 MiB GBK 首读 152.58 -> 7.95 ms（19 倍）、写 83.76 -> 18.09 ms、编辑 78.11 -> 13.19 ms。原始样本：`test/perf/results/windows-native-review-v022.json`。写入计时包含持久化刷盘。
 
 **打标前跑过的门禁：**`cargo test --release` 13 + 8 通过；`PI_CHARSET_REQUIRE_RUST=1 npm run verify` 65 文件 / 671 测试 + check-release（37 份 Markdown、tarball）；`node tools/candidate-gate.mjs` 用真实 0.2.3 tarball（0.65 MiB）加 2.96 MiB 原生二进制完成暂存，校验两个后端身份，并对暂存包跑了 105 项差分测试。
 
@@ -34,7 +56,7 @@
 | hotGrep | 0.51 / 0.84 | 0.27 / 0.51 |
 | hotGrep16 | 3.44 / 3.96 | 1.77 / 2.05 |
 
-在跨体积与游标分页矩阵对比中（计时前先预读新建样本以消除 Windows Defender 首次扫描抖动），候选版 1 MiB GBK 读/写/空写耗时较 v0.2.2 下降 4.6 倍至 20.8 倍，且在 1 MiB GBK 全操作及热分页搜索上全面领先 Node MCP（`dist/mcp/server.js`）；仅在 32 KiB UTF-8 整文件覆盖写上（`9.36` 对比 `8.30` ms），本地未签名 Rust 可执行文件创建 `.lock` 文件时会比已签名的 `node.exe` 多约 1 ms 实时杀毒查验底噪。
+在跨体积与游标分页矩阵对比中（计时前先预读新建样本以预热文件系统缓存），候选版 1 MiB GBK 读/写/空写耗时较 v0.2.2 下降 4.6 倍至 20.8 倍，且在 1 MiB GBK 全操作及热分页搜索上全面领先 Node MCP（`dist/mcp/server.js`）。32 KiB UTF-8 全量写入中位数为 Rust 9.36 ms、Node 8.30 ms。
 
 | 矩阵对比（p50 ms） | v0.2.2 Rust | 候选版 Rust | Node MCP |
 | --- | ---: | ---: | ---: |

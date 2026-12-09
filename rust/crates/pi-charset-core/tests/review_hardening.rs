@@ -462,10 +462,7 @@ fn apply_patch_parallel_staging_is_all_or_nothing_and_cleans_temps() {
 
 #[test]
 fn lock_claim_content_is_stable_per_process_and_key() {
-    // Windows Defender caches real-time scan results by content hash; a unique token per acquisition
-    // forced a full claim-file scan on every write op (measured 4.7 ms vs 1.1 ms stable). The content
-    // must therefore be byte-identical across acquisitions for the same (pid, key), while a different
-    // key (or a future second process) still produces different bytes for ownership verification.
+    // Single-key claims reuse stable bytes while their original file identity is pinned.
     use pi_charset_core::lock::with_locked_canonical_keys;
     let dir = tempdir().unwrap();
     let key1 = pi_charset_core::lock::canonical_lock_key(&dir.path().join("a.c")).to_string();
@@ -483,7 +480,7 @@ fn lock_claim_content_is_stable_per_process_and_key() {
         };
         let claim = root.join(format!("{}.lock", &hash[..32]));
         with_locked_canonical_keys(&[key.to_string()], || -> Result<(), String> {
-            captured = fs::read(&claim).unwrap_or_default();
+            captured = fs::read(&claim).unwrap();
             Ok(())
         })
         .unwrap();
@@ -491,9 +488,27 @@ fn lock_claim_content_is_stable_per_process_and_key() {
     };
 
     let first = claim_bytes(&key1);
-    assert!(!first.is_empty());
+    let owner: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    let epoch_ms = owner["createdAt"].as_u64().unwrap();
+    assert!((1_000_000_000_000..=9_007_199_254_740_991).contains(&epoch_ms));
     let second = claim_bytes(&key1);
     assert_eq!(first, second, "same (pid, key) must write byte-stable claim content");
     let other = claim_bytes(&key2);
     assert_ne!(first, other, "different keys must produce different claim content");
+
+    let claim = pi_charset_core::lock::lock_claim_path_for_key(&key1);
+    let keys = [key1.clone(), key2.clone()];
+    let batch_record = || with_locked_canonical_keys(&keys, || {
+        fs::read(&claim).map_err(|err| err.to_string())
+    }).unwrap();
+    assert_ne!(batch_record(), batch_record());
+    let displaced = claim.with_extension("displaced");
+    with_locked_canonical_keys(&[key1], || -> Result<(), String> {
+        fs::rename(&claim, &displaced).unwrap();
+        fs::write(&claim, &first).unwrap();
+        Ok(())
+    }).unwrap();
+    assert_eq!(fs::read(&claim).unwrap(), first);
+    fs::remove_file(claim).unwrap();
+    fs::remove_file(displaced).unwrap();
 }

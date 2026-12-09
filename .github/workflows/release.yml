@@ -75,9 +75,7 @@ jobs:
           cp "${{ matrix.src }}" "bin/${{ matrix.artifact }}"
           ls -lh "bin/${{ matrix.artifact }}"
 
-      # Optional code signing (Windows only): an unsigned local .exe pays ~1 ms of Defender real-time
-      # inspection per temp/lock file creation. Provide WINDOWS_CERT_BASE64 + WINDOWS_CERT_PASSWORD
-      # (PFX) to sign; without them the build publishes unsigned and documents the known penalty.
+      # Sign the Windows binary when the release certificate is configured.
       - name: Sign Windows binary (optional)
         if: runner.os == 'Windows' && env.WINDOWS_CERT_BASE64 != ''
         env:

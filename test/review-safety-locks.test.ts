@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import iconv from "iconv-lite";
@@ -141,6 +141,24 @@ describe("Cross-process cooperative file locks & 2-OS-process concurrency", () =
         }),
       ).rejects.toThrow("boom");
       expect(existsSync(ldir)).toBe(false);
+
+      // Replacing a held claim with an identical record must preserve the new file.
+      await withCooperativeFileLocks([target], async () => {
+        const bytes = readFileSync(ldir);
+        const { createdAt } = JSON.parse(bytes.toString());
+        expect(Number.isSafeInteger(createdAt)).toBe(true);
+        expect(createdAt).toBeGreaterThan(1e12);
+        expect(createdAt).toBeLessThanOrEqual(Date.now());
+        renameSync(ldir, path.join(dir, "displaced.lock"));
+        writeFileSync(ldir, bytes);
+      });
+      expect(existsSync(ldir)).toBe(true);
+      rmSync(ldir);
+
+      const other = path.join(dir, "second.c");
+      const captureBatch = () => withCooperativeFileLocks([target, other], async () =>
+        JSON.parse(readFileSync(ldir, "utf8")).token as string);
+      expect(await captureBatch()).not.toBe(await captureBatch());
 
       // Externally modified owner bytes in the claim file prevent blind deletion during release.
       await withCooperativeFileLocks([target], async () => {
